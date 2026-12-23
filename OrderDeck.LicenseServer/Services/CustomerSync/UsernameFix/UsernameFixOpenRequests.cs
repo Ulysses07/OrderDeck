@@ -35,11 +35,24 @@ public sealed class UsernameFixOpenRequests(
     /// <param name="rowId">Satır (asıl kayıt; kopya değil).</param>
     /// <param name="now">Soru anı: canlı kira ve süre buna göre.</param>
     /// <param name="ct">İptal.</param>
-    public async Task<bool> RowHasOpenAsync(Guid licenseId, Guid rowId, DateTimeOffset now, CancellationToken ct)
+    public Task<bool> RowHasOpenAsync(Guid licenseId, Guid rowId, DateTimeOffset now, CancellationToken ct) =>
+        RowHasOpenAsync(licenseId, rowId, () => OpenRecordIdsAsync(licenseId, rowId, now, ct), ct);
+
+    /// <summary>
+    /// <see cref="RowHasOpenAsync(Guid, Guid, DateTimeOffset, CancellationToken)"/>'in kuralı, kişinin açık kayıtları
+    /// çağırandan: kuralın tek tanımı budur. Ret denetimi (<see cref="UsernameFixSubjectReader.ReasonsAsync"/>) kişi anahtarı
+    /// başına bir kez okuduğu kümeyi verir. Okuma tembeldir: yalnız satırın kendi kaydı varsa ve soru başına bir kez istenir.
+    /// </summary>
+    /// <param name="licenseId">Lisans.</param>
+    /// <param name="rowId">Satır (asıl kayıt; kopya değil).</param>
+    /// <param name="openOfPerson">Satırın kişisinin açık kayıtları (<see cref="OpenRecordIdsAsync"/>).</param>
+    /// <param name="ct">İptal.</param>
+    public async Task<bool> RowHasOpenAsync(
+        Guid licenseId, Guid rowId, Func<Task<IReadOnlyList<Guid>>> openOfPerson, CancellationToken ct)
     {
         var own = await OwnRecordIdsAsync(licenseId, rowId, ct);
         if (own.Count == 0) return false;
-        var open = await OpenRecordIdsAsync(licenseId, rowId, now, ct);
+        var open = await openOfPerson();
         return own.Any(open.Contains);
     }
 

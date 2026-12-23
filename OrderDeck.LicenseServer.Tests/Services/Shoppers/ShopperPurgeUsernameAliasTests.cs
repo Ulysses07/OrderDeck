@@ -20,8 +20,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Shoppers;
 /// onu R'nin anahtarıyla bulmaz. R silinirken R'ye (kopya zinciriyle) çözülen düzeltme kaydı T'nin anahtarını ek işaret olarak
 /// verir, yalnız düzeltmeden ÖNCE yazılmış eşleşmelerde (<see cref="PaymentMatch.CreatedAt"/>): o ana kadar anahtar yalnız
 /// T'deydi. Lisansta aynı anahtarı silme kümesi dışında başka bir kayıt taşıyorsa satırın <see cref="PaymentMatch.UpdatedAt"/>'i
-/// de düzeltmeden önce olmalı: yeniden değerlendirilen eski satır o kişinin işaretini almış olabilir. Ek işaret yalnız kimseye
-/// bağlı olmayan satıra bakar: kişiye bağlı satırı var olan arama bulur ya da satır kümenin dışındaki müşterinindir. Kanıt
+/// de düzeltmeden önce olmalı: yeniden değerlendirilen eski satır o kişinin işaretini almış olabilir; o durumda ek işaret yalnız
+/// kimseye bağlı olmayan satıra bakar (kişiye bağlı satırı var olan arama bulur ya da satır kümenin dışındaki müşterinindir).
+/// Anahtar başkasında yoksa bağlılık süzgeci yoktur: başka ödeyene elle bağlanmış eski yazımlı satır da boşalır. Kanıt
 /// düzeltme kaydından okunur, takma ad satırından değil: "Kaldır" onu etkilemez. Geçici kopya sınırı değişmez. Kurallar burada
 /// InMemory'de sınanır; ek işaretin sorguları (düzeltme kaydı, T'nin süzgeçsiz adı, lisansın sahip taraması, an ve bağlılık
 /// süzgeçleri) gerçek SQL Server'da da koşar (<c>ShopperPurgeServiceConcurrencyTests</c>, <c>Yazim_duzeltmesi_isareti_*</c>).
@@ -170,9 +171,9 @@ public sealed class ShopperPurgeUsernameAliasTests
         // farklı. Eşleştirici X'in havalelerine X'in kendi anahtarını yazdı: önerili biçim önerilen satırın anahtarını taşır
         // (PaymentMatcher.ComputeAsync). Bir kısmı onaylandı (karar satırı yeniden hesaplanmaz) ya da önerisiz çakışma satırı
         // elle X'e bağlandı. Satırlar düzeltmeden önce yazıldı ve o günden beri değişmedi: an süzgeci de UpdatedAt süzgeci de
-        // onları geçirirdi. Ek işaret yalnız kimseye bağlı olmayan satıra bakar: arama kümesine bağlı satırı var olan arama
-        // bulur, kümenin dışındaki müşteriye bağlı satır onundur. X'in kanıtı, önerisi, kararı ve hareketinin metni durur
-        // (S5 kural 6).
+        // onları geçirirdi. Anahtar başkasında (X'te) da olduğu için ek işaret yalnız kimseye bağlı olmayan satıra bakar: arama
+        // kümesine bağlı satırı var olan arama bulur, kümenin dışındaki müşteriye bağlı satır onundur. X'in kanıtı, önerisi,
+        // kararı ve hareketinin metni durur (S5 kural 6).
         using var db = NewDb();
         var fix = SeedFix(db, FixAt);
         var other = Row(db, fix.License, "ornek.hesap", BeforeFix.AddDays(-30));
@@ -204,6 +205,38 @@ public sealed class ShopperPurgeUsernameAliasTests
                 || r.Target == BankSubjectScrub.TransactionTextTarget);
         (await db.WpfCustomerProjections.AsNoTracking().SingleAsync(c => c.Id == fix.Real.Id)).PurgedAt.Should().NotBeNull(
             "R silindi");
+    }
+
+    [Fact]
+    public async Task Anahtari_baska_olan_musteriye_elle_bagli_eski_yazimli_satir_hemen_bosalir()
+    {
+        // X'in kullanıcı adı anahtarı T'ninkinden farklı ("ornek_baska"): lisansta silme kümesi dışında T'nin anahtarını taşıyan
+        // kayıt yok. Düzeltmeden önce yazılmış önerisiz çakışma satırı T'yi adlandırıyor (açıklama silinen kişinin eski yazımı)
+        // ve elle X'e bağlandı. Anahtar başkasında olmadığı için bağlılık süzgeci yok: işaretin sahibi yalnız T olabilir. Kanıt ve
+        // hareketin metni hemen boşalır (K-7); X'in kimliği ve kararı kalır, satır kişiye bağlı sayılmaz.
+        using var db = NewDb();
+        var fix = SeedFix(db, FixAt);
+        var other = Row(db, fix.License, "ornek_baska", BeforeFix.AddDays(-30));
+        BankTextNormalizer.UsernameKey(other.Username).Should().NotBe(WrongKey, "sınanan durum: X'in anahtarı T'ninkinden farklı");
+        var (tx, match) = SeedMatch(db, fix.License, ConflictMarker(WrongKey), BeforeFix, BeforeFix);
+        match.ActualWpfCustomerId = other.Id;
+        match.Status = PaymentMatchStatus.ManualOnly;
+        match.Decision = PaymentMatchDecision.Approved;
+        match.DecidedAt = BeforeFix;
+        await db.SaveChangesAsync();
+
+        await Build(db).PurgeAsync(fix.Shopper.Id, default);
+
+        var stored = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == match.Id);
+        stored.Evidence.Should().BeNull("işaret silinen kişinin eski yazımıdır");
+        (stored.ActualWpfCustomerId, stored.Status, stored.Decision).Should().Be(
+            ((Guid?)other.Id, PaymentMatchStatus.ManualOnly, PaymentMatchDecision.Approved), "X'in kimliği ve kararı kalır");
+        var storedTx = await db.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == tx.Id);
+        (storedTx.Description, storedTx.CounterpartyName, storedTx.RawJson).Should()
+            .Be(((string?)null, (string?)null, (string?)null), "kanıtın kaynağı açıklamadır ve eski yazımı taşır");
+        var records = await db.DataDestructionRecords.AsNoTracking().Where(r => r.LicenseId == fix.License.Id).ToListAsync();
+        records.Should().ContainSingle(r => r.Target == BankSubjectScrub.MatchEvidenceTarget).Which.RowCount.Should().Be(1);
+        records.Should().ContainSingle(r => r.Target == BankSubjectScrub.TransactionTextTarget).Which.RowCount.Should().Be(1);
     }
 
     [Fact]

@@ -355,13 +355,16 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
     public async Task Kume_icin_bekleme_suresi_tek_butcedir()
     {
         // Süre bütün küme içindir: her sp_getapplock kalan süreyle bekler, birinci kaynakta geçen süre ikincinin beklemesinden
-        // düşer. Birinci kaynak bütçenin yarısında bırakılır, ikincisi hiç bırakılmaz. Tek bütçede ret bütçe dolunca gelir;
-        // çağrı başına süre olsaydı ikinci kaynakta bir bütçe daha beklenir, ret en erken bütçenin bir buçuk katında gelirdi.
+        // düşer. Bütçe 4 sn; birinci kaynak 3. saniyede bırakılır, ikincisi hiç bırakılmaz. Tek bütçede ret bütçe dolunca (~4 sn)
+        // gelir; çağrı başına süre olsaydı ikinci kaynakta bir bütçe daha beklenir, ret en erken 7. saniyede (3 sn + bütçe)
+        // gelirdi. Eşik 5,5 sn: iki sonucun ortası, iki yanda da 1,5 sn pay (yüklü koşucuda istemci gecikmesi).
         var licenseId = Guid.NewGuid();
         var x = Guid.NewGuid();
         var y = Guid.NewGuid();
         var (first, second) = string.CompareOrdinal(x.ToString("N"), y.ToString("N")) < 0 ? (x, y) : (y, x);
-        var budget = TimeSpan.FromSeconds(3);
+        var budget = TimeSpan.FromSeconds(4);
+        var firstHeld = TimeSpan.FromSeconds(3);
+        var threshold = TimeSpan.FromSeconds(5.5);
         await using var holdsSecond = await LockHolder.AcquireAsync(_cs, licenseId, [second], SalesCommandLock.ExclusiveMode);
         await using var holdsFirst = await LockHolder.AcquireAsync(_cs, licenseId, [first], SalesCommandLock.ExclusiveMode);
         await using var requester = NewDb();
@@ -372,15 +375,16 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         var acquire = Task.Run(() => SalesCommandLock.AcquireCustomersAsync(
             requester, licenseId, [second, first], budget, CancellationToken.None, SalesCommandLock.SharedMode));
         (await WaitsOnHeldLockAsync(acquire, holdsFirst)).Should().BeTrue("istekçi sıradaki birinci kaynakta bekler");
-        await Task.Delay(budget / 2);
+        var untilRelease = firstHeld - clock.Elapsed;
+        if (untilRelease > TimeSpan.Zero) await Task.Delay(untilRelease);
         await holdsFirst.ReleaseAsync();
         (await WaitsOnHeldLockAsync(acquire, holdsSecond)).Should().BeTrue("birinci kaynak alındı, istekçi ikincide bekler");
 
         var act = () => acquire.WaitAsync(WaitLimit);
         await act.Should().ThrowAsync<SalesCommandRejection>();
         clock.Stop();
-        clock.Elapsed.Should().BeLessThan(budget + budget / 4,
-            "ikinci kaynak yalnız kalan süreyle beklendi; çağrı başına süreyle ret en erken bütçenin bir buçuk katında gelirdi");
+        clock.Elapsed.Should().BeLessThan(threshold,
+            "ikinci kaynak yalnız kalan süreyle beklendi; çağrı başına süreyle ret en erken 3 sn + bütçe (7 sn) sonra gelirdi");
         (await AppLocksOfAsync(session)).Should().Be((1, 0), "ret o ana dek alınan kilidi işlem bitene dek bırakmaz");
         await requesting.RollbackAsync();
     }

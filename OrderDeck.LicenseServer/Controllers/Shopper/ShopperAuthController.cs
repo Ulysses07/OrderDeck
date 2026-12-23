@@ -807,9 +807,17 @@ public sealed class ShopperAuthController : ControllerBase
                     && p.IdentityKey == identityKey && p.IdentityKey != ""
                     && p.PurgedAt == null)
                 .ToListAsync(ct);
-            // Anahtarda asıl kayıt yoksa takma ad yedeği (kayıt adımı 7a ile aynı
-            // kural): doğrulanmış telefon R'yi kanıtlarsa bağ R'ye kurulur.
+            // Anahtarda asıl kayıt yoksa takma ad yedeği: doğrulanmış telefon R'yi
+            // kanıtlarsa bağ R'ye kurulur. "Asıl kayıt var" kayıt (adım 7a) ve
+            // katılmayla aynı tanımdır, KVKK ile silinmiş asıl kaydı da sayar: bu
+            // yolun olağan adayları silinmişleri almaz, ama anahtarda yalnız
+            // silinmiş bir asıl kayıt (eski yazımla açılmış gerçek öbür hesap) varsa
+            // da takma ada bakılmaz, bağ beklemede kalır. Varlık denetimi PurgedAt'tan
+            // bağımsızdır; sorgu yalnız aday yokken koşar.
             if (candidates.Count == 0
+                && !await _db.WpfCustomerProjections.AnyAsync(p => p.LicenseId == link.LicenseId
+                    && p.Platform == link.Platform
+                    && p.IdentityKey == identityKey && p.IdentityKey != "", ct)
                 && await AliasCandidateAsync(_db, _aliases, link.LicenseId, link.Platform, identityKey, excludePurged: true, ct)
                     is { } aliasTarget)
                 candidates.Add(aliasTarget);

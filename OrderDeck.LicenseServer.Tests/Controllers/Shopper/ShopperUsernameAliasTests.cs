@@ -50,6 +50,10 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
 
     private sealed record ConfirmPhoneRequest(string Code);
 
+    private sealed record ForgotRequest(string Phone);
+
+    private sealed record ResetRequest(string Phone, string Code, string NewPassword);
+
     private sealed record OrderItem(Guid Id, string MessageText);
 
     private sealed record OrdersResponse(OrderItem[] Items, string? NextCursor);
@@ -190,6 +194,54 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
             "Kaldır yeni kaynakların takma adla bağlanmasını durdurur: bugünkü gibi kişinin kendi beyanıyla geçici satır");
     }
 
+    // ── Anahtarda yalnız silinmiş asıl kayıt varken ────────────────────────────
+
+    /// <summary>"Anahtarda asıl kayıt var" dört yolda tek tanımdır ve KVKK ile silinmiş asıl kaydı da sayar (S5 kural 5): eski
+    /// yazımla açılmış gerçek öbür hesap (X) silinmiş olsa da takma ada bakılmaz. Telefonu doğrulanmamış Shopper eski yazımla
+    /// kaydolur (X aday: geçici satır yok, bağ beklemede); OTP'den sonra da bağ beklemede kalır, doğrulanmış telefonu R'yi kanıtlasa
+    /// da R'ye gitmez. OTP yolunun olağan adayları silinmişleri almaz; takma ad kapısı onlardan bağımsız varlığa bakar.</summary>
+    [Fact]
+    public async Task OTP_sonrasi_anahtarda_silinmis_asil_kayit_varken_takma_ada_bakilmaz()
+    {
+        var license = await SeedLicenseAsync();
+        var phone = TestPhone.NewE164();
+        await SeedFixedAsync(license, phone);
+        await SeedPurgedCanonicalAsync(license.LicenseId, WrongUsername);
+        var (client, shopperId) = await RegisterAsync(license.Code, phone, WrongUsername);
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0, "silinmiş X aday sayılır: geçici satır açılmaz");
+
+        await VerifyPhoneAsync(client, phone);
+
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().BeNull(
+            "anahtarda silinmiş asıl kayıt var: OTP yolu da takma ada bakmaz, bağ beklemede");
+        (await OrderTextsAsync(client, license.LicenseId)).Should().BeEmpty("R'nin siparişleri açılmaz");
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0);
+    }
+
+    /// <summary>Aynı kural telefonu ZATEN doğrulanmış Shopper için: eski yazımla katılınca silinmiş X aday sayılır, bağ
+    /// beklemede kalır; bekleyen bağı bağlayan öbür yol (parola sıfırlaması, ResetPassword → bekleyen bağlar) da takma ada bakmaz.
+    /// Sonuç Shopper'ın telefonunu ne zaman doğruladığına bağlı değildir. Doğrulama veritabanında işaretlenir: OTP kodu harcansaydı
+    /// sıfırlama kodu telefonun soğuma süresine takılırdı.</summary>
+    [Fact]
+    public async Task Dogrulanmis_shopper_anahtarda_silinmis_asil_kayit_varken_sifirlamada_da_beklemede_kalir()
+    {
+        var first = await SeedLicenseAsync();
+        var license = await SeedLicenseAsync();
+        var phone = TestPhone.NewE164();
+        await SeedFixedAsync(license, phone);
+        await SeedPurgedCanonicalAsync(license.LicenseId, WrongUsername);
+        var (client, shopperId) = await RegisterAsync(first.Code, phone, $"u{Guid.NewGuid():N}");
+        await MarkPhoneVerifiedAsync(shopperId);
+
+        await JoinAsync(client, license.Code, WrongUsername);
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().BeNull("katılma silinmiş X'i aday sayar");
+        await ResetViaSmsAsync(phone);
+
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().BeNull(
+            "anahtarda silinmiş asıl kayıt var: sıfırlamanın bağlaması da takma ada bakmaz");
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0);
+    }
+
     // ── Tohum ──────────────────────────────────────────────────────────────────
 
     /// <summary>Yayıncı (kiracı) ve lisansı; kod Shopper'ın kayıt ve katılma kapısıdır.</summary>
@@ -268,6 +320,22 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
         return id;
     }
 
+    /// <summary>Lisansta eski yazımla açılmış, sonra KVKK ile silinmiş bağımsız bir asıl kayıt (X): kişisel alanları boş,
+    /// adı ve anahtarı yerinde.</summary>
+    private async Task SeedPurgedCanonicalAsync(Guid licenseId, string username)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var row = new WpfCustomerProjection
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, Platform = Platform, Username = username,
+            UpdatedAt = DateTimeOffset.UtcNow.AddDays(-2),
+        };
+        row.MarkPurged(DateTimeOffset.UtcNow.AddDays(-1));
+        db.WpfCustomerProjections.Add(row);
+        await db.SaveChangesAsync();
+    }
+
     // ── Uçlar ──────────────────────────────────────────────────────────────────
 
     /// <summary>Kayıt; dönen istemci Shopper'ın erişim anahtarını taşır.</summary>
@@ -295,6 +363,28 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
     {
         (await client.PostAsJsonAsync("/api/v1/shopper/broadcasters/join", new JoinRequest(code, Platform, username)))
             .StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    /// <summary>Telefonu doğrulanmış Shopper: doğrulama anı veritabanına yazılır (OTP kodu harcanmaz).</summary>
+    private async Task MarkPhoneVerifiedAsync(Guid shopperId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var shopper = await db.Shoppers.SingleAsync(s => s.Id == shopperId);
+        shopper.PhoneVerifiedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>Parola sıfırlaması (SMS kodu, sonra yeni parola, üretilmiş): bekleyen bağları da bağlamayı dener.</summary>
+    private async Task ResetViaSmsAsync(string phone)
+    {
+        using var anonymous = _factory.CreateClient();
+        (await anonymous.PostAsJsonAsync("/api/v1/shopper/auth/forgot-password", new ForgotRequest(phone)))
+            .StatusCode.Should().Be(HttpStatusCode.Accepted);
+        var code = Regex.Match(_factory.Sms.Sent.Last(m => m.Phone == phone).Text, @"\d{6}").Value;
+        (await anonymous.PostAsJsonAsync("/api/v1/shopper/auth/reset-password",
+                new ResetRequest(phone, code, $"yeni-{Guid.NewGuid():N}")))
+            .StatusCode.Should().Be(HttpStatusCode.NoContent);
     }
 
     /// <summary>Siparişlerim: Shopper'ın o lisansta gördüğü siparişlerin metinleri.</summary>

@@ -123,6 +123,40 @@ public sealed class UsernameFixOpenRequestsRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// Satır sorusunun kuralı tek yerdedir: ret denetimi (<see cref="UsernameFixSubjectReader.ReasonsAsync"/>) kişinin önceden
+    /// okunmuş açık kayıtlarını aşırı yüklemeye verir, kendi kopyası yoktur. Kişinin okuması tembeldir: satırın kendi kaydı yoksa
+    /// hiç istenmez; varsa bir kez istenir ve kesişim verilen kümeyle kurulur (soru veritabanında başka açık kayıt aramaz).
+    /// </summary>
+    [Fact]
+    public async Task Satir_sorusu_verilen_kisi_okumasiyla_ayni_kurali_uygular()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var group = $"g-{Guid.NewGuid():N}";
+        var wrong = Guid.ParseExact(await _kit.SeedProjectionAsync(group), "N");
+        var other = await _kit.SeedProjectionAsync(group);
+        var (ofOther, _) = await RequestAsync(other, await _kit.SeedReleasedSessionAsync(), now.AddHours(-2));
+        using var di = _factory.Services.CreateScope();
+        var questions = di.ServiceProvider.GetRequiredService<UsernameFixOpenRequests>();
+        var reads = 0;
+        Func<Task<IReadOnlyList<Guid>>> Open(params Guid[] open) => () =>
+        {
+            reads++;
+            return Task.FromResult<IReadOnlyList<Guid>>(open);
+        };
+
+        (await questions.RowHasOpenAsync(_kit.LicenseId, wrong, Open(ofOther), CancellationToken.None))
+            .Should().BeFalse("T'nin satırında kayıt yok");
+        reads.Should().Be(0, "satırın kendi kaydı yokken kişinin okuması istenmez");
+
+        var otherId = Guid.ParseExact(other, "N");
+        (await questions.RowHasOpenAsync(_kit.LicenseId, otherId, Open(ofOther), CancellationToken.None))
+            .Should().BeTrue("X'in kaydı kişinin açık kayıtlarında");
+        (await questions.RowHasOpenAsync(_kit.LicenseId, otherId, Open(), CancellationToken.None))
+            .Should().BeFalse("açık kayıtlar verilen kümedir: boşsa kesişim yok");
+        reads.Should().Be(2, "kayıt varken kişinin okuması soru başına bir kez");
+    }
+
+    /// <summary>
     /// Ret denetiminde aynı kişi anahtarının açık kayıtları bir kez okunur (plan Görev 7 dilim E, madde 6), kilit altındaki
     /// yeniden okumayla: T'nin grubundaki M R'nin grubuna taşınır, M'nin kişisi T'ninkidir (aynı <c>g:</c> anahtarı). Satır
     /// sorusu (T'nin kendi isteği: <c>open-payment-request</c>) ve kişi sorusu (M'nin kişisi:

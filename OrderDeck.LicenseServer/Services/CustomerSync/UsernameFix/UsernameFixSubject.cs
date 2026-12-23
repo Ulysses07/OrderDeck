@@ -152,22 +152,13 @@ public sealed class UsernameFixSubjectReader(
             return open;
         }
 
+        // T'nin kendi satırının (ve kopyalarının) açık isteği: kuralın tek tanımı UsernameFixOpenRequests'te, kişinin açık
+        // kayıtları yukarıdaki tek okumadan.
         if (!UsernameFixGroupRule.SameGroup(wrong.GroupId, UsernameFixGroupRule.RealGroupOf(real))
-            && await RowHasOpenAsync(s, OpenOfAsync, ct))
+            && await openRequests.RowHasOpenAsync(s.LicenseId, wrong.Id, () => OpenOfAsync(wrong), ct))
             reasons.Add(UsernameFixReasons.OpenPaymentRequest);
         if (await MovingPersonHasOpenAsync(s, OpenOfAsync)) reasons.Add(UsernameFixReasons.PersonKeyChangeOpenRequest);
         return reasons;
-    }
-
-    /// <summary>T'nin kendi satırının (ve kopyalarının) açık isteği (<see cref="UsernameFixOpenRequests.RowHasOpenAsync"/>'in
-    /// kuralı): önce satırın kendi kayıtları, kişinin açık kayıtları yalnız kayıt varsa okunur.</summary>
-    private async Task<bool> RowHasOpenAsync(
-        UsernameFixSubject s, Func<WpfCustomerProjection, Task<IReadOnlyList<Guid>>> openOf, CancellationToken ct)
-    {
-        var own = await openRequests.OwnRecordIdsAsync(s.LicenseId, s.Wrong.Id, ct);
-        if (own.Count == 0) return false;
-        var open = await openOf(s.Wrong);
-        return own.Any(open.Contains);
     }
 
     /// <summary>

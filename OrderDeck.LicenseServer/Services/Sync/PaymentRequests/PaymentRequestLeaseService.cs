@@ -174,7 +174,8 @@ public sealed class PaymentRequestLeaseService
     /// Önce kişinin GUID'li üyelerinin müşteri satırı kilidi (customer-sync, paylaşımlı, <see cref="CustomerLockTimeout"/>),
     /// sonra kişi kilit altında yeniden kurulur, en son ödeme isteği kilitleri kurulan kişiyle alınır. Yeniden kurulan kişi
     /// kilitlenmemiş bir asıl kayda varırsa (kilit beklenirken üye birleştirildi) deneme geri alınır ve küme genişletilerek
-    /// bir kez daha denenir; sürerse 409 <c>members-stale</c> (istemci kişiyi yeniden kurar).
+    /// bir kez daha denenir; sürerse 409 <c>members-stale</c> (istemci kişiyi yeniden kurar). Uzantısı (b) adımındakiyle aynı:
+    /// sunucunun grubu (son kurulan kişinin; grupsuz kişide boş).
     /// </summary>
     private async Task<PaymentRequestReply> BeginLockedAsync(
         Guid licenseId, BeginInput begin, PaymentPerson person, CancellationToken ct)
@@ -210,9 +211,13 @@ public sealed class PaymentRequestLeaseService
                         "payment-requests/begin: kişi yeniden denemede de kilitlenmemiş {Count} asıl kayda vardı, 409 "
                         + "members-stale (license={LicenseId}, replica={ReplicaId}, record={RecordId})",
                         unlocked.Count, licenseId, begin.ReplicaId, begin.RecordId);
+                    // Uzantı (b) adımındakiyle aynı anlamda: sunucunun grubu (§6.4-b), istemcinin çözülmüş üyeleri değil.
                     return Fail(StatusCodes.Status409Conflict, CodeMembersStale,
                         "Müşteri grupları eşitleniyor; kişi yeniden kurulup tekrar denenmeli.",
-                        new Dictionary<string, object?> { ["members"] = person.Members });
+                        new Dictionary<string, object?>
+                        {
+                            ["members"] = await _people.ServerGroupAsync(licenseId, person.GroupId, ct),
+                        });
                 }
 
                 await SalesCommandLock.AcquireAsync(

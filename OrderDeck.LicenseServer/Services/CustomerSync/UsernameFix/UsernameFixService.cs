@@ -280,9 +280,11 @@ public sealed class UsernameFixService(
     /// <list type="bullet">
     ///   <item>Rotadaki hesap kiracının bir projeksiyonudur ve kartın herhangi bir hesabı olabilir (kopya ya da grup üyesi):
     ///   asıl kaydına çözülür, kişisi kartınki gibi okunur (<see cref="PersonScopeReader.ReadAsync"/>).</item>
-    ///   <item>Takma ad aynı lisanstadır ve güncel hedefi (kopya zinciriyle çözülmüş asıl kayıt; kartın gösterdiği hesap) o
-    ///   kişinin bir üyesidir; değilse <see cref="UsernameAliasRemoval.NotFound"/>: başka kişinin ve başka kiracının takma adı
-    ///   kaldırılamaz. Zaten kaldırılmışsa hiçbir şey yazılmaz, kilit de alınmaz.</item>
+    ///   <item>Takma ad aynı lisanstadır ve güncel hedefi (kopya zinciriyle, en çok <see cref="CustomerIdResolver.MaxHops"/>
+    ///   adımda çözülmüş asıl kayıt) o kişinin bir üyesidir; değilse <see cref="UsernameAliasRemoval.NotFound"/>: başka kişinin
+    ///   ve başka kiracının takma adı kaldırılamaz. Bu, kartın gösterdiği hesaptır yalnız düz zincirde: kart takma adı tek
+    ///   adımla bağlar (düz zincir varsayımı ve kalan pencere <see cref="UsernameAliasReader.OfTargetsAsync"/>'te). Zaten
+    ///   kaldırılmışsa hiçbir şey yazılmaz, kilit de alınmaz.</item>
     ///   <item><b>Serileşme.</b> İşlem açılır (InMemory'de işlem ve kilit yok), takma adın yazımının anahtar kilidi
     ///   (<see cref="SalesCommandLock.UsernameKeyResource"/>) özel kipte alınır (<see cref="CustomerLockTimeout"/>; tek kilit,
     ///   başka kilit istemez). Düzeltme aynı kaynağı özel, form alınışı paylaşımlı kipte tutar: takma adı okumuş bir alınış
@@ -292,7 +294,9 @@ public sealed class UsernameFixService(
     ///   commit'inden sonra okur, kaldırılmış bulur ve yine <see cref="UsernameAliasRemoval.Removed"/> döner; ikinci denetim
     ///   satırı yok, an ezilmez. Değilse an ve kaldıran eleman (sahipte boş) yazılır; denetim satırının kaydı
     ///   (<see cref="IAuditService.LogCustomerEventAsync"/>) ikisini aynı kayıtta yazar, sonra commit. Denetimin hedefi kiracı
-    ///   hesabıdır, ayrıntısı yalnız Id: takma ad, kaynağı (T), güncel hedefi ve eleman.</item>
+    ///   hesabıdır, ayrıntısı yalnız Id: takma ad, kaynağı (T), güncel hedefi ve eleman. Denetim servisi kaydetmediyse
+    ///   (izleyicide değişiklik kaldıysa) <see cref="InvalidOperationException"/>: işlem geri alınır, hiçbir şey yazılmaz
+    ///   (500; düzeltmedeki koruma).</item>
     /// </list>
     /// </summary>
     /// <param name="actor">Kaldıran; okumalar onun kiracısıyla süzülür.</param>
@@ -342,6 +346,12 @@ public sealed class UsernameFixService(
             actor.CustomerId.ToString(),
             new { aliasId = held.Id, sourceId = held.SourceCustomerId, targetId = target, operatorId = actor.OperatorId },
             actor.Ip, ct);
+        // Kaydı denetim satırının kaydı yapar (IAuditService: çağıranın işleminde kaydeder, istisnayı yutmaz; Apply'daki
+        // koruma). Kaydetmediyse an ve kaldıran izleyicide kalmıştır, commit hiçbir şey yazmadan 204 döndürürdü: istisna
+        // işlemi geri alır.
+        if (db.ChangeTracker.HasChanges())
+            throw new InvalidOperationException(
+                "Takma adın Kaldır'ının kaydı yapılmadı: denetim servisi kaydetmedi; işlem geri alınır.");
         if (transaction is not null) await transaction.CommitAsync(ct);
         logger.LogInformation(
             "Yazım düzeltmesinin takma adı kaldırıldı (lisans {LicenseId}, takma ad {AliasId}, T {SourceId} → {TargetId})",

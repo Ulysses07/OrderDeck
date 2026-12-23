@@ -119,6 +119,11 @@ public sealed class PanelUsernameFixController : ControllerBase
     /// <c>not-eligible</c>
     /// (+ <see cref="ReasonsExtension"/>; takma ad indeksinin ihlali <c>alias-exists</c>), <c>different-license</c>,
     /// <c>already-merged-elsewhere</c> (+ <see cref="CanonicalIdExtension"/>). 409'larda hiçbir şey yazılmaz.
+    /// <para><b>Gövdenin biçim hataları</b> (bozuk JSON; <c>requestId</c> boş dize ya da GUID olmayan metin) eyleme hiç girmez:
+    /// çerçevenin otomatik 400'üdür (<c>[ApiController]</c>, doğrulama ProblemDetails'i; başlık <c>invalid-request</c> değil,
+    /// <c>no-store</c> yok) ve kapatma anahtarından önce gelir, anahtar kapalıyken de 400'dür. Bilinçli: yukarıdaki sıra iyi
+    /// biçimli gövdeler içindir (öbür panel POST uçlarıyla aynı); panel her zaman iyi biçimli gövde gönderir ve bilinmeyen 400'ü
+    /// genel metne çevirir.</para>
     /// </summary>
     /// <param name="wrongId">T: kartın hesabı ya da gruplu kartta "Bağlı hesaplar"da seçilen hesap.</param>
     /// <param name="request">Gövde: önizlemenin sürüm belirteçleri ve çakışma seçimleri.</param>
@@ -169,9 +174,10 @@ public sealed class PanelUsernameFixController : ControllerBase
         return await _fixes.RemoveAliasAsync(Actor(), customerId, alias, ct) switch
         {
             UsernameAliasRemoval.Removed => NoContent(),
+            UsernameAliasRemoval.NotFound => NotFound(),
             UsernameAliasRemoval.Busy =>
                 Problem(title: UsernameFixReasons.Busy, statusCode: StatusCodes.Status409Conflict),
-            _ => NotFound(),
+            var unknown => throw new InvalidOperationException($"Bilinmeyen takma ad kaldırma sonucu: {unknown}"),
         };
     }
 

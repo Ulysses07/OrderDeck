@@ -13,6 +13,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+using OrderDeck.LicenseServer.Services.IntakeForm;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -26,7 +27,7 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// §9 #7, §16-4, S4, S5 kural 7). Düzeltme ve takma adın Kaldır'ı kaynağı özel, form alınışı paylaşımlı kipte alır.
 /// <list type="bullet">
 ///   <item>Herkese açık form sayfası kilidi süresinde alamazsa girdiyi koruyup iletiyle yeniden çizilir; hiçbir şey
-///   yazılmaz, kilit bırakılınca aynı gönderim kaydedilir.</item>
+///   yazılmaz (alınışın bağlamı da reddedilen gönderimi izlemez), kilit bırakılınca aynı gönderim kaydedilir.</item>
 ///   <item>Kaldır serileşir: kilit dolunca 409 <c>busy</c> ve yazım yok; eşzamanlı iki Kaldır tek denetim satırı yazar; form
 ///   alınışı ile Kaldır birbirini bekler, ikinci gelen birincinin commit'inden sonra okur.</item>
 /// </list>
@@ -133,6 +134,48 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
             again.StatusCode.Should().Be(HttpStatusCode.Redirect, "kilit bırakılınca aynı gönderim kaydedilir");
         (await SubmissionsAsync(kit)).Should().ContainSingle().Which.InstagramUsername.Should().Be(handle);
         (await IysEventsAsync("+90" + national)).Should().BeTrue("kontrol: başarılı gönderim İYS olayını yazar");
+    }
+
+    /// <summary>
+    /// Meşgul yolu istek kapsamındaki bağlamı temiz bırakır (bütün dal düzeltmesi W7H madde 67): alınış yazımın anahtar kilidini
+    /// süresinde alamaz, işlemi geri alınır ve <see cref="SalesCommandRejection"/> çağırana çıkar. Bağlam reddedilen gönderimi
+    /// ve İYS onayını izlemeye devam etseydi aynı istekte sonradan yapılan bir kayıt onları diske indirirdi. Servis form
+    /// sayfasının çağırdığı gibi kendi kapsamında çağrılır (SMS onaylı, doğrulanmış hesaplı lisans: İYS olayı ve onay satırı da
+    /// izleyiciye girer); retten sonra bağlamda eklenen, değişen ya da silinen varlık kalmaz ve aynı bağlamla yapılan kayıt
+    /// hiçbir satır yazmaz.
+    /// </summary>
+    [Fact]
+    public async Task Anahtar_kilidi_dolunca_alinisin_baglaminda_reddedilen_gonderim_kalmaz()
+    {
+        var kit = _kit;
+        var slug = await IntakeConfigAsync(kit);
+        var configId = await kit.Sales.ReadDbAsync(db => db.IntakeFormConfigs.AsNoTracking()
+            .Where(c => c.Slug == slug).Select(c => c.Id).SingleAsync());
+        var (handle, _) = NewSpellings();
+        var phone = TestPhone.NewE164();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var intake = scope.ServiceProvider.GetRequiredService<IntakeFormService>();
+
+        await using (await LockHolder.KeyAsync(
+                         _cs, kit.LicenseId, UsernameFixTestKit.Instagram, WpfCustomerProjection.IdentityKeyOf(handle),
+                         SalesCommandLock.ExclusiveMode))
+        {
+            var submit = () => intake.SaveSubmissionAsync(
+                configId, youTubeUsername: null, instagramUsername: handle, facebookUsername: null, tikTokUsername: null,
+                legacyUsername: handle, fullName: $"ad-{Guid.NewGuid():N}", address: $"adres-{Guid.NewGuid():N}",
+                phone: phone, email: $"e{Guid.NewGuid():N}@example.com", tckn: null, whatsAppConsent: false,
+                smsConsent: true, ipAddress: null, userAgent: null);
+            await submit.Should().ThrowAsync<SalesCommandRejection>("alınış yazımın anahtar kilidini süresinde alamadı");
+        }
+
+        db.ChangeTracker.Entries()
+            .Where(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted)
+            .Select(e => e.Metadata.ClrType.Name)
+            .Should().BeEmpty("işlem geri alındı: bağlam reddedilen gönderimi ve İYS onayını izlemez");
+        (await db.SaveChangesAsync()).Should().Be(0, "aynı bağlamla yapılan kayıt hiçbir satır yazmaz");
+        (await SubmissionsAsync(kit)).Should().BeEmpty("gönderim yazılmaz");
+        (await IysEventsAsync(phone)).Should().BeFalse("İYS onay olayı da yazılmaz");
     }
 
     // ── Kaldır ────────────────────────────────────────────────────────────────
