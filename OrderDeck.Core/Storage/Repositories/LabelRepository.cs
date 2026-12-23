@@ -942,6 +942,11 @@ public sealed class LabelRepository
     ///
     /// Kişi bazına indirgeme burada YAPILMAZ; <see cref="PeriodReportBuilder"/>
     /// yapar (GroupId ile mükerrer kişi birleştirme).
+    ///
+    /// <para>Bekleyen yönlendirmeli kopyanın emekli yerel adı (göç 055, <c>"&lt;ad&gt;#&lt;Id&gt;"</c>) satıra özgün
+    /// adıyla girer (<see cref="CustomerIdentity.UnretiredUsernameOf"/>, bütün dal düzeltmesi madde 71): rapor
+    /// <c>Username</c>'i yalnız gösterir (hesap sütunu, adsız kişinin etiketi); YouTube'da kanal kimliği tanıtıcıya
+    /// ancak özgün hâliyle çevrilir. Kişi anahtarı GroupId/CustomerId'dir, addan etkilenmez.</para>
     /// </summary>
     public IReadOnlyList<PeriodAccountRow> GetPeriodAccountRows(long fromUnix, long toUnix)
     {
@@ -978,7 +983,7 @@ public sealed class LabelRepository
             new { fromUnix, toUnix }).ToList();
 
         return rows.Select(r => new PeriodAccountRow(
-            r.CustomerId, r.GroupId, r.Platform, r.Username, r.DisplayName,
+            r.CustomerId, r.GroupId, r.Platform, CustomerIdentity.UnretiredUsernameOf(r.Username, r.CustomerId), r.DisplayName,
             r.FullName, r.Tckn, r.Phone, r.Address, r.City, r.District, r.Email,
             r.LastSeenAt, r.Day, r.LastPrintedAt, r.OrderCount, r.TotalAmount)).ToList();
     }

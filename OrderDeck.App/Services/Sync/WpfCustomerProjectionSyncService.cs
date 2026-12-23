@@ -333,12 +333,28 @@ public sealed class WpfCustomerProjectionSyncService
 
     /// <summary>
     /// Sunucu bu Id'yi bir asıl kaydın KOPYASI olarak bağladı (S6/S7). Asıl kayıt yerelde
-    /// varsa yerel satır ona taşınır; yoksa (TargetMissing) yapılacak şey yok — akış asıl
-    /// kaydı indirdiğinde taşınır: aynı anahtarlı kopya kimlik sahibi olarak (U4), farklı
-    /// anahtarlı kopya (yazım düzeltmesi, "@" ikizi) akıştaki kendi yönlendirmesinin bekleyen
-    /// satırıyla (göç 055, <see cref="CustomerSyncRepository.RekeyToLocal"/>). Ödeme akışındaki
+    /// varsa yerel satır ona taşınır; yoksa (TargetMissing; kopya partiden sonra değiştiyse
+    /// Deferred) depo yönlendirmeyi aynı işlemde bekletir ve kopyanın yerel kimliğini emekliye
+    /// ayırır (göç 055, bütün dal düzeltmesi madde 73, W7I inceleme S1,
+    /// <see cref="CustomerSyncRepository.RekeyToLocal(string, string, long, long)"/>): akış
+    /// asıl kaydı indirdiğinde kopya, anahtarı aynı da olsa farklı da, bekleyen satırıyla taşınır;
+    /// asıl kayıttan önce aynı yazımla inen başka bir asıl kayda taşınmaz. Ödeme akışındaki
     /// müşteri taşınmaz (U13): depo kaynağı kararla aynı işlemde yeniden gönderime koyar ve
     /// yönlendirmeyi bekletir, sonraki turun yanıtı yönlendirmeyi yeniden getirir.
+    /// <para><b>Kabul edilen pencere (madde 73; W7I inceleme K1, K2 — karar yöneticide).</b> Asıl
+    /// kayıt yerelde değilken istemci kopyanın anahtarının asılınkiyle aynı olup olmadığını bilemez:
+    /// aynı anahtarlı olağan kopya da emekliye ayrılır. Asıl kayıt yerelde açılana kadar aynı kişinin
+    /// sohbet ya da form girişi emekli satırla eşleşmez, yeni bir yerel satır açar (o da gönderilip
+    /// aynı asıl kayda katlanır). Bu tur müşteri akışının turundan çağrıldıysa pencere o turun akış
+    /// sayfasına kadar sürer; satış turunun ya da ödeme kirasının ön gönderiminden, zamanlayıcıdan ya
+    /// da kapanış gönderiminden çağrıldıysa müşteri akışının bir sonraki turuna (≤30 sn) kadar. Lisansa
+    /// katılan ya da lisansı değişen bilgisayarda ilk tam gönderim akışın ilk sayfasından önce koşar:
+    /// öbür bilgisayarda da olan bütün müşteriler pencereye girer, pencere yetişme boyunca açık kalır.</para>
+    /// <para><b>Geç bağlanan kopyanın KVKK boşaltması</b> (madde 31, 72): yanıt kopyayı silme kararı
+    /// daha önce inmiş (yerelde açılmamış) bir asıl kayda bağlarsa depo kopyayı aynı işlemde silme
+    /// kuralıyla boşaltır; yerelde VAR OLAN silinmiş asıl kayda taşırsa etiket metnini boşaltır (W7I
+    /// inceleme S2, K4). Boşaltma görünür kalır: partinin yönlendirmeleri bitince (kilit çekişmesiyle
+    /// erken bitse de) parti başına bir Information satırı, yalnız sayılar.</para>
     /// <para><b>Taşıma fırlatırsa</b> iki ayrı yol: kilit çekişmesi (SQLITE_BUSY/LOCKED — başka bir
     /// yazım yazma kilidini bütçeden uzun tuttu) geçicidir: kalan yönlendirmeler denenmez,
     /// <c>LockContention</c> döner ve çağıran turu imleci İLERLETMEDEN bitirir — parti sonraki
@@ -355,17 +371,23 @@ public sealed class WpfCustomerProjectionSyncService
     {
         if (redirects is null || redirects.Count == 0) return (0, 0, false);
         var now = _clock.UnixNow();
-        int rekeyed = 0, waiting = 0;
+        int rekeyed = 0, waiting = 0, copiesScrubbed = 0, labelTextsScrubbed = 0;
         foreach (var r in redirects)
         {
             try
             {
-                switch (_sync.RekeyToLocal(r.Id.ToString("N"), r.CanonicalId.ToString("N"), pushedThroughSeq, now))
+                var result = _sync.RekeyToLocal(r.Id.ToString("N"), r.CanonicalId.ToString("N"), pushedThroughSeq, now,
+                    out var copies, out var labelTexts);
+                copiesScrubbed += copies;
+                labelTextsScrubbed += labelTexts;
+                switch (result)
                 {
                     case RekeyResult.Rekeyed: rekeyed++; break;
-                    case RekeyResult.TargetMissing: waiting++; break;  // asıl kayıt akışla gelince taşınır (U4; farklı anahtarda bekleyen satır, göç 055)
+                    // Hedef yoksa bekleyen satır yazıldı (madde 73), asıl kayıt akışla gelince taşınır; hedef kopyanın kendisine
+                    // çözülüyorsa yazım yok.
+                    case RekeyResult.TargetMissing: waiting++; break;
                     case RekeyResult.Busy: waiting++; break;           // U13: ödeme akışı sürüyor; depo aynı işlemde yeniden kuyruğa koydu
-                    case RekeyResult.Deferred: waiting++; break;       // kopya partiden sonra değişti; sonraki gönderim götürür
+                    case RekeyResult.Deferred: waiting++; break;       // kopya partiden sonra değişti (yönlendirme bekletildi); sonraki gönderim götürür
                     case RekeyResult.SourceMissing: break;             // yerelde yok (zaten taşınmış) — yapılacak şey yok
                 }
             }
@@ -374,6 +396,7 @@ public sealed class WpfCustomerProjectionSyncService
                 _log.LogWarning(ex,
                     "Müşteri {From} → {To} yerel taşıma kilit çekişmesine takıldı; tur bitti, parti sonraki turda yeniden gönderilecek",
                     r.Id, r.CanonicalId);
+                LogLateCopyScrubs(copiesScrubbed, labelTextsScrubbed);
                 return (rekeyed, waiting, true);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -382,7 +405,18 @@ public sealed class WpfCustomerProjectionSyncService
                     r.Id, r.CanonicalId);
             }
         }
+        LogLateCopyScrubs(copiesScrubbed, labelTextsScrubbed);
         return (rekeyed, waiting, false);
+    }
+
+    /// <summary>Madde 72: yanıtın silinmiş asıl kayda bağladığı kopyaların commit edilmiş boşaltması görünür kalır — parti başına
+    /// tek Information satırı, yalnız sayılar (Id yok).</summary>
+    private void LogLateCopyScrubs(int copies, int labelTexts)
+    {
+        if (copies + labelTexts > 0)
+            _log.LogInformation(
+                "KVKK silme: gönderim yanıtının silinmiş asıl kayda bağladığı {Copies} kopya silme kuralıyla boşaltıldı, {LabelTexts} etiketin metni boşaltıldı",
+                copies, labelTexts);
     }
 
     /// <summary>Kilit çekişmesi (başka bir yazım yazma kilidini bütçeden uzun tuttu) geçicidir —
