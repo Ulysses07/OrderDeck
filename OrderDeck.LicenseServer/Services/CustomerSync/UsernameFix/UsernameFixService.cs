@@ -1,7 +1,9 @@
+using Hangfire;
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Audit;
+using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.ShopperLinking;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
@@ -83,6 +85,10 @@ public sealed record UsernameFixOutcome(
 ///   sonra aynı anahtara yazılmış etkin takma ad) <c>not-eligible</c> + <c>alias-exists</c>. Üçünde de işlem geri alınır ve
 ///   hiçbir şey yazılmaz (R'nin ilk kaydı da); yeniden denemek güvenlidir. Kişi kapsamlı satış komutları 2. adımın kargo
 ///   kilidinde bekler, bu yarışa girmez.</item>
+///   <item>Commit'ten sonra geç yazım süpürmesi (<see cref="UsernameFixSweepJob"/>, spec §10): kilit almayan bir yazıcının
+///   (panelin Bakiye Ekle'si gibi) T'yi commit'ten önce çözüp taşımanın okumasından sonra yazdığı kayıt kopyada kalmasın diye
+///   bir kez hemen, bir kez de <see cref="UsernameFixSweepJob.Delay"/> sonrasına zamanlanmış (Hangfire). Düzeltme commit
+///   edilmiştir: ikisinin hatası günlüğe yazılır, yanıt 200 kalır (<see cref="SweepAsync"/>).</item>
 /// </list>
 /// Gövde denetimi her şeyden önce gelir: <c>into</c> GUID değilse 404 (önizlemeyle aynı), <c>requestId</c> yok ya da boşsa ya
 /// da sürüm belirteçleri 8 baytlık base64 değilse 400. Kapatma anahtarını ve T'nin Id'sini denetleyici denetler. Hiçbir ret bir
@@ -99,6 +105,8 @@ public sealed class UsernameFixService(
     IAuditService audit,
     CustomerIdResolver customerIds,
     TcknProtector tckn,
+    UsernameFixSweepJob sweep,
+    IBackgroundJobClient jobs,
     ILogger<UsernameFixService> logger)
 {
     /// <summary>Müşteri kilitlerinin bütün küme için bekleme süresi (spec §10 adım 1, §20): kısa, dolarsa 409 <c>busy</c> ve
@@ -223,7 +231,48 @@ public sealed class UsernameFixService(
             "Yazım düzeltmesi uygulandı (lisans {LicenseId}, T {WrongId} → R {RealId}, takma ad {AliasId}): {Orders} sipariş, {Shipments} kargo dosyası, {Links} uygulama bağı, {Balances} bakiye taşındı; {Unbound} bağ R'yi kanıtlamadı, {Bound} bekleyen Shopper R'ye bağlandı; {Listed} form gönderimi listeye girdi, {Conflicting} farklı telefonlu",
             held.LicenseId, wrongId, realId, fix.Alias.Id, counts.Orders, counts.Shipments, counts.Links, counts.Balances,
             linked.UnboundLinks.Count, linked.BoundShopperIds.Count, fix.Listed, fix.Conflicting);
+
+        // 8. Geç yazımlar: commit'ten sonra bir süpürme hemen, bir tane de zamanlanmış; hataları yanıtı değiştirmez.
+        await SweepAsync(held.LicenseId, wrongId, ct);
         return Succeeded(new UsernameFixResult(requestId, N(held.Real.Id), fix.Alias.Id));
+    }
+
+    /// <summary>
+    /// Geç yazım süpürmesi (spec §10 "Geç yazım süpürmesi", plan Görev 8): commit'ten sonra bir kez hemen
+    /// (<see cref="UsernameFixSweepJob.RunAsync"/>, isteğin bağlamında; izleyiciyi kendisi temizler), bir kez de
+    /// <see cref="UsernameFixSweepJob.Delay"/> sonrasına Hangfire'a zamanlanmış. Düzeltme commit edilmiştir, geri alınmaz: ikisinin
+    /// de hatası yutulur ve günlüğe yazılır (<c>ShippingStepTrigger</c> deseni); hemen süpürme düşerse zamanlanmış olan yine
+    /// zamanlanır. Günlük yalnız Id, hatanın türü ve SQL numarasını yazar: istisnanın iletisi değer taşıyabilir. Tür ve numara
+    /// Hangfire istemcisinin sarmalayıcısından (<see cref="BackgroundJobClientException"/>) değil, sarılan nedenden okunur.
+    /// </summary>
+    /// <param name="licenseId">T'nin lisansı.</param>
+    /// <param name="wrongId">Düzeltilen satır (T).</param>
+    /// <param name="ct">İptal; yalnız hemen süpürmeye geçer, zamanlanmış iş Hangfire'ın jetonuyla koşar.</param>
+    private async Task SweepAsync(Guid licenseId, Guid wrongId, CancellationToken ct)
+    {
+        try
+        {
+            await sweep.RunAsync(licenseId, wrongId, ct);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                "Yazım düzeltmesinin hemen süpürmesi düştü (lisans {LicenseId}, T {WrongId}; {Error}, sql={SqlNumber}); düzeltme kalıcı, zamanlanmış süpürme yeniden dener",
+                licenseId, wrongId, ex.GetType().Name, BankPaymentDecisionService.SqlNumberOf(ex));
+        }
+
+        try
+        {
+            jobs.Schedule<UsernameFixSweepJob>(
+                j => j.RunAsync(licenseId, wrongId, CancellationToken.None), UsernameFixSweepJob.Delay);
+        }
+        catch (Exception ex)
+        {
+            var cause = ex is BackgroundJobClientException { InnerException: { } inner } ? inner : ex;
+            logger.LogWarning(
+                "Yazım düzeltmesinin zamanlanmış süpürmesi kuyruğa alınamadı (lisans {LicenseId}, T {WrongId}; {Error}, sql={SqlNumber}); düzeltme kalıcı",
+                licenseId, wrongId, cause.GetType().Name, BankPaymentDecisionService.SqlNumberOf(cause));
+        }
     }
 
     /// <summary>

@@ -24,7 +24,8 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///
 /// Rotadaki Id bir kopya olabilir (A5b: eski bağlantı/sekme ya da eski
 /// sürümün Id'si): her uç onu önce asıl kayda çözer, işlem asıl kayıtla
-/// yapılır — kopyaya asla bakiye satırı açılmaz.
+/// yapılır — kopyaya asla bakiye satırı açılmaz (çözümle kayıt arasında
+/// birleşen satır için bkz. ApplyTransactionAsync).
 /// </summary>
 [ApiController]
 [Route("api/panel/customers/{wpfCustomerId:guid}/balance")]
@@ -650,10 +651,19 @@ public sealed class PanelCustomerBalanceController : ControllerBase
     ///
     /// F02 (2026-09-09 denetimi): Balance okuma-hesapla-yazma ile güncellenir;
     /// UpdatedAt concurrency token'ı sayesinde eşzamanlı bir yazım araya girerse
-    /// SaveChanges DbUpdateConcurrencyException fırlatır. O durumda satır DB'den
-    /// yeniden yüklenir, delta tekrar uygulanır ve (istenmişse) negatif-bakiye
-    /// kontrolü GÜNCEL değer üzerinden tekrarlanır. Böylece hem cache ledger
-    /// toplamından kopamaz hem de yetersiz-bakiye kuralı yarışta delinemez.
+    /// SaveChanges DbUpdateConcurrencyException fırlatır. O durumda deneme baştan
+    /// kurulur: satır DB'den taze okunur, delta tekrar uygulanır ve (istenmişse)
+    /// negatif-bakiye kontrolü GÜNCEL değer üzerinden tekrarlanır. Böylece hem
+    /// cache ledger toplamından kopamaz hem de yetersiz-bakiye kuralı yarışta
+    /// delinemez.
+    ///
+    /// <para>Araya giren yazım satırın birleştirilmesi olabilir (yazım düzeltmesi spec 2026-12-22 §10 "Geç yazım
+    /// süpürmesi"): kopyanın bakiyesi asıl kayda eklenmiş, kendi satırı 0'lanmıştır. Deltayı aynı Id'ye yeniden uygulamak
+    /// parayı görünmeyen kopyada bırakırdı. Bu yüzden yeniden denemede izleyici temizlenir, asıl kayıt
+    /// <see cref="CustomerIdResolver"/> ile yeniden çözülür, hareket de delta da yeni asıl kaydın satırına yazılır (satırı
+    /// yoksa açılır). Satırın hiç bakiye satırı yokken ekleme jetonla korunmadığı için çakışma ve yeniden deneme olmaz; o
+    /// hâlde kopyaya düşen parayı düzeltmenin geç yazım süpürmesi taşır
+    /// (<see cref="Services.CustomerSync.UsernameFix.UsernameFixSweepJob"/>).</para>
     /// </summary>
     /// <returns>false = işlem bakiyeyi sıfırın altına düşürürdü, hiçbir şey yazılmadı.</returns>
     private async Task<bool> ApplyTransactionAsync(
@@ -663,62 +673,63 @@ public sealed class PanelCustomerBalanceController : ControllerBase
     {
         const int maxAttempts = 3;
         var now = DateTimeOffset.UtcNow;
-
-        _db.CustomerBalanceTransactions.Add(new CustomerBalanceTransaction
-        {
-            Id = Guid.NewGuid(),
-            LicenseId = licenseId,
-            WpfCustomerId = wpfCustomerId,
-            Amount = amount,
-            Kind = kind,
-            OriginalAmount = originalAmount,
-            ShippingDeducted = shippingDeducted,
-            Reason = reason,
-            ReversesTransactionId = reverses,
-            CreatedByCustomerId = createdByCustomerId,
-            CreatedAt = now,
-        });
-
-        var existing = await _db.CustomerBalances
-            .FirstOrDefaultAsync(b => b.LicenseId == licenseId && b.WpfCustomerId == wpfCustomerId, ct);
-        if (existing is null)
-        {
-            if (disallowNegative && amount < 0) return false;
-            _db.CustomerBalances.Add(new CustomerBalance
-            {
-                Id = Guid.NewGuid(),
-                LicenseId = licenseId,
-                WpfCustomerId = wpfCustomerId,
-                Balance = amount,
-                UpdatedAt = now,
-            });
-            // Yeni satır insert'i token'la korunmaz; eşzamanlı iki "ilk yazım"
-            // unique (LicenseId, WpfCustomerId) index'ine takılır → gürültülü
-            // DbUpdateException (500), istemci yeniden dener. Bilinçli tercih.
-            await _db.SaveChangesAsync(ct);
-            return true;
-        }
-
-        existing.Balance += amount;
-        existing.UpdatedAt = now;
+        var transactionId = Guid.NewGuid();
+        var target = wpfCustomerId;
+        var stamp = now;
 
         for (var attempt = 1; ; attempt++)
         {
+            _db.CustomerBalanceTransactions.Add(new CustomerBalanceTransaction
+            {
+                Id = transactionId,
+                LicenseId = licenseId,
+                WpfCustomerId = target,
+                Amount = amount,
+                Kind = kind,
+                OriginalAmount = originalAmount,
+                ShippingDeducted = shippingDeducted,
+                Reason = reason,
+                ReversesTransactionId = reverses,
+                CreatedByCustomerId = createdByCustomerId,
+                CreatedAt = now,
+            });
+
+            var existing = await _db.CustomerBalances
+                .FirstOrDefaultAsync(b => b.LicenseId == licenseId && b.WpfCustomerId == target, ct);
+            if (existing is null)
+            {
+                if (disallowNegative && amount < 0) return false;
+                _db.CustomerBalances.Add(new CustomerBalance
+                {
+                    Id = Guid.NewGuid(),
+                    LicenseId = licenseId,
+                    WpfCustomerId = target,
+                    Balance = amount,
+                    UpdatedAt = stamp,
+                });
+                // Yeni satır insert'i token'la korunmaz; eşzamanlı iki "ilk yazım"
+                // unique (LicenseId, WpfCustomerId) index'ine takılır → gürültülü
+                // DbUpdateException (500), istemci yeniden dener. Bilinçli tercih.
+                await _db.SaveChangesAsync(ct);
+                return true;
+            }
+
+            existing.Balance += amount;
+            existing.UpdatedAt = stamp;
             if (disallowNegative && existing.Balance < 0) return false;
             try
             {
                 await _db.SaveChangesAsync(ct);
                 return true;
             }
-            catch (DbUpdateConcurrencyException ex) when (attempt < maxAttempts)
+            catch (DbUpdateConcurrencyException) when (attempt < maxAttempts)
             {
-                // Araya başka yazım girdi: bakiyeyi DB'deki güncel değere çek,
-                // deltayı yeniden uygula. Added durumundaki ledger satırı
-                // izlenmeye devam eder, sonraki SaveChanges'te yine insert edilir.
-                foreach (var entry in ex.Entries)
-                    await entry.ReloadAsync(ct);
-                existing.Balance += amount;
-                existing.UpdatedAt = DateTimeOffset.UtcNow;
+                // Araya başka yazım girdi; satırın birleştirilmesi de olabilir (özet). Deneme baştan kurulur: izleyici
+                // temizlenir (geri alınan ledger satırı da), asıl kayıt yeniden çözülür, sonraki tur hareketi ve deltayı
+                // onun taze satırına yazar.
+                _db.ChangeTracker.Clear();
+                target = await _customerIds.CanonicalOfAsync(licenseId, target, ct);
+                stamp = DateTimeOffset.UtcNow;
             }
         }
     }
