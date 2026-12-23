@@ -191,8 +191,9 @@ public sealed class UsernameFixCandidateTests : IClassFixture<UsernameFixCandida
     /// Sipariş sayısı ve son sipariş adayın asıl kaydı ve kopyaları üzerindendir (spec §16-1): kopyanın ve kopyanın kopyasının
     /// siparişleri asıl kaydın satırına girer, en son siparişin anı kopyadan gelse de. İkisi de kartın satış tanımıyla sayılır
     /// (spec §16-1; bütün dal düzeltmesi madde 43): basılmamış, iptal edilmiş, kargo ücreti ve onaysız yedek satırları ne
-    /// sayıya ne son siparişe girer, daha yeni olsalar da; aynı hesap kartta aynı sayıyla görünür. Kopyalar ayrı satır olmaz;
-    /// siparişsiz adayda ve yalnız satış dışı satırları olan adayda sayı 0, son sipariş null.
+    /// sayıya ne son siparişe girer, daha yeni olsalar da; tek hesaplı aday kartta aynı sayıyla görünür (gruplu kişinin kartı
+    /// bütün üyeleri sayar). Kopyalar ayrı satır olmaz; siparişsiz adayda ve yalnız satış dışı satırları olan adayda sayı 0, son
+    /// sipariş null: ikisi de satışı olmayanlar olarak en sonda, Id sırasıyla.
     /// </summary>
     [Fact]
     public async Task Siparis_sayisi_kopyalarin_siparislerini_icerir()
@@ -237,7 +238,7 @@ public sealed class UsernameFixCandidateTests : IClassFixture<UsernameFixCandida
         using var card = await kit.Sales.Client.GetAsync($"/api/panel/customers/{Hex(real)}");
         var raw = await card.Content.ReadAsStringAsync();
         card.StatusCode.Should().Be(HttpStatusCode.OK, raw);
-        Json(raw).GetProperty("orderCount").GetInt32().Should().Be(3, "aynı hesap kartta aynı sayıyla görünür");
+        Json(raw).GetProperty("orderCount").GetInt32().Should().Be(3, "tek hesaplı aday kartta aynı sayıyla görünür");
     }
 
     /// <summary>

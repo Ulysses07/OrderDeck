@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Domain;
@@ -95,6 +96,56 @@ public sealed class PanelUsernameIdentityRelationalTests : IAsyncLifetime
         (card.GetProperty("username").GetString(), card.GetProperty("displayName").GetString())
             .Should().Be((pair.Real.Username, pair.Real.FullName), "kural kartta uygulanır");
         card.GetProperty("usernameFix").GetProperty("aliases").GetArrayLength().Should().Be(1, "etkin takma ad kartta");
+    }
+
+    /// <summary>
+    /// Kartın okuma sırası (W7F incelemesi K2): kart takma adı en yeni siparişten sonra okur, liste ve arama gibi. RCSI'da her
+    /// komut kendi anlık görüntüsünü görür; düzeltme takma adı ve T'nin siparişinin taşınmasını birlikte commit eder. Kanca
+    /// düzeltmeyi kartın ilk sipariş okumasının hemen önünde yazar: kart taşınan siparişi de takma adı da görür, R'nin
+    /// kimliğini ve "eski yazım" satırını gösterir. Takma ad siparişlerden önce okunsaydı kart taşınan siparişi takma adsız
+    /// görür ve eski yazımı kimlik olarak gösterirdi.
+    /// </summary>
+    [Fact]
+    public async Task Kart_takma_adi_en_yeni_siparisten_sonra_okur()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var now = DateTimeOffset.UtcNow;
+        var real = await kit.RowAsync(realName, shape: r => r.FullName = $"ad-{Guid.NewGuid():N}");
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        await kit.OrderAsync(real, shape: o => o.UpdatedAt = now.AddDays(-2));
+        var moved = await kit.OrderAsync(wrong, shape: o => o.UpdatedAt = now.AddDays(-3));
+
+        _factory.Queries.Arm(
+            when: text => text.Contains("[Orders]", StringComparison.Ordinal),
+            before: async () =>
+            {
+                // Düzeltmenin yazdıkları: T kopya olur, siparişi R'ye UpdatedAt = now ile taşınır, takma ad R'ye bağlanır.
+                await kit.UpdateAsync(wrong, r => r.MergedIntoId = real.Id);
+                await kit.Sales.WithDbAsync(async db =>
+                {
+                    var order = await db.Orders.SingleAsync(o => o.Id == moved.Id);
+                    (order.CustomerId, order.UpdatedAt) = (Hex(real), DateTimeOffset.UtcNow);
+                });
+                await kit.AliasAsync(wrong, real.Id);
+            });
+        string raw;
+        try
+        {
+            using var resp = await kit.Sales.Client.GetAsync($"/api/panel/customers/{Hex(real)}");
+            raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        }
+        finally
+        {
+            _factory.Queries.Disarm();
+        }
+
+        var card = JsonSerializer.Deserialize<JsonElement>(raw, Web);
+        (card.GetProperty("username").GetString(), card.GetProperty("displayName").GetString())
+            .Should().Be((real.Username, real.FullName), "kart taşınan siparişi gördüyse takma adı da görür");
+        card.GetProperty("usernameFix").GetProperty("aliases").GetArrayLength()
+            .Should().Be(1, "aynı okumada eski yazım satırı da gelir");
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────

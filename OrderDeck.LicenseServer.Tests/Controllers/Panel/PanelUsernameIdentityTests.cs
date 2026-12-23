@@ -24,9 +24,10 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// bağımsızdır (spec §9, §17); testler anahtar kapalıyken koşar. KVKK: takma adın hedefi silinmişse kimlik
 /// "(silinmiş hesap)"tır, ne hedefin kullanıcı adı ne eski yazım yanıta geçer. Arama tanıtıcıyı liste ve kartın kuralıyla
 /// hesaplar (YouTube kanal kimlikli R'de <c>@handle</c>), platformu iki tarafta harf duyarsız karşılaştırır ve sipariş
-/// isabetinin tarihî adına dokunmaz; ad sıralı liste ve imleci kuralın sonucuyla kurulur; R sonradan S'ye birleşirse üç
-/// ekran S'yi gösterir. Kuralın SQL çevirisi ve sorgu sayısı <see cref="PanelUsernameIdentityRelationalTests"/>'te. Kişisel
-/// veri yoktur: adlar ve metinler kimliklerden üretilir, telefonlar <see cref="TestPhone"/>'dan.
+/// isabetinin tarihî adına dokunmaz; ad sıralı liste ve imleci kuralın sonucuyla kurulur; R sonradan S'ye birleşirse takma ad
+/// S'yi izler: S'nin en yeni siparişi taşınan T siparişi olduğunda üç ekran S'yi gösterir. Kuralın SQL çevirisi ve sorgu
+/// sayısı <see cref="PanelUsernameIdentityRelationalTests"/>'te. Kişisel veri yoktur: adlar ve metinler kimliklerden üretilir,
+/// telefonlar <see cref="TestPhone"/>'dan.
 /// </summary>
 public sealed class PanelUsernameIdentityTests : IClassFixture<ApiFactory>
 {
@@ -270,10 +271,14 @@ public sealed class PanelUsernameIdentityTests : IClassFixture<ApiFactory>
     }
 
     /// <summary>
-    /// Review Focus 5 (bütün dal düzeltmesi madde 41): T → R düzeltmesinden sonra R de S'ye birleşir. Birleştirme R'nin
-    /// siparişlerini (taşınan T siparişi dahil) S'ye taşır ve T'nin zincirini S'ye düzleştirir; takma adın yazılı hedefi R
-    /// kalır. Kural takma adı güncel asıl kayda bağlar: liste, kart ve arama S'nin kimliğini gösterir, ne eski yazımı ne R'nin
-    /// kullanıcı adını.
+    /// Review Focus 5 (bütün dal düzeltmesi madde 41): T → R düzeltmesinden sonra R de S'ye birleşir; takma adın yazılı hedefi R
+    /// kalır. Tohum birleşmenin sonucunu kurar: R ve T S'nin kopyasıdır (zincir S'ye düzleşmiş), R'nin siparişleri (taşınan T
+    /// siparişi dahil) S'nin anahtarındadır ve S'nin en yeni siparişi taşınan T siparişidir (ön koşul olarak denetlenir). O
+    /// durumda kural takma adı güncel asıl kayda bağlar: liste, kart ve arama S'nin kimliğini gösterir, ne eski yazımı ne R'nin
+    /// kullanıcı adını. Gerçek birleştirme taşıdığı her siparişe aynı <c>UpdatedAt</c>'i yazar
+    /// (<see cref="CustomerIdentityMerger.RepointReferencesAsync"/>): R'nin kendi siparişi taşınan T siparişiyle berabere kalır
+    /// ve en yeni olarak o seçilirse S'nin satırı R'nin yazımını gösterir. Bu kuralın değil, takma adsız birleşmenin önceden var
+    /// olan davranışıdır (spec §7: başka hiçbir durumda bugünkü davranış değişmez); test onu kapsamaz.
     /// </summary>
     [Fact]
     public async Task R_S_ye_birlesince_liste_kart_ve_arama_S_yi_gosterir()

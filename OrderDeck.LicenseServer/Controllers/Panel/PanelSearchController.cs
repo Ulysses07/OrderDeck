@@ -38,9 +38,9 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// okunur; o sipariş müşterinin asıl kaydına hedeflenen bir takma adın yazımını taşıyorsa (düzeltmenin R'ye taşıdığı T
 /// siparişi) kimlik asıl kaydınkidir (<see cref="UsernameIdentityRule"/>; istek başına tek takma ad sorgusu). Tanıtıcı o zaman
 /// liste ve kartın kuralıyla hesaplanır (<see cref="CustomerIdentity.HandleOf"/>, girdileri asıl kaydın görünen adı ve ad
-/// soyadı; <see cref="UsernameIdentityMap.CanonicalNamesOf"/>): YouTube kanal kimlikli R üç ekranda aynı <c>@handle</c>'la
-/// görünür. Eski yazımla arama taşınan siparişten R'yi bulur ve R'yi gösterir (spec §4, yan etki). Sipariş isabeti tarihî
-/// adını korur.</para>
+/// soyadı; <see cref="UsernameIdentityMap.ResolveWithNames"/>, kimlikle aynı eşleşmeden): YouTube kanal kimlikli R üç ekranda
+/// aynı <c>@handle</c>'la görünür. Eski yazımla arama taşınan siparişten R'yi bulur ve R'yi gösterir (spec §4, yan etki).
+/// Sipariş isabeti tarihî adını korur.</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/search")]
@@ -138,10 +138,10 @@ public sealed class PanelSearchController : ControllerBase
         var customers = customerHits
             .Select(c =>
             {
-                var (platform, username, displayName) =
-                    identityRule.Resolve(c.CustomerId, c.Platform, c.Username, c.DisplayName);
-                var handle = identityRule.CanonicalNamesOf(c.CustomerId, c.Platform, c.Username) is { } canonical
-                    ? CustomerIdentity.HandleOf(platform, username, displayName, canonical.DisplayName, canonical.FullName)
+                var (platform, username, displayName, canonical) =
+                    identityRule.ResolveWithNames(c.CustomerId, c.Platform, c.Username, c.DisplayName);
+                var handle = canonical is { } names
+                    ? CustomerIdentity.HandleOf(platform, username, displayName, names.DisplayName, names.FullName)
                     : CustomerHandle.For(platform, username, displayName);
                 return c with
                 {
