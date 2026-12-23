@@ -3,6 +3,7 @@ using System.Linq;
 using System.Text.RegularExpressions;
 using Dapper;
 using FluentAssertions;
+using FluentAssertions.Execution;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
@@ -83,6 +84,18 @@ public sealed class CustomerInvoiceBlockMigrationTests
                        SET InvoiceTitle = @title, InvoiceTaxNumber = @vkn, InvoiceTaxOffice = 'Kadıköy',
                            InvoiceChangedAt = 42
                      WHERE Id = @id", new { id, title = Title, vkn = TestVkn.NewValid() });
+    }
+
+    /// <summary>İki bayrağı verilen ham sayılarla dolu blok (unvan, vergi no, daire), açık damga 42 ile (tetikleyici
+    /// basmaz).</summary>
+    private static void WriteBlockWithFlags(InMemorySqlite db, string id, long declared, long sameAsShipping)
+    {
+        using var c = db.Open();
+        c.Execute(@"UPDATE Customer
+                       SET InvoiceTitle = @title, InvoiceTaxNumber = @vkn, InvoiceTaxOffice = 'Kadıköy',
+                           InvoiceEInvoiceDeclared = @declared, InvoiceAddressSameAsShipping = @sameAsShipping,
+                           InvoiceChangedAt = 42
+                     WHERE Id = @id", new { id, title = Title, vkn = TestVkn.NewValid(), declared, sameAsShipping });
     }
 
     [Fact]
@@ -214,23 +227,30 @@ public sealed class CustomerInvoiceBlockMigrationTests
     public void Bosu_bosla_degistirmek_blogu_damgalamaz()
     {
         // Vergi nosu iki yanda da boşken blok boştur: parçaların boştan boşa ya da boştan doluya geçişi düzenleme
-        // değil. Damgalansaydı taze damgalı boş blok kaldırma olarak öbür bilgisayarlara yayılırdı.
+        // değil. Damgalansaydı taze damgalı boş blok kaldırma olarak öbür bilgisayarlara yayılırdı. NULL → 0 beyan ve
+        // NULL → 1 "aynı adres" etkisiz yazım örneğidir: bayrağın okunan değeri değişmez, "değişti" ölçütü zaten tutmaz.
+        // Son iki satır bayrağı okunan değerden farklıya geçirir: "değişti" ölçütü tutar, satır yalnız vergi no kapısı
+        // yüzünden damgasız kalır. Satırlar tek kapsamda denetlenir: kapı kalkarsa düşen her satır ayrı görünür.
         var (db, repo) = Fresh();
         using var _d = db;
         var transitions = new[]
         {
             "InvoiceTitle = ''", "InvoiceTitle = 'x'", "InvoiceEInvoiceDeclared = 0",
             "InvoiceAddressSameAsShipping = 1", "InvoiceTaxNumber = '   '",
+            "InvoiceEInvoiceDeclared = 1", "InvoiceAddressSameAsShipping = 0",
         };
-        foreach (var set in transitions)
+        using (new AssertionScope())
         {
-            var id = $"t-{Array.IndexOf(transitions, set)}";
-            repo.Insert(Chat(id, $"izleyici-{Guid.NewGuid():N}"));
+            foreach (var set in transitions)
+            {
+                var id = $"t-{Array.IndexOf(transitions, set)}";
+                repo.Insert(Chat(id, $"izleyici-{Guid.NewGuid():N}"));
 
-            using (var c = db.Open())
-                c.Execute($"UPDATE Customer SET {set} WHERE Id = @id", new { id });
+                using (var c = db.Open())
+                    c.Execute($"UPDATE Customer SET {set} WHERE Id = @id", new { id });
 
-            InvoiceStamp(db, id).Should().BeNull($"{set}: vergi no NULL iken blok boştur");
+                InvoiceStamp(db, id).Should().BeNull($"{set}: vergi no NULL iken blok boştur");
+            }
         }
 
         // Ön koşulun kanıtı: tetikleyici canlı. Vergi nosu gelince blok damgalanır; dolu → boş gerçek bir silmedir.
@@ -276,6 +296,56 @@ public sealed class CustomerInvoiceBlockMigrationTests
         {
             repo.Insert(Chat(id, $"izleyici-{Guid.NewGuid():N}"));
             WriteBlockWithNullFlags(db, id);
+            var block = repo.GetById(id)!.Invoice;
+            var before = NowMs();
+
+            using (var c = db.Open())
+                c.Execute($"UPDATE Customer SET {set} WHERE Id = @id", new { id });
+
+            repo.GetById(id)!.Invoice.Should().NotBe(block, $"{set}: okunan blok değişti");
+            InvoiceStamp(db, id).Should().BeInRange(before - 1000, NowMs() + 1000, $"{set} gerçek bir düzenleme");
+        }
+    }
+
+    [Fact]
+    public void Dolu_blokta_bayragi_ayni_dogruluk_degerli_baska_sayiyla_yazmak_damgalamaz()
+    {
+        // Masaüstü bayrağı doğruluk değeriyle okur (CustomerRepository.Flag: value != 0): ham SQL'in yazdığı 2, 1 ile
+        // aynı bloğu okutur. Ölçüt sayıları karşılaştırsaydı aynı okunan bloğa taze damga basılırdı (NULL → varsayılan
+        // kuralının aynısı).
+        var (db, repo) = Fresh();
+        using var _d = db;
+        foreach (var (id, set) in new[]
+                 {
+                     ("beyan", "InvoiceEInvoiceDeclared = 2"), ("adres", "InvoiceAddressSameAsShipping = 2"),
+                 })
+        {
+            repo.Insert(Chat(id, $"izleyici-{Guid.NewGuid():N}"));
+            WriteBlockWithFlags(db, id, declared: 1, sameAsShipping: 1);
+            var block = repo.GetById(id)!.Invoice;
+            block.Should().NotBeNull();
+
+            using (var c = db.Open())
+                c.Execute($"UPDATE Customer SET {set} WHERE Id = @id", new { id });
+
+            repo.GetById(id)!.Invoice.Should().Be(block, $"{set}: 1 ile aynı doğruluk değeri, aynı blok okunur");
+            InvoiceStamp(db, id).Should().Be(42, $"{set}: aynı okunan bloğa taze damga basılmaz");
+        }
+    }
+
+    [Fact]
+    public void Dolu_blokta_bayragin_dogruluk_degerini_degistirmek_damgalanir()
+    {
+        // Ölçüt körleşmedi: beyan 0 → 1 ve "aynı adres" 1 → 0 okunan bloğu değiştirir, gerçek düzenlemedir.
+        var (db, repo) = Fresh();
+        using var _d = db;
+        foreach (var (id, set) in new[]
+                 {
+                     ("beyan", "InvoiceEInvoiceDeclared = 1"), ("adres", "InvoiceAddressSameAsShipping = 0"),
+                 })
+        {
+            repo.Insert(Chat(id, $"izleyici-{Guid.NewGuid():N}"));
+            WriteBlockWithFlags(db, id, declared: 0, sameAsShipping: 1);
             var block = repo.GetById(id)!.Invoice;
             var before = NowMs();
 

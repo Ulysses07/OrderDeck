@@ -9,7 +9,8 @@ namespace OrderDeck.Tests.App;
 /// Müşteri kartının fatura satırı (spec 2026-12-23 §8; plan Görev 10): tür, unvan, vergi no, vergi dairesi, varsa
 /// e-Fatura beyanı ve fatura adresi tek satırda, " · " ile. Tür adı prototipin kart satırından: 10 haneli vergi no
 /// "Kurumsal (şirket)", 11 haneli "Kurumsal (şahıs şirketi)", blok yoksa "Bireysel". Beyan yoksa "Hayır" yazılmaz
-/// (prototipten bilinçli sapma, Görev 12 Step 5). Daire adı zaten "Vergi Dairesi" ile bitiyorsa ek tekrarlanmaz.
+/// (prototipten bilinçli sapma, Görev 12 Step 5). Daire adı zaten "Vergi Dairesi" ile ya da ayrı sözcük olarak "V.D." /
+/// "VD" ile bitiyorsa ek tekrarlanmaz; daire boşsa daire bölümü yazılmaz.
 /// </summary>
 public sealed class InvoiceTextTests
 {
@@ -47,12 +48,43 @@ public sealed class InvoiceTextTests
     {
         var vkn = TestVkn.NewValid();
 
-        // Türkçe harf duyarsız: büyük harfli yazımda "İ", küçük harflide "i".
-        foreach (var office in new[] { "Kadıköy Vergi Dairesi", "KADIKÖY VERGİ DAİRESİ", "kadıköy vergi dairesi" })
+        // Türkçe harf duyarsız: büyük harfli yazımda "İ", küçük harflide "i". İngilizce klavyeyle büyük harf ("I"):
+        // Türkçe kuralda "I", "ı"nın büyüğüdür; değişmez kültürün kuralıyla eşleşir.
+        foreach (var office in new[]
+                 {
+                     "Kadıköy Vergi Dairesi", "KADIKÖY VERGİ DAİRESİ", "kadıköy vergi dairesi", "KADIKOY VERGI DAIRESI",
+                 })
             InvoiceText.CardLine(SameAddress(vkn, office)).Should().Be(
                 $"Kurumsal (şirket) · Örnek Tekstil Ltd. Şti. · VKN/TCKN {vkn} · {office}"
                 + " · Fatura adresi: kargo adresiyle aynı",
                 $"\"{office}\" zaten daire adıyla bitiyor");
+    }
+
+    [Fact]
+    public void Kisaltmayla_biten_daire_adina_ek_yazilmaz()
+    {
+        var vkn = TestVkn.NewValid();
+
+        // Sonu ayrı bir sözcük olarak "V.D." ya da "VD" (harf duyarsız) olan daire eki taşır.
+        foreach (var office in new[] { "Kadıköy V.D.", "Kadıköy VD", "kadıköy v.d.", "Kadıköy vd" })
+            InvoiceText.CardLine(SameAddress(vkn, office)).Should().Be(
+                $"Kurumsal (şirket) · Örnek Tekstil Ltd. Şti. · VKN/TCKN {vkn} · {office}"
+                + " · Fatura adresi: kargo adresiyle aynı",
+                $"\"{office}\" kısaltmayla bitiyor");
+
+        // Ayrı sözcük değil (öncesinde boşluk yok): ek yazılır.
+        InvoiceText.CardLine(SameAddress(vkn, "Kadıköy-VD")).Should().Be(
+            $"Kurumsal (şirket) · Örnek Tekstil Ltd. Şti. · VKN/TCKN {vkn} · Kadıköy-VD Vergi Dairesi"
+            + " · Fatura adresi: kargo adresiyle aynı");
+    }
+
+    [Fact]
+    public void Daire_bossa_daire_bolumu_ayraciyla_yazilmaz()
+    {
+        var vkn = TestVkn.NewValid();
+
+        InvoiceText.CardLine(SameAddress(vkn, "")).Should().Be(
+            $"Kurumsal (şirket) · Örnek Tekstil Ltd. Şti. · VKN/TCKN {vkn} · Fatura adresi: kargo adresiyle aynı");
     }
 
     [Fact]

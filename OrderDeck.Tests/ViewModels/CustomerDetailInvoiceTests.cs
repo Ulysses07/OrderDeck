@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
@@ -46,6 +47,9 @@ public sealed class CustomerDetailInvoiceTests : IDisposable
         + "Bundan sonraki faturalar kişinin kendi bilgileriyle kesilir.";
     private const string ChangedMessage =
         "Bağlı hesaplar veya fatura bilgisi değişti. Bilgi görünüyorsa işlemi yeniden onaylayın.";
+    private const string BankScopeMessage = "Banka kapsamı değişti. Müşteri kartını yeniden açın.";
+    private const string UnverifiedMessage =
+        "Fatura bilgisinin güncel durumu doğrulanamadı. Müşteri kartını yeniden açın.";
 
     /// <summary>Bloğun sekiz parçası (damga ayrı), göç 056'nın kolonları.</summary>
     private static readonly string[] BlockColumns =
@@ -80,13 +84,43 @@ public sealed class CustomerDetailInvoiceTests : IDisposable
 
     public void Dispose() => _db.Dispose();
 
-    private CustomerDetailViewModel Card(IDrawerService? drawers = null, ILogger<CustomerDetailViewModel>? log = null)
+    /// <summary>Yazma kilidi kancası (<see cref="CustomerDetailViewModelTests"/>'teki <c>WriteLockHookDb</c>'nin aynası,
+    /// yalnız <see cref="AfterNextBegin"/>): kurulduktan sonra açılan ilk bağlantıda işlem başlarken
+    /// (<see cref="DbWrite.Begin"/>) bir kez çalışır.</summary>
+    private sealed class WriteLockHookDb(InMemorySqlite db) : IDbConnectionFactory
+    {
+        public Action? AfterNextBegin { get; set; }
+
+        public IDbConnection Open()
+        {
+            var inner = db.Open();
+            if (AfterNextBegin is not { } afterBegin) return inner;
+
+            var connection = new Mock<IDbConnection>();
+            connection.SetupGet(c => c.State).Returns(() => inner.State);
+            connection.Setup(c => c.CreateCommand()).Returns(inner.CreateCommand);
+            connection.Setup(c => c.Dispose()).Callback(inner.Dispose);
+            connection.Setup(c => c.BeginTransaction()).Returns(() =>
+            {
+                var transaction = inner.BeginTransaction();
+                AfterNextBegin = null;
+                afterBegin();
+                return transaction;
+            });
+            return connection.Object;
+        }
+    }
+
+    /// <param name="customers">Kartın deposu; verilmezse testin deposu (ör. <see cref="WriteLockHookDb"/> üstünde bir
+    /// depo verilir).</param>
+    private CustomerDetailViewModel Card(IDrawerService? drawers = null, ILogger<CustomerDetailViewModel>? log = null,
+        CustomerRepository? customers = null)
     {
         var clock = Mock.Of<IClock>(c => c.UnixNow() == 2_000L);
         var sessions = new SessionRepository(_db);
         var customerSvc = new CustomerService(_customers, sessions, _labels, clock);
         var labelSvc = new LabelService(_labels, customerSvc, _db, clock);
-        return new CustomerDetailViewModel(_customers, _labels, labelSvc, _giveaways,
+        return new CustomerDetailViewModel(customers ?? _customers, _labels, labelSvc, _giveaways,
             new StreamSessionService(sessions, clock), _stub.Client(), drawers: drawers, log: log);
     }
 
@@ -285,15 +319,31 @@ public sealed class CustomerDetailInvoiceTests : IDisposable
     [Fact]
     public void Blok_yoksa_satir_ve_kaldir_yok()
     {
-        // Bireysel form (vergi no yok); aynı kişinin silinmiş ama bloğu boşaltılmamış eski satırı (KVKK listesini
-        // bilmeyen önceki sürümün silmesi): kişinin canlı bloğu yok, silinmiş üyeden alan alınmaz.
+        // Bireysel form (vergi no yok); aynı kişinin silinmiş ama blok değerleri duran eski satırı: kişinin canlı bloğu
+        // yok, silinmiş üyeden alan alınmaz. Silme bloğu her sürümde boşaltır (bloğu bilmeyen önceki sürümünki de: göç
+        // 056'nın Customer_purge_invoice_au'su); kartın süzgeci savunma derinliğidir, değerler silmeden sonra PurgedAt'e
+        // dokunmadan geri yazılır.
         Form(Instagram, T1, invoice: null);
         var instagram = IdOf("instagram", IgHandle);
         var group = _customers.GetById(instagram)!.GroupId!;
-        Form(new[] { ("tiktok", TtHandle) }, T1, Company());
+        var oldBlock = Company();
+        Form(new[] { ("tiktok", TtHandle) }, T1, oldBlock);
         var old = IdOf("tiktok", TtHandle);
         _customers.SetGroupId(old, group);
-        using (var c = _db.Open()) c.Execute("UPDATE Customer SET PurgedAt = 1 WHERE Id = @old", new { old });
+        var columns = InvoiceBlock.ColumnsOf(oldBlock);
+        using (var c = _db.Open())
+        {
+            c.Execute("UPDATE Customer SET PurgedAt = 1 WHERE Id = @old", new { old });
+            c.Execute(@"UPDATE Customer SET InvoiceTitle = @Title, InvoiceTaxNumber = @TaxNumber,
+                               InvoiceTaxOffice = @TaxOffice, InvoiceEInvoiceDeclared = @EInvoiceDeclared,
+                               InvoiceAddressSameAsShipping = @AddressSameAsShipping
+                         WHERE Id = @old",
+                new
+                {
+                    old, columns.Title, columns.TaxNumber, columns.TaxOffice, columns.EInvoiceDeclared,
+                    columns.AddressSameAsShipping,
+                });
+        }
         _customers.GetById(old)!.Invoice.Should().NotBeNull("ön koşul: silinmiş satırda blok değerleri duruyor");
         var vm = Card(new Mock<IDrawerService>(MockBehavior.Strict).Object);
 
@@ -470,5 +520,88 @@ public sealed class CustomerDetailInvoiceTests : IDisposable
         vm.Load(ids[1]).Should().BeTrue();
         vm.InvoiceLine.Should().Be(InvoiceText.CardLine(fresh), "kaldırmadan sonra gönderilen form bloğu getirir");
         foreach (var id in ids) Stamp(id).Should().Be(removedAt + 1);
+    }
+
+    // ─── banka kapsamı ve hata (alıcı ödemeli işaretinin kardeş testlerinin aynası: CustomerDetailViewModelTests) ───
+    // Kapsam düşünce ileti "Şirket faturasını kaldır" düğmesinin yanında görünür (InvoiceMessage): düğme İletişim
+    // sekmesinde, alıcı ödemeli iletisi özet alanının sonunda.
+
+    [Fact]
+    public async Task Bankadan_acilan_kart_onay_beklerken_kapsam_degistiyse_blogu_kaldirmaz()
+    {
+        var block = Company();
+        Form(Both, T1, block);
+        var ids = Rows();
+        var before = ids.Select(Snapshot).ToList();
+        var confirmation = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        drawers.Setup(d => d.ShowAsync(RemoveTitle, It.IsAny<Func<Drawer, object>>())).Returns(confirmation.Task);
+        var scopeCurrent = true;
+        var vm = Card(drawers.Object);
+        vm.Load(ids[0], isBankScopeCurrent: () => scopeCurrent).Should().BeTrue();
+
+        var pending = vm.RemoveInvoiceCommand.ExecuteAsync(null);
+        VerifyConfirms(drawers, 1);
+        scopeCurrent = false;
+        confirmation.SetResult(true);
+        await pending;
+
+        ids.Select(Snapshot).Should().Equal(before, "sekiz parça, damga ve SyncSeq değişmez");
+        vm.InvoiceLine.Should().Be(InvoiceText.CardLine(block));
+        vm.InvoiceMessage.Should().Be(BankScopeMessage, "ileti \"Şirket faturasını kaldır\" düğmesinin yanında");
+    }
+
+    [Fact]
+    public async Task Bankadan_acilan_kart_yazma_kilidi_alinirken_kapsam_degistiyse_blogu_kaldirmaz()
+    {
+        var block = Company();
+        Form(Both, T1, block);
+        var ids = Rows();
+        var before = ids.Select(Snapshot).ToList();
+        var hook = new WriteLockHookDb(_db);
+        var scopeCurrent = true;
+        var checkedInsideWrite = false;
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        drawers.Setup(d => d.ShowAsync(RemoveTitle, It.IsAny<Func<Drawer, object>>()))
+            .Callback(() => hook.AfterNextBegin = () => scopeCurrent = false)
+            .ReturnsAsync(true);
+        var vm = Card(drawers.Object, customers: new CustomerRepository(hook));
+        vm.Load(ids[0], isBankScopeCurrent: () => scopeCurrent, isBankScopeCurrentOnWrite: _ =>
+        {
+            checkedInsideWrite = WriteScopeGuard.ActiveScope == nameof(DbWrite);
+            return scopeCurrent;
+        }).Should().BeTrue();
+
+        await vm.RemoveInvoiceCommand.ExecuteAsync(null);
+
+        VerifyConfirms(drawers, 1);
+        scopeCurrent.Should().BeFalse("ön koşul: kapsam yazma kilidi alınırken düştü");
+        checkedInsideWrite.Should().BeTrue("kapsam yazma kilidinin içinde yeniden denetlenir");
+        ids.Select(Snapshot).Should().Equal(before, "sekiz parça, damga ve SyncSeq değişmez");
+        vm.InvoiceLine.Should().Be(InvoiceText.CardLine(block));
+        vm.InvoiceMessage.Should().Be(BankScopeMessage, "ileti \"Şirket faturasını kaldır\" düğmesinin yanında");
+    }
+
+    [Fact]
+    public async Task Kaldirirken_baglanti_hata_verirse_ileti_gosterilir_hicbir_sey_yazilmaz()
+    {
+        var block = Company();
+        Form(Both, T1, block);
+        var ids = Rows();
+        var before = ids.Select(Snapshot).ToList();
+        var hook = new WriteLockHookDb(_db);
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        drawers.Setup(d => d.ShowAsync(RemoveTitle, It.IsAny<Func<Drawer, object>>()))
+            .Callback(() => hook.AfterNextBegin = () => throw new InvalidOperationException("deneme: bağlantı koptu"))
+            .ReturnsAsync(true);
+        var vm = Card(drawers.Object, customers: new CustomerRepository(hook));
+        vm.Load(ids[0]).Should().BeTrue();
+
+        await vm.RemoveInvoiceCommand.ExecuteAsync(null);
+
+        VerifyConfirms(drawers, 1);
+        ids.Select(Snapshot).Should().Equal(before, "hiçbir şey yazılmaz");
+        vm.InvoiceLine.Should().Be(InvoiceText.CardLine(block));
+        vm.InvoiceMessage.Should().Be(UnverifiedMessage);
     }
 }

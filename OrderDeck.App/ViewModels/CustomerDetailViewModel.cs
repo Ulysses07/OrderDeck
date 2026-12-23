@@ -464,7 +464,8 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     /// yapar, senkronla bütün bilgisayarlara yayılır. Kart önce yeniden okunur: canlı üyelerin (Id, blok damgası) kümesi
     /// gösterilenden farklıysa onay açılmaz, kart güncel hâliyle gösterilir. Onaydan sonra küme yazma kilidi altında yeniden
     /// doğrulanır (<see cref="CustomerRepository.TryClearInvoiceForPerson"/>), sonra kart yeniden okunur. Banka kapsamı
-    /// denetimi <see cref="ClearRecipientPaysAsync"/> gibi. Form kaydı silinmez.
+    /// denetimi <see cref="ClearRecipientPaysAsync"/> gibi; kapsam düşünce ileti düğmenin yanında da görünür
+    /// (<see cref="CheckInvoiceBankScope"/>). Form kaydı silinmez.
     /// </summary>
     [RelayCommand(CanExecute = nameof(CanRemoveInvoice))]
     private async Task RemoveInvoiceAsync()
@@ -473,10 +474,10 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
         try
         {
-            if (!CheckBankScope()) return;
+            if (!CheckInvoiceBankScope()) return;
             var displayed = _invoiceMembers;
             var card = _customers.GetPaymentPersonForCard(_customerId);
-            if (!CheckBankScope()) return;
+            if (!CheckInvoiceBankScope()) return;
             ShowPerson(card);
             ShowInvoice(card);
             var expected = _invoiceMembers;
@@ -498,7 +499,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
                 drawer => Views.Drawers.MessageDrawer.ForConfirm(drawer,
                     "Bu kişinin şirket adına fatura bilgisi bütün hesaplarından kaldırılsın mı? "
                     + "Bundan sonraki faturalar kişinin kendi bilgileriyle kesilir.", "Kaldır"));
-            if (!confirmed || !ReferenceEquals(_paymentPerson, person) || !CheckBankScope()) return;
+            if (!confirmed || !ReferenceEquals(_paymentPerson, person) || !CheckInvoiceBankScope()) return;
 
             var scopeCurrent = true;
             var writeGuard = _isBankScopeCurrentOnWrite;
@@ -508,6 +509,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
             if (!scopeCurrent)
             {
                 MarkBankScopeChanged();
+                InvoiceMessage = BankScopeChangedMessage;
                 return;
             }
 
@@ -524,6 +526,17 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
             _log?.LogWarning("Şirket faturası kaldırılamadı ({ErrorType})", ex.GetType().Name);
             InvoiceMessage = "Fatura bilgisinin güncel durumu doğrulanamadı. Müşteri kartını yeniden açın.";
         }
+    }
+
+    /// <summary>Kaldırmanın banka kapsamı denetimi (<see cref="CheckBankScope"/>): kapsam düşünce ileti
+    /// "Şirket faturasını kaldır" düğmesinin yanında da görünür (<see cref="InvoiceMessage"/>). Düğme İletişim
+    /// sekmesinde, <see cref="RecipientPaysMessage"/> özet alanının sonunda; ileti yalnız orada kalsaydı operatör
+    /// tıklamanın sonucunu görmeyebilirdi.</summary>
+    private bool CheckInvoiceBankScope()
+    {
+        if (CheckBankScope()) return true;
+        InvoiceMessage = BankScopeChangedMessage;
+        return false;
     }
 
     /// <summary>Kartın bakiye kimliği (server WpfCustomerProjection.Id): her zaman kişinin temsil satırı (spec 2026-12-21 §5,

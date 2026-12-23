@@ -10,9 +10,11 @@
 -- Damgalı boş blok bir değerdir: kaldırılmış ("Şirket faturasını kaldır").
 --   * Ekleme: yalnız vergi nosu dolu blok damgalanır (açık damga varsa o kalır).
 --   * Güncelleme: bir parça DEĞİŞTİ ve damga aynı UPDATE'te açıkça yazılMADIYSA damga = MAX(şimdi, eski damga + 1) (045'in
---     kuralı). Metin parçaları boşa göre (NULL, '' ve yalnız boşluk aynı boş), bayraklar InvoiceBlock.FromColumns'un
---     okumasıyla karşılaştırılır: NULL beyan 0, NULL "aynı adres" 1 sayılır. Ölçüt okumadan ayrılsaydı aynı okunan bloğa
---     taze damga basılırdı; o damga son yazan kazanır kuralıyla öbür bilgisayarın gerçek düzenlemesini yenebilirdi.
+--     kuralı). Metin parçaları boşa göre (NULL, '' ve yalnız boşluk aynı boş), bayraklar masaüstünün okuduğu doğruluk
+--     değeriyle karşılaştırılır (CustomerRepository.Flag: value != 0; NULL InvoiceBlock.FromColumns'un varsayılanı, beyan
+--     0, "aynı adres" 1): 0 yanlış, sıfırdan farklı her sayı doğru, ham yazımın 2'si 1 ile aynı bayrak. Ölçüt okumadan
+--     ayrılsaydı aynı okunan bloğa taze damga basılırdı; o damga son yazan kazanır kuralıyla öbür bilgisayarın gerçek
+--     düzenlemesini yenebilirdi.
 --     Masaüstü yazarları değerleri InvoiceBlock.ColumnsOf'tan alır (yazar sözleşmesi): ölçüt ile okuma aynı bloğu görür.
 --     Vergi nosu iki yanda da boşsa blok boştur: boş bloğun parçasını doldurmak ya da boşu boşla değiştirmek düzenleme
 --     değildir (damgalansaydı taze damgalı boş blok kaldırma olarak öbür bilgisayarlara yayılırdı).
@@ -28,6 +30,7 @@
 -- yeni. Tetikleyicilerde YALNIZ yerleşik SQL: uygulama fonksiyonu çağıran tetikleyici, uygulama fonksiyonlarını
 -- kaydetmeyen önceki sürüme geri dönüşte Customer'a bütün yazımları düşürürdü. Önceki sürüm şema 56'da çalışır, yeni
 -- kolonları yok sayar.
+-- GERİ DÖNÜŞ KVKK SAVUNMASI (Customer_purge_invoice_au, yeni): o sürümün silmesi (PurgedAt yazımı) bloğu da boşaltır.
 
 ALTER TABLE Customer ADD COLUMN InvoiceTitle                 TEXT;
 ALTER TABLE Customer ADD COLUMN InvoiceTaxNumber             TEXT;
@@ -91,8 +94,9 @@ BEGIN
      WHERE rowid = new.rowid;
 END;
 
--- Blok tek birim: sekiz parçadan biri değişince tek damga. Bayraklar FromColumns'un varsayılanıyla; vergi nosu iki
--- yanda da boşsa blok boştur (bkz. başlık).
+-- Blok tek birim: sekiz parçadan biri değişince tek damga. Bayraklar masaüstünün okuduğu doğruluk değeriyle
+-- (CustomerRepository.Flag: value != 0; NULL FromColumns'un varsayılanı); vergi nosu iki yanda da boşsa blok boştur
+-- (bkz. başlık).
 CREATE TRIGGER Customer_stamp_invoice_au
 AFTER UPDATE OF InvoiceTitle, InvoiceTaxNumber, InvoiceTaxOffice, InvoiceEInvoiceDeclared,
                 InvoiceAddressSameAsShipping, InvoiceCity, InvoiceDistrict, InvoiceAddress
@@ -103,8 +107,8 @@ WHEN (NULLIF(TRIM(old.InvoiceTitle), '') IS NOT NULLIF(TRIM(new.InvoiceTitle), '
       OR NULLIF(TRIM(old.InvoiceCity), '') IS NOT NULLIF(TRIM(new.InvoiceCity), '')
       OR NULLIF(TRIM(old.InvoiceDistrict), '') IS NOT NULLIF(TRIM(new.InvoiceDistrict), '')
       OR NULLIF(TRIM(old.InvoiceAddress), '') IS NOT NULLIF(TRIM(new.InvoiceAddress), '')
-      OR COALESCE(old.InvoiceEInvoiceDeclared, 0) IS NOT COALESCE(new.InvoiceEInvoiceDeclared, 0)
-      OR COALESCE(old.InvoiceAddressSameAsShipping, 1) IS NOT COALESCE(new.InvoiceAddressSameAsShipping, 1))
+      OR (COALESCE(old.InvoiceEInvoiceDeclared, 0) <> 0) IS NOT (COALESCE(new.InvoiceEInvoiceDeclared, 0) <> 0)
+      OR (COALESCE(old.InvoiceAddressSameAsShipping, 1) <> 0) IS NOT (COALESCE(new.InvoiceAddressSameAsShipping, 1) <> 0))
  AND (NULLIF(TRIM(old.InvoiceTaxNumber), '') IS NOT NULL OR NULLIF(TRIM(new.InvoiceTaxNumber), '') IS NOT NULL)
  AND new.InvoiceChangedAt IS old.InvoiceChangedAt
  AND NOT EXISTS (SELECT 1 FROM SyncApplyGuard)
@@ -133,6 +137,24 @@ WHEN NOT EXISTS (SELECT 1 FROM SyncApplyGuard)
 BEGIN
     UPDATE SyncSeqCounter SET Value = Value + 1 WHERE Id = 1;
     UPDATE Customer SET SyncSeq = (SELECT Value FROM SyncSeqCounter WHERE Id = 1)
+     WHERE rowid = new.rowid;
+END;
+
+-- Geri dönüş KVKK savunması (plan Görev 6 adım 4a). Önceki sürüm şema 56'da çalışır ve bloğu bilmez: KVKK silmesinin
+-- boşaltma atamalarında blok yok, blok silinen satırda kalırdı. PurgedAt yazılınca aynı satırın sekiz değer kolonu
+-- boşalır; gövde damgaya dokunmaz (öbür birimlerin damgaları gibi kalır). Kilitten bağımsız: akıştan inen silme de
+-- kapsanır. Bu sürümün silme yolları bloğu aynı UPDATE'te zaten boşaltır: WHEN tutmaz, tetikleyici hiçbir şey yazmaz.
+CREATE TRIGGER Customer_purge_invoice_au
+AFTER UPDATE OF PurgedAt ON Customer
+WHEN new.PurgedAt IS NOT NULL
+ AND (new.InvoiceTitle IS NOT NULL OR new.InvoiceTaxNumber IS NOT NULL OR new.InvoiceTaxOffice IS NOT NULL
+      OR new.InvoiceEInvoiceDeclared IS NOT NULL OR new.InvoiceAddressSameAsShipping IS NOT NULL
+      OR new.InvoiceCity IS NOT NULL OR new.InvoiceDistrict IS NOT NULL OR new.InvoiceAddress IS NOT NULL)
+BEGIN
+    UPDATE Customer SET
+        InvoiceTitle = NULL, InvoiceTaxNumber = NULL, InvoiceTaxOffice = NULL,
+        InvoiceEInvoiceDeclared = NULL, InvoiceAddressSameAsShipping = NULL,
+        InvoiceCity = NULL, InvoiceDistrict = NULL, InvoiceAddress = NULL
      WHERE rowid = new.rowid;
 END;
 

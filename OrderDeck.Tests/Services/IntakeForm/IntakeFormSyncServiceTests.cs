@@ -491,13 +491,14 @@ public sealed class IntakeFormSyncServiceTests
         // (false) gelince akıştaki fatura il, ilçe ve adresi bloğa geçer, kargo adresinin parçaları değil. Alan hiç
         // gelmezse "aynı" sayılır (formun varsayılanı): fatura adres parçaları dolu gelse de yazılmaz. Kargo ve fatura
         // il/ilçe/adresi birbirinden, il ve ilçe de birbirinden farklı: bloğa kargo parçası ya da yer değiştirmiş parça
-        // geçerse görülür.
+        // geçerse görülür. Beyan "aynı"nın gelen değerinden (false ya da yok) farklı, true: beyan argümanına "aynı"
+        // bayrağı karışırsa iki dalda da görülür.
         const string title = "Örnek Tekstil Ltd. Şti.";
         var vkn = TestVkn.NewValid();
         var flag = sameAsShipping is { } same ? $",\"invoiceAddressSameAsShipping\":{(same ? "true" : "false")}" : "";
         var (svc, repo, _, _) = Build(_ => FakeHttpMessageHandler.Json(200,
             $$"""
-            [{"id":"{{Guid.NewGuid()}}","username":"ornek_hesap","fullName":"Örnek Müşteri","address":"Kargo Sk. 3","city":"Ankara","district":"Çankaya","submittedAt":"2026-04-30T12:00:00Z","instagramUsername":"ornek_hesap","invoiceTitle":"{{title}}","invoiceTaxNumber":"{{vkn}}","invoiceTaxOffice":"Kadıköy","invoiceEInvoiceDeclared":false{{flag}},"invoiceCity":"İzmir","invoiceDistrict":"Konak","invoiceAddress":"Atatürk Cd. 1"}]
+            [{"id":"{{Guid.NewGuid()}}","username":"ornek_hesap","fullName":"Örnek Müşteri","address":"Kargo Sk. 3","city":"Ankara","district":"Çankaya","submittedAt":"2026-04-30T12:00:00Z","instagramUsername":"ornek_hesap","invoiceTitle":"{{title}}","invoiceTaxNumber":"{{vkn}}","invoiceTaxOffice":"Kadıköy","invoiceEInvoiceDeclared":true{{flag}},"invoiceCity":"İzmir","invoiceDistrict":"Konak","invoiceAddress":"Atatürk Cd. 1"}]
             """));
 
         (await svc.SyncOnceAsync()).Should().Be(1);
@@ -506,13 +507,13 @@ public sealed class IntakeFormSyncServiceTests
         (c.Address, c.City, c.District).Should().Be(("Kargo Sk. 3", "Ankara", "Çankaya"),
             "ön koşul: kargo adresi akıştan kendi birimine indi");
         if (sameAsShipping == false)
-            c.Invoice.Should().Be(new InvoiceBlock(title, vkn, "Kadıköy", EInvoiceDeclared: false,
+            c.Invoice.Should().Be(new InvoiceBlock(title, vkn, "Kadıköy", EInvoiceDeclared: true,
                     AddressSameAsShipping: false, City: "İzmir", District: "Konak", Address: "Atatürk Cd. 1"),
-                "'aynı' işaretsiz: bloğa formun fatura il, ilçe ve adresi yazılır");
+                "'aynı' işaretsiz: bloğa formun fatura il, ilçe ve adresi yazılır, beyan formunki");
         else
-            c.Invoice.Should().Be(new InvoiceBlock(title, vkn, "Kadıköy", EInvoiceDeclared: false,
+            c.Invoice.Should().Be(new InvoiceBlock(title, vkn, "Kadıköy", EInvoiceDeclared: true,
                     AddressSameAsShipping: true, City: null, District: null, Address: null),
-                "bayrak gelmedi: 'aynı' sayılır, fatura adres parçaları yazılmaz");
+                "bayrak gelmedi: 'aynı' sayılır, fatura adres parçaları yazılmaz, beyan formunki");
     }
 
     // ── FullName backfill (tek seferlik geriye-dönük düzeltme) ────────────
