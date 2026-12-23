@@ -602,6 +602,41 @@ public sealed class CustomerChangesPullServiceTests
     }
 
     [Fact]
+    public async Task Farkli_anahtarli_kopyanin_hedefi_sonra_silinmis_inerse_kopya_bosalir_ve_silinmis_asil_kayda_tasinir()
+    {
+        // Yazım düzeltmesi (spec 2026-12-22 §9 son paragraf, göç 055): kopyanın anahtarı asılınkinden farklı, yönlendirmesi asıl
+        // kayıttan önce gelir; asıl kaydın son hâli KVKK silmesi ve bu bilgisayara hiç inmedi. Silme kararı bekleyen kopyaya da
+        // ulaşır: asıl kayıt silinmiş satır olarak açılır, kopyanın etiketi ona taşınır, kişisel verisi kalmaz.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        using var fx = Build(after => after == 0
+            ? Page(6, Alias(copy, "ornekhesap", canonical, 4), Item(canonical, "ornek_hesap", 6) with { PurgedAt = T1 })
+            : Page(after));
+        var local = copy.ToString("N");
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+        using (var conn = fx.Db.Open())
+        {
+            conn.Execute("INSERT INTO StreamSession (Id, StartedAt) VALUES ('s1', 1)");
+            conn.Execute(@"INSERT INTO Label (Id, SessionId, CustomerId, Platform, Username, MessageText, Price, AddedAt)
+                           VALUES (@id, 's1', @local, 'tiktok', 'ornekhesap', 'A1', 10, 1)",
+                new { id = Guid.NewGuid().ToString("N"), local });
+        }
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        var real = canonical.ToString("N");
+        Exists(fx, local).Should().BeFalse("kopya silinmiş asıl kayda taşındı");
+        var c = fx.Customers.GetById(local)!;
+        c.Id.Should().Be(real, "kopyanın Id'si asıl kayda çözülür (U12)");
+        c.Phone.Should().BeNull();
+        c.FullName.Should().BeNull();
+        c.DisplayName.Should().Be("[Silindi]");
+        fx.Count("SELECT COUNT(*) FROM Label WHERE CustomerId = @real", new { real }).Should().Be(1);
+        fx.Count("SELECT COUNT(*) FROM CustomerPendingRedirect").Should().Be(0);
+    }
+
+    [Fact]
     public async Task Gecici_asil_kayit_yerelde_acilmaz_yerel_kimlik_sahibine_tasinmaz()
     {
         var squatter = Guid.NewGuid();

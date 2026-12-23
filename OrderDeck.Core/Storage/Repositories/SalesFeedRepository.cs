@@ -326,7 +326,7 @@ public sealed class SalesFeedRepository
             {
                 var outcome = draft is not null
                     ? CustomerSyncRepository.EnsureSalesDraft(conn, tx, draft.Id, draft.Platform, draft.Username,
-                        draft.DisplayName, draft.PurgedAt, now)
+                        draft.DisplayName, draft.PurgedAt, now, isBusy)
                     : CustomerExists(conn, tx, order.CustomerId)
                         ? SalesDraftOutcome.Exists
                         : throw new SalesFeedContractException($"Siparişin müşteri taslağı yan listede yok: {order.Id}.");

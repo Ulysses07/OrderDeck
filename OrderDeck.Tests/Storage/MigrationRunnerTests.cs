@@ -49,7 +49,10 @@ public class MigrationRunnerTests
         tables.Should().NotContain("LabelBackup");
 
         var version = conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1");
-        version.Should().Be(54);
+        version.Should().Be(55);
+
+        // Göç 055: hedefi henüz yerelde olmayan müşteri yönlendirmesi bekletilir.
+        tables.Should().Contain("CustomerPendingRedirect");
 
         // Migration 018 added the Shipment table for kümülatif kargo dosyası.
         tables.Should().Contain("Shipment");
@@ -110,7 +113,41 @@ public class MigrationRunnerTests
 
         using var conn = db.Open();
         var version = conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1");
-        version.Should().Be(54);
+        version.Should().Be(55);
+    }
+
+    /// <summary>
+    /// Göç 055 (yazım düzeltmesi T19W): yalnız yerel bekleyen yönlendirme tablosunu ekler — var olan satırlar ve yönlendirmeler
+    /// aynen kalır, tablo boş doğar. Yalnız yerleşik SQL: önceki sürümün koşucusu (054'e kadar) yeni şemada iş yapmaz, tabloyu
+    /// okumaz.
+    /// </summary>
+    [Fact]
+    public void Goc055_bekleyen_yonlendirme_tablosunu_yalniz_ekler_onceki_surum_dokunmaz()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(54)).Run();
+        using var conn = db.Open();
+        conn.Execute("""
+            INSERT INTO Customer (Id, Platform, Username, FirstSeenAt, LastSeenAt) VALUES (@id, 'instagram', @username, 1, 1);
+            INSERT INTO CustomerRedirect (FromId, ToId, At) VALUES (@from, @id, 1);
+            """, new { id = Guid.NewGuid().ToString("N"), from = Guid.NewGuid().ToString("N"), username = $"izleyici-{Guid.NewGuid():N}" });
+        var columns = SchemaDigest.Columns(conn);
+        var before = SchemaDigest.Of(conn, columns);
+
+        new MigrationRunner(db).Run();
+
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(55);
+        SchemaDigest.Of(conn, columns).Should().Be(before, "yalnız ekleyici: var olan satırlar değişmez");
+        conn.Query<string>("SELECT name FROM pragma_table_info('CustomerPendingRedirect') ORDER BY cid")
+            .Should().Equal("FromId", "ToId", "At");
+        conn.ExecuteScalar<long>("SELECT COUNT(*) FROM CustomerPendingRedirect").Should().Be(0);
+        conn.ExecuteScalar<long>(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'IX_CustomerPendingRedirect_ToId'")
+            .Should().Be(1);
+
+        new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(54)).Run();
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(55,
+            "önceki sürümün koşucusu yeni şemada no-op");
     }
 
     [Fact]

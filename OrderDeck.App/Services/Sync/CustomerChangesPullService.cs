@@ -455,9 +455,10 @@ public sealed class CustomerChangesPullService
             return _sync.ApplyProvisional(id, item.PurgedAt is null ? ToServerCustomer(item).Fields : null, now);
 
         // 3) Silinmiş asıl kayıt: kimlik geneli karar, mezar taşı. Yerelde satır yoksa AÇILMAZ
-        //    (eski ingest'in davranışı); karar mezar taşında kalır.
+        //    (eski ingest'in davranışı); karar mezar taşında kalır. Tek istisna (göç 055): yerelde
+        //    onu bekleyen farklı anahtarlı kopya varsa silinmiş satır olarak açılır, kopya ona taşınır.
         if (item.PurgedAt is { } purgedAt)
-            return ApplyPurge(item, purgedAt);
+            return ApplyPurge(item, purgedAt, pushWatermark, now);
 
         // 4) Asıl kayıt.
         return _sync.ApplyServerCustomer(ToServerCustomer(item), pushWatermark, now);
@@ -466,12 +467,20 @@ public sealed class CustomerChangesPullService
     /// <summary>Yalnız yeni bir şey yapan silme <see cref="FeedApplyResult.Purged"/> sayılır (M-4):
     /// CursorReset tekrarında zaten uygulanmış silme "KVKK silme" günlüğünü yinelemez.
     /// <c>SalesSyncState.ScrubOrderText</c> açıksa aynı işlemde kişinin etiket metni de boşalır (§9, W2-02 —
-    /// kip ne olursa olsun); sayısı turun günlüğüne gider.</summary>
-    private FeedApplyResult ApplyPurge(WpfCustomerChangeItem item, DateTimeOffset purgedAt)
+    /// kip ne olursa olsun); sayısı turun günlüğüne gider.
+    /// <para>Göç 055 (yazım düzeltmesi spec 2026-12-22 §9 son paragraf): karar asıl kaydın Id'siyle de verilir, yerelde
+    /// onu bekleyen kopyaları (farklı anahtarlı, ad eşlemesinin bulmadığı) aynı kuralla boşaltır. Sonra kopyalar silinmiş
+    /// asıl kayda taşınır (<see cref="CustomerSyncRepository.ApplyPurgedCanonical"/>) — yalnız öğenin kendi sırasında
+    /// (<paramref name="pushWatermark"/> dolu); takılan akışın ilerisindeki erken silmede yalnız karar.</para></summary>
+    private FeedApplyResult ApplyPurge(WpfCustomerChangeItem item, DateTimeOffset purgedAt, long? pushWatermark, long now)
     {
-        _customers.RecordPurge(item.Platform, item.Username, purgedAt.ToUnixTimeSeconds(), out var changed,
-            out var labelTexts);
+        var id = item.Id.ToString("N");
+        var at = purgedAt.ToUnixTimeSeconds();
+        _customers.RecordPurge(item.Platform, item.Username, at, out var changed, out var labelTexts, customerId: id);
         _labelTextsScrubbedThisRound += labelTexts;
+        if (pushWatermark is { } watermark
+            && _sync.ApplyPurgedCanonical(id, item.Platform, item.Username, at, watermark, now) > 0)
+            changed = true;
         return changed ? FeedApplyResult.Purged : FeedApplyResult.Unchanged;
     }
 
@@ -491,7 +500,7 @@ public sealed class CustomerChangesPullService
             if (item.MergedIntoId is not null || item.CreatedByShopper || item.PurgedAt is not { } purgedAt) continue;
             try
             {
-                var result = ApplyPurge(item, purgedAt);
+                var result = ApplyPurge(item, purgedAt, pushWatermark: null, now: 0);
                 tally[result] = tally.GetValueOrDefault(result) + 1;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)

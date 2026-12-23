@@ -1821,6 +1821,14 @@ public sealed class CustomerRepository
     /// yazının <c>WHERE</c>'inde okunur. Yerel varsayılan 0 (sunucudan ilk
     /// <c>sales/state</c> gelene kadar etiketlere dokunulmaz); sunucunun
     /// varsayılanı açık (sahip kararı 8, 2026-10-23).</para>
+    ///
+    /// <para><b>Bekleyen kopyalar (göç 055, yazım düzeltmesi spec 2026-12-22 §9 son
+    /// paragraf):</b> silinen asıl kaydın Id'si verilirse, yerelde ona bekleyen
+    /// yönlendirmesi olan satırlar (farklı anahtarlı kopya: ad/anahtar eşlemesi onu
+    /// bulmaz) aynı kuralla boşaltılır — kişisel alanlar ve ayar açıkken etiket metni.
+    /// Zincir <c>CustomerRedirect</c>'ten ve bekleyen tablodan okunur. Kopyanın
+    /// yazımına mezar taşı YAZILMAZ: o yazım başka bir gerçek hesabın adı olabilir
+    /// (spec §11, S5); karar kimliğe değil o satıra uygulanır.</para>
     /// </summary>
     /// <returns>Boşaltılan yerel satır sayısı; satır yoksa 0 — karar yine de yazılmıştır.</returns>
     public int RecordPurge(string platform, string username, long purgedAtUnix)
@@ -1837,7 +1845,10 @@ public sealed class CustomerRepository
     /// <inheritdoc cref="RecordPurge(string, string, long, out bool)"/>
     /// <param name="labelTextsScrubbed">Metni bu çağrıyla boşaltılan etiket sayısı (ayar kapalıyken ve
     /// tekrarda 0). Sıfırdan büyükse <paramref name="changed"/> da true.</param>
-    public int RecordPurge(string platform, string username, long purgedAtUnix, out bool changed, out int labelTextsScrubbed)
+    /// <param name="customerId">Silinen asıl kaydın sunucu Id'si (akışın silme öğesi); verilirse bekleyen
+    /// kopyaları da boşaltılır (göç 055). Null: yalnız ad/anahtar eşlemesi.</param>
+    public int RecordPurge(string platform, string username, long purgedAtUnix, out bool changed, out int labelTextsScrubbed,
+        string? customerId = null)
     {
         // Akıştan inen KVKK kararı bir DÜZENLEME değildir (kural 2): kilit altında
         // yazılır — boşaltılan birimler "şimdi" damgalanmaz, SyncSeq ilerlemez (sunucu
@@ -1910,6 +1921,20 @@ public sealed class CustomerRepository
             conn.Execute(ScrubPurgedAttemptTextSql, match, tx);
         }
 
+        // Göç 055: bekleyen kopyalar Id kümesiyle. Yukarıda zaten boşalan satır (aynı anahtarlı kopya) yeniden sayılmaz.
+        if (customerId is not null && PendingCopiesOf(conn, tx, customerId) is { Count: > 0 } copies)
+        {
+            var copyScrubbed = conn.Execute(
+                "UPDATE Customer SET " + ScrubAssignments + @",
+                      PurgedAt        = COALESCE(PurgedAt, @purgedAtUnix)
+                  WHERE Id IN @copies AND PurgedAt IS NULL",
+                new { copies, purgedAtUnix }, tx);
+            newlyScrubbed += copyScrubbed;
+            scrubbed += copyScrubbed;
+            labels += conn.Execute(ScrubPurgedCopyLabelTextSql, new { copies }, tx);
+            conn.Execute(ScrubPurgedCopyAttemptTextSql, new { copies }, tx);
+        }
+
         scope.Commit();
         labelTextsScrubbed = labels;
         changed = newTombstones > 0 || newlyScrubbed > 0 || labels > 0;
@@ -1951,6 +1976,54 @@ public sealed class CustomerRepository
          WHERE Key IN (SELECT 'push-attempt:' || Id FROM Label WHERE {PurgedLabelFilter})
            AND (json_extract(Value, '$.DisplayName') IS NOT NULL OR json_extract(Value, '$.MessageText') <> '')
         """;
+
+    /// <summary>Göç 055: <see cref="PurgedLabelFilter"/>'ın bekleyen kopya eşi — silinen asıl kaydın bekleyen kopyalarına
+    /// (<c>@copies</c>, Id kümesi) bağlı etiketler. Ayar ve boşaltılan değerler aynı.</summary>
+    private const string PurgedCopyLabelFilter = @"
+        EXISTS (SELECT 1 FROM SalesSyncState WHERE Id = 1 AND ScrubOrderText = 1)
+        AND CustomerId IN @copies";
+
+    private const string ScrubPurgedCopyLabelTextSql = @"
+        UPDATE Label SET DisplayName = NULL, MessageText = ''
+         WHERE " + PurgedCopyLabelFilter + @" AND (DisplayName IS NOT NULL OR MessageText <> '')";
+
+    private const string ScrubPurgedCopyAttemptTextSql = $"""
+        UPDATE Settings SET Value = json_set(Value, '$.DisplayName', NULL, '$.MessageText', '')
+         WHERE Key IN (SELECT 'push-attempt:' || Id FROM Label WHERE {PurgedCopyLabelFilter})
+           AND (json_extract(Value, '$.DisplayName') IS NOT NULL OR json_extract(Value, '$.MessageText') <> '')
+        """;
+
+    /// <summary>
+    /// Göç 055: bekleyen yönlendirmesi <paramref name="canonicalId"/>'ye varan yerel satırlar. Her adım önce
+    /// <c>CustomerRedirect</c>'ten (U12) çözülür; çözülen Id yerelde kendisi de bekleyen bir kaynaksa onun hedefinden sürer
+    /// (T → R beklerken R de S'yi bekliyorsa T, S'nin kopyasıdır). Döngüye karşı adım sınırı bekleyen satır sayısıdır.
+    /// </summary>
+    private static List<string> PendingCopiesOf(IDbConnection conn, IDbTransaction tx, string canonicalId)
+    {
+        var next = conn.Query<(string FromId, string ToId)>("SELECT FromId, ToId FROM CustomerPendingRedirect", transaction: tx)
+            .ToDictionary(p => p.FromId, p => p.ToId, StringComparer.Ordinal);
+        if (next.Count == 0) return [];
+        string Resolve(string id)
+            => conn.ExecuteScalar<string>($"SELECT {CustomerIdSql.Resolve("@id")}", new { id }, tx) ?? id;
+        var canonical = Resolve(canonicalId);
+        var copies = new List<string>();
+        foreach (var (fromId, toId) in next)
+        {
+            var at = toId;
+            for (var hop = 0; hop <= next.Count; hop++)
+            {
+                at = Resolve(at);
+                if (string.Equals(at, canonical, StringComparison.Ordinal))
+                {
+                    copies.Add(fromId);
+                    break;
+                }
+                if (!next.TryGetValue(at, out var after)) break;
+                at = after;
+            }
+        }
+        return copies;
+    }
 
     /// <summary>Mezar taşını yazar (ilk tarih korunur); kimlik için ilk karar mıydı.</summary>
     private static bool UpsertTombstone(System.Data.IDbConnection conn, System.Data.IDbTransaction tx,
