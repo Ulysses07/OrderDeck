@@ -85,6 +85,10 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
     /// eşleşen gönderimleri: <see cref="HandleKeyOf"/>(<see cref="FieldOf"/>) ordinal eşit. SQL yalnız Id, telefon, gönderim
     /// anı, platform alanları ve eski <c>Username</c>'i okur; o platformun alanı boş gönderim SQL'de elenir. Gönderim anı
     /// sırasıyla. Bilinmeyen lisans ya da platformda boş.
+    /// <para>Bir düzeltme kaydının listesindeki gönderim alınmaz: bir gönderim en çok bir düzeltme anında listeye girer, ilk
+    /// kayıt kazanır (akışın yeniden yazımında da kayıt anı sırası ilkini uygular, <see cref="RewritesAsync"/>). Kaldır'dan sonra
+    /// aynı yazımla başka bir kişinin düzeltmesi, ilk kişinin listelenmiş formunu ne listesine alır ne farklı telefonlu sayar
+    /// (önizlemenin sayısı ve takma adın çakışma işareti); ikinci kişinin KVKK silmesi o formu silmez.</para>
     /// </summary>
     public async Task<IReadOnlyList<FormMatch>> MatchingAsync(
         Guid licenseId, string platform, string identityKey, CancellationToken ct)
@@ -95,7 +99,9 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
             .FirstOrDefaultAsync(ct);
         if (tenant is null) return [];
 
-        var ofTenant = db.IntakeFormSubmissions.AsNoTracking().Where(s => s.Config.CustomerId == tenant.Value);
+        var ofTenant = db.IntakeFormSubmissions.AsNoTracking()
+            .Where(s => s.Config.CustomerId == tenant.Value)
+            .Where(s => !db.CustomerUsernameFixSubmissions.Any(l => l.IntakeFormSubmissionId == s.Id));
         var forms = platform.Trim().ToLowerInvariant() switch
         {
             "instagram" => ofTenant.Where(s => s.InstagramUsername != null),

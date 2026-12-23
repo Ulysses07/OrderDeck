@@ -15,6 +15,11 @@ public interface IAuditService
     /// Log an event attributable to a customer (no admin context). Used for
     /// self-service flows like refresh-token rotation where the request is
     /// authenticated by the refresh token itself, not by admin claims.
+    /// <para><b>Sözleşme:</b> çağıranın işleminde kaydeder, istisnayı yutmaz. Satır istek kapsamındaki bağlama eklenir ve o
+    /// bağlamın <c>SaveChangesAsync</c>'i çağrılır: kayıt bağlamın o ana dek izlediği her değişikliği de yazar, çağıranın açık
+    /// işlemine girer; kayıt düşerse istisna çağırana çıkar. Yazım düzeltmesi (<c>UsernameFixService</c>) ikinci kaydını buna
+    /// bırakır ve çağrıdan sonra izleyicide değişiklik kalmadığını denetler: bu yöntem "en iyi çaba"ya (yakala ve günlüğe yaz)
+    /// çevrilirse düzeltme 500 ile geri alınır.</para>
     /// </summary>
     Task LogCustomerEventAsync(
         Guid customerId, string customerEmail,
