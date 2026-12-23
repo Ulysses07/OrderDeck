@@ -133,8 +133,13 @@ public sealed class CustomerChangesPullService
     private int _lastLegacyJobs = -1;
     private int _pagesThisRound;
     private bool _feedAdvancedThisRound;
-    /// <summary>Bu turda silmelerle metni boşaltılan etiket sayısı (§9, W2-02; ayar kapalıyken hep 0).</summary>
+    /// <summary>Bu turda silmelerle metni boşaltılan etiket sayısı (§9, W2-02; ayar kapalıyken hep 0). Geç bağlanan kopyanınki
+    /// dahil (<see cref="_lateCopiesScrubbedThisRound"/>).</summary>
     private int _labelTextsScrubbedThisRound;
+    /// <summary>Bu turda yönlendirmesi, silme kararı ondan ÖNCE inmiş (yerelde açılmamış) asıl kayda bağlanan ve bağlandığı işlemde
+    /// silme kuralıyla boşalan kopya sayısı (göç 055, bütün dal düzeltmesi madde 31, 72). O silme kararının bu kopyaya uygulanışıdır:
+    /// turun KVKK silme sayımına girer (<see cref="LogTally"/>).</summary>
+    private int _lateCopiesScrubbedThisRound;
     private bool _offlineLogged;
     private bool _environmentErrorLogged;
     private bool _reentrancyLogged;
@@ -243,6 +248,7 @@ public sealed class CustomerChangesPullService
         _pagesThisRound = 0;
         _feedAdvancedThisRound = false;
         _labelTextsScrubbedThisRound = 0;
+        _lateCopiesScrubbedThisRound = 0;
 
         // Gönderim her çekmeden ÖNCE (eski Açık soru 13). İki bilgisayar aynı yayında yorum
         // okurken yeni yorumcuların satırları sunucuya önce gider; asıl kayıt geldiğinde
@@ -443,9 +449,16 @@ public sealed class CustomerChangesPullService
     {
         var id = item.Id.ToString("N");
 
-        // 1) Kopya satırı YALNIZ yönlendirmedir (S12): PurgedAt'e de alanlara da bakılmaz.
+        // 1) Kopya satırı YALNIZ yönlendirmedir (S12): PurgedAt'e de alanlara da bakılmaz. Kopyayı silme kararı önceden inmiş
+        //    asıl kayda bağlarsa kopya aynı işlemde boşalır (madde 31); sayıları turun KVKK sayımına (madde 72).
         if (item.MergedIntoId is { } target)
-            return _sync.ApplyFeedRedirect(id, target.ToString("N"), pushWatermark, now);
+        {
+            var redirect = _sync.ApplyFeedRedirect(id, target.ToString("N"), pushWatermark, now,
+                out var copiesScrubbed, out var labelTextsScrubbed);
+            _lateCopiesScrubbedThisRound += copiesScrubbed;
+            _labelTextsScrubbedThisRound += labelTextsScrubbed;
+            return redirect;
+        }
 
         // 2) Geçici satır (kural 7, U9) — silinmiş olsun olmasın: yerelde ASLA açılmaz, hiçbir
         //    satır ona taşınmaz; yalnız aynı Id'li miras satırı dönüştürülür. Silme kimliğe
@@ -748,7 +761,8 @@ public sealed class CustomerChangesPullService
 
     /// <summary>Tek satır, yalnız sayılar — kişisel veri yok. Silme satırı ayrı: silmenin
     /// sahaya indiğinin tek kanıtı bu günlük (eski ingest'le aynı). Takılma (durma/meşgul) burada
-    /// değil: eşiğe kadar Debug, eşikte bir uyarı (I-1).</summary>
+    /// değil: eşiğe kadar Debug, eşikte bir uyarı (I-1). Geç bağlanan kopyanın boşaltılması (madde 72) silme sayımına girer:
+    /// önceden inmiş bir silme kararının o kopyaya uygulanışıdır.</summary>
     private void LogTally(Dictionary<FeedApplyResult, int> t)
     {
         int N(FeedApplyResult r) => t.GetValueOrDefault(r);
@@ -760,8 +774,9 @@ public sealed class CustomerChangesPullService
                 N(FeedApplyResult.Inserted), N(FeedApplyResult.Updated), N(FeedApplyResult.Rekeyed),
                 N(FeedApplyResult.Converted), N(FeedApplyResult.SkippedProvisional), N(FeedApplyResult.Deferred),
                 N(FeedApplyResult.Skipped));
-        if (N(FeedApplyResult.Purged) > 0)
-            _log.LogInformation("KVKK silme: {Count} silme kararı uygulandı", N(FeedApplyResult.Purged));
+        var purges = N(FeedApplyResult.Purged) + _lateCopiesScrubbedThisRound;
+        if (purges > 0)
+            _log.LogInformation("KVKK silme: {Count} silme kararı uygulandı", purges);
         if (_labelTextsScrubbedThisRound > 0)
             _log.LogInformation("KVKK metin boşaltma: {Count} etiketin takma adı ve yorumu boşaltıldı (ScrubOrderTextOnPurge)",
                 _labelTextsScrubbedThisRound);

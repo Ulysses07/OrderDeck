@@ -645,6 +645,45 @@ public sealed class CustomerChangesPullServiceTests
     }
 
     [Fact]
+    public async Task Gec_baglanan_kopyanin_KVKK_bosaltmasi_turun_silme_sayimina_girer_gunlukte_yalniz_sayi()
+    {
+        // Bütün dal düzeltmesi madde 72 (W7D inceleme K5): asıl kaydın silme öğesi kopyanın ona bağlanmasından ÖNCE iner; asıl
+        // kayıt yerelde açılmaz, Id'si hatırlanır (madde 31). Sonraki turda kopyanın yönlendirmesi gelir ve kopya bağlandığı
+        // işlemde silme kuralıyla boşalır. Bu boşaltma o turun KVKK silme sayımına ve etiket metni sayımına girer.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var redirectArrived = false;
+        using var fx = Build(after => after switch
+        {
+            0 => Page(6, Item(canonical, "ornek_hesap", 6) with { PurgedAt = T1 }),
+            6 when redirectArrived => Page(8, Alias(copy, "ornekhesap", canonical, 8)),
+            _ => Page(after),
+        });
+        var local = copy.ToString("N");
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+        var label = SoldLabel(fx, local, "ornekhesap", remote: true);
+        SetScrubOrderText(fx, true);
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        fx.Customers.GetById(local)!.Phone.Should().NotBeNull("ön koşul: silme kararı inişinde kopya asıl kayda bağlı değil");
+        var before = fx.Log.Entries.Count;
+
+        redirectArrived = true;
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        var c = fx.Customers.GetById(local)!;
+        (c.Phone, c.FullName).Should().Be(((string?)null, (string?)null), "kopya bağlandığı işlemde silme kuralıyla boşalır");
+        LabelText(fx, label).MessageText.Should().Be("", "ayar açıkken kopyanın etiket metni de");
+        var round = fx.Log.Entries.Skip(before).ToList();
+        round.Should().ContainSingle(e => e.Message.Contains("KVKK silme: 1"),
+            "geç bağlanan kopyanın boşaltılması turun KVKK silme sayımına girer");
+        round.Should().ContainSingle(e => e.Message.Contains("KVKK metin boşaltma: 1"));
+        round.Should().NotContain(e => e.Message.Contains(local) || e.Message.Contains(canonical.ToString("N")),
+            "günlük yalnız sayı taşır");
+    }
+
+    [Fact]
     public async Task Bekleyen_kopya_odeme_akisindayken_asil_kaydin_silmesi_ogede_kalir_kira_bitince_kopyayi_tasir()
     {
         // T19W inceleme K3: silme anında bekleyen kopya ödeme akışında (U13). Karar kopyayı boşaltır; taşıma olmadığı için öğe

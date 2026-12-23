@@ -409,6 +409,83 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
         PendingCount().Should().Be(0);
     }
 
+    // ── Gönderimin yanıtı da bekletir (madde 73, W7D kaygı 4) ──────────────
+
+    /// <summary>
+    /// Madde 73 (a): T gönderildi, gönderimin yanıtı T → R der, R yerelde yok. İstemci T'nin kopya olduğunu öğrendi: madde 30'un
+    /// kuralıyla yönlendirme aynı işlemde bekletilir (göç 055) ve T'nin yerel kimliği emekliye ayrılır. Sonuç yine
+    /// <see cref="RekeyResult.TargetMissing"/>: T, kişisel verisi ve başvuruları yerinde, hiçbir asıl kayda taşınmadı; kilit altında
+    /// yazıldığı için T yeniden gönderime konmaz.
+    /// </summary>
+    [Fact]
+    public void Gonderim_yaniti_hedefi_yerelde_yoksa_yonlendirmeyi_bekletir_T_nin_kimligi_emekli()
+    {
+        var wrong = Local(WrongName);
+        Personal(wrong);
+        SeedRefs(wrong);
+        var phone = Text(wrong, "Phone");
+        var seq = Seq(wrong);
+        var real = NewId();
+
+        _sync.RekeyToLocal(wrong, real, Pushed, Now).Should().Be(RekeyResult.TargetMissing);
+
+        PendingOf(wrong).Should().Be(real, "yönlendirme bekletilir: R inince bekleyen satırıyla taşınır");
+        Text(wrong, "Username").Should().Be(CustomerIdentity.RetiredUsernameOf(WrongName, wrong), "T'nin yerel kimliği emekliye ayrıldı");
+        Text(wrong, "IdentityKey").Should().Be(CustomerIdentity.KeyOf(CustomerIdentity.RetiredUsernameOf(WrongName, wrong)));
+        Exists(wrong).Should().BeTrue();
+        Refs(wrong).Should().Be(4, "T'nin etiketi, dosyası, çekiliş katılımı ve ödeme işi yerinde");
+        Text(wrong, "Phone").Should().Be(phone);
+        RedirectOf(wrong).Should().BeNull("hiçbir asıl kayda taşınmadı");
+        Seq(wrong).Should().Be(seq, "kilit altında: damga ve SyncSeq yazılmaz, T yeniden gönderime konmaz");
+    }
+
+    /// <summary>
+    /// Madde 73 (b): (a)'dan sonra T'nin yazımını taşıyan BAŞKA bir asıl kayıt C akıştan iner (eski yazımla kayıtlı gerçek öbür hesap,
+    /// spec §11, S5). Gönderimin yanıtının beklettiği T kimlik sahibi sayılmaz: C ayrı satır olarak eklenir, T'ye, verisine ve bekleyen
+    /// yönlendirmesine dokunulmaz.
+    /// </summary>
+    [Fact]
+    public void Gonderim_yanitinin_beklettigi_kopya_C_nin_kimlik_sahibi_sayilmaz_C_ayri_satir_eklenir()
+    {
+        var (wrong, real, wrongPhone) = PendingByPushResponse();
+        var (other, otherFullName, otherPhone) = (NewId(), $"ad-{NewId()}", TestPhone.NewE164());
+
+        _sync.ApplyServerCustomer(ServerPerson(other, WrongName, otherFullName, otherPhone), Pushed, Now)
+            .Should().Be(FeedApplyResult.Inserted, "bekleyen kopya C'nin kimlik sahibi değil: C ayrı satır olarak eklenir");
+
+        Exists(wrong).Should().BeTrue("T'ye dokunulmaz");
+        Refs(wrong).Should().Be(4, "T'nin etiketi, dosyası, çekiliş katılımı ve ödeme işi T'de kalır");
+        Text(wrong, "Phone").Should().Be(wrongPhone, "T'nin kişisel verisi C'ye geçmez");
+        PendingOf(wrong).Should().Be(real, "T R'yi beklemeyi sürdürür");
+        RedirectOf(wrong).Should().BeNull("T hiçbir asıl kayda taşınmadı");
+        Text(other, "Username").Should().Be(WrongName);
+        Refs(other).Should().Be(0, "T'nin başvuruları C'ye geçmez");
+        (Text(other, "FullName"), Text(other, "Phone")).Should().Be((otherFullName, otherPhone), "C'nin verisi yalnız kendisinin");
+    }
+
+    /// <summary>Madde 73 (c): (b)'den sonra R iner: T bekleyen satırıyla R'ye taşınır (verisi ve kişisel birimleri R'de), C'ye
+    /// dokunulmaz.</summary>
+    [Fact]
+    public void Gonderim_yanitinin_beklettigi_kopya_C_den_sonra_inen_R_ye_tasinir_C_ye_dokunulmaz()
+    {
+        var (wrong, real, wrongPhone) = PendingByPushResponse();
+        var (other, otherFullName, otherPhone) = (NewId(), $"ad-{NewId()}", TestPhone.NewE164());
+        _sync.ApplyServerCustomer(ServerPerson(other, WrongName, otherFullName, otherPhone), Pushed, Now)
+            .Should().Be(FeedApplyResult.Inserted);
+
+        _sync.ApplyServerCustomer(Server(real, RealName), Pushed, Now).Should().Be(FeedApplyResult.Rekeyed,
+            "R açılır ve bekleyen yönlendirme aynı işlemde uygulanır");
+
+        Exists(wrong).Should().BeFalse("T yerelde silinir");
+        Refs(real).Should().Be(4, "T'nin etiketi, kargo dosyası, çekiliş katılımı ve ödeme işi R'ye geçer");
+        Text(real, "Phone").Should().Be(wrongPhone, "T'nin kişisel birimleri R'ye (aynı kişi)");
+        Text(real, "Username").Should().Be(RealName);
+        RedirectOf(wrong).Should().Be(real);
+        PendingCount().Should().Be(0);
+        Refs(other).Should().Be(0, "C'ye dokunulmaz");
+        (Text(other, "Username"), Text(other, "FullName"), Text(other, "Phone")).Should().Be((WrongName, otherFullName, otherPhone));
+    }
+
     /// <summary>
     /// Zincir T → R, R → S; R bu bilgisayara hiç inmedi (düzeltmeden sonra S'ye birleşti): R'nin yönlendirmesi R'yi bekleyen kopyayı
     /// S'ye yöneltir; S inince T S'ye taşınır.
@@ -940,6 +1017,55 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
         Exists(final).Should().BeFalse();
     }
 
+    /// <summary>
+    /// Madde 72 (W7D inceleme K5): geç bağlanan kopyanın KVKK boşaltması çağırana sayılır. Kopyayı silme kararı önceden inmiş (yerelde
+    /// açılmamış) asıl kayda bağlayan her yol boşalan kopya ve metni boşalan etiket sayısını verir: akıştaki yönlendirme, gönderimin
+    /// yanıtı (madde 73) ve bekleyen satırı yeni hedefe yönelten zincir yönlendirmesi. Çağıran servis sayıları turun sayımına ya da
+    /// günlüğüne yazar. Tekrarı yeni bir şey yapmaz ve sayılmaz.
+    /// </summary>
+    [Theory]
+    [InlineData("akis")]
+    [InlineData("yanit")]
+    [InlineData("zincir")]
+    public void Gec_baglanan_kopyanin_bosaltilmasi_cagirana_sayilir_tekrari_sayilmaz(string path)
+    {
+        var wrong = Local(WrongName);
+        Personal(wrong);
+        SeedRefs(wrong);
+        ScrubOrderTextOn();
+        var (middle, final) = (NewId(), NewId());
+        if (path == "zincir")
+            _sync.ApplyFeedRedirect(wrong, middle, Pushed, Now).Should().Be(FeedApplyResult.Ignored, "ön koşul: T, yerelde olmayan R'yi bekler");
+        const long purgedAt = Now - 60;
+        _customers.RecordPurge(Platform, ThirdName, purgedAt, out _, out _, customerId: final);
+        _sync.ApplyPurgedCanonical(final, Platform, ThirdName, purgedAt, Pushed, Now).Should().Be(FeedApplyResult.Unchanged,
+            "ön koşul: asıl kayıt yerelde açılmadı, silinmiş asıl kayıt olarak hatırlandı");
+        Stamp(wrong, "PurgedAt").Should().BeNull("ön koşul: karar inişinde kopya ona bağlı değil");
+
+        (int Copies, int LabelTexts) Bind()
+        {
+            int copies, labelTexts;
+            switch (path)
+            {
+                case "akis":
+                    _sync.ApplyFeedRedirect(wrong, final, Pushed, Now, out copies, out labelTexts).Should().Be(FeedApplyResult.Ignored);
+                    break;
+                case "yanit":
+                    _sync.RekeyToLocal(wrong, final, Pushed, Now, out copies, out labelTexts).Should().Be(RekeyResult.TargetMissing);
+                    break;
+                default:
+                    _sync.ApplyFeedRedirect(middle, final, Pushed, Now, out copies, out labelTexts).Should().Be(FeedApplyResult.Ignored);
+                    break;
+            }
+            return (copies, labelTexts);
+        }
+
+        Bind().Should().Be((1, 1), "kopya ve etiketinin metni bu bağlamayla silme kuralıyla boşaldı");
+        Stamp(wrong, "PurgedAt").Should().Be(purgedAt);
+        Text(wrong, "Phone").Should().BeNull();
+        Bind().Should().Be((0, 0), "tekrarı yeni bir şey yapmaz ve sayılmaz");
+    }
+
     // ── Emekli ad yalnız yerel bir işarettir (W7D inceleme K1, K3, S3) ────
 
     /// <summary>
@@ -1129,6 +1255,18 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
         SeedRefs(wrong);
         var real = NewId();
         _sync.ApplyFeedRedirect(wrong, real, Pushed, Now).Should().Be(FeedApplyResult.Ignored, "ön koşul: R yerelde yok, T bekler");
+        return (wrong, real, Text(wrong, "Phone"));
+    }
+
+    /// <summary>Madde 73'ün başlangıcı: <see cref="PendingCopy"/> gibi, ama yönlendirmeyi gönderimin yanıtı getirdi (T gönderildi,
+    /// R yerelde yok).</summary>
+    private (string Wrong, string Real, string? WrongPhone) PendingByPushResponse()
+    {
+        var wrong = Local(WrongName);
+        Personal(wrong);
+        SeedRefs(wrong);
+        var real = NewId();
+        _sync.RekeyToLocal(wrong, real, Pushed, Now).Should().Be(RekeyResult.TargetMissing, "ön koşul: R yerelde yok");
         return (wrong, real, Text(wrong, "Phone"));
     }
 
