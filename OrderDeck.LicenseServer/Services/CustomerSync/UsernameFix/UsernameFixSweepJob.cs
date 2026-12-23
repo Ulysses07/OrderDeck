@@ -1,3 +1,4 @@
+using Hangfire;
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 
@@ -15,22 +16,34 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 ///   <item>İzleyici temizlenir: aynı bağlamın izlediği bayat örnekler kimlik çözümüyle geri dönmesin.</item>
 ///   <item>T'nin güncel asıl kaydı zincirle çözülür (<see cref="CustomerIdResolver"/>): R sonradan başka bir kayda birleştiyse
 ///   onun asıl kaydı. T kopya değilse (asıl kayıt, bilinmeyen ya da başka lisansın Id'si) hiçbir şey yazılmaz.</item>
-///   <item>Kendi işleminde (InMemory'de işlemsiz) <see cref="CustomerIdentityMerger.RepointReferencesAsync"/> (T → asıl kayıt)
-///   ve tek kayıt. Taşıma projeksiyon satırına dokunmaz. Bağları birleştirici gibi yeniden kanıtlamadan taşır: düzeltme T'nin
-///   o ana kadarki bağlarını R'ye karşı zaten ayırdı (<see cref="UsernameFixLinks.ReproveAsync"/>), süpürme yalnız arada T'ye
-///   bağlanmış bağı bulur.</item>
+///   <item>Kendi işleminde (InMemory'de işlemsiz) <see cref="CustomerIdentityMerger.RepointReferencesAsync"/> (T → asıl kayıt).
+///   Taşıma projeksiyon satırına dokunmaz.</item>
+///   <item>Taşınan Shopper bağları asıl kaydın güncel (kaydedilmiş) telefonuna karşı yeniden kanıtlanır, düzeltmenin kuralıyla
+///   (<see cref="UsernameFixLinks.ReproveMovedAsync"/>; spec §12, B11): arada T'ye bağlanmış bağ T'nin telefonuyla kanıtlanmıştı,
+///   R'nin telefonu o zamandan beri değişmiş olabilir. Kanıtlamayan bağ beklemeye düşer, müşterisini ondan almış dekont
+///   müşterisiz kalır; kayıttan sonra, aynı işlemde küme UPDATE'i okumadan sonra gelen dekontu da boşaltır
+///   (<see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/>).</item>
+///   <item>Tek kayıt; commit'ten önce, aynı işlemde hedef yeniden çözülür. Hedef artık asıl kayıt değilse (çözümden sonra
+///   başka bir kayda birleşti ya da zincir <see cref="CustomerIdResolver.MaxHops"/>'u aştı ve çözüm bir kopyada durdu) iş
+///   atar, işlem geri alınır: geç yazımlar kopyaya yazılmaz, T'de kalır. Zamanlanmış koşuyu Hangfire taze çözümle yeniden
+///   dener; hemen koşunun hatasını uygulama günlüğe yazar ve zamanlanmış iş onu tekrarlar.</item>
 /// </list>
 /// Tekrarlanabilir: ikinci koşu taşınacak bir şey bulmaz, kopyanın 0'lanmış bakiye satırını yalnız damgalar. Eşzamanlı bir
 /// yazımla çakışırsa (taşınan satırların jetonları: sipariş <c>SyncVersion</c>, dosya <c>Version</c>, bakiye <c>UpdatedAt</c>,
 /// ödeme <c>Status</c>) kayıt bütünüyle düşer, hiçbir şey yarım yazılmaz; istisna çağırana çıkar. Uygulama
-/// (<see cref="UsernameFixService"/>) commit'ten sonra bir kez hemen çağırır ve hatasını günlüğe yazar, bir kez de
-/// <see cref="Delay"/> sonrasına Hangfire'a zamanlar (iş kendi DI kapsamında koşar, düşerse Hangfire yeniden dener). Günlükte
-/// yalnız Id ve sayı.
+/// (<see cref="UsernameFixService"/>) commit'ten sonra işi önce <see cref="Delay"/> sonrasına Hangfire'a zamanlar (iş kendi DI
+/// kapsamında koşar), sonra bir kez hemen çağırır ve hatasını günlüğe yazar.
+/// <para><b>Tekrar sayısı</b> (spec §20, kurucu kararı): zamanlanmış iş düşerse Hangfire üç kez yeniden dener, sonra iş
+/// başarısız olur (<see cref="AttemptsExceededAction.Fail"/>). İş idempotenttir, düşüşü jeton çakışması ya da arada birleşen
+/// hedeftir; ikisi de birkaç denemede çözülür. Hangfire'ın küresel varsayılanı (10 deneme, saatlere yayılan) bilinçli olarak
+/// kullanılmaz. Günlükte yalnız Id ve sayı.</para>
 /// </summary>
+[AutomaticRetry(Attempts = 3, OnAttemptsExceeded = AttemptsExceededAction.Fail)]
 public sealed class UsernameFixSweepJob(
     LicenseDbContext db,
     CustomerIdResolver customerIds,
     CustomerIdentityMerger merger,
+    UsernameFixLinks links,
     ILogger<UsernameFixSweepJob> logger)
 {
     /// <summary>Gecikmeli süpürmenin düzeltmeden sonraki süresi (spec §10, §20; karar: Claude): commit'ten hemen önce T'yi
@@ -41,6 +54,7 @@ public sealed class UsernameFixSweepJob(
     /// <param name="licenseId">T'nin lisansı.</param>
     /// <param name="wrongId">Düzeltilen satır (T).</param>
     /// <param name="ct">İptal.</param>
+    /// <exception cref="InvalidOperationException">Hedef commit'ten önce asıl kayıt değil; işlem geri alındı.</exception>
     public async Task RunAsync(Guid licenseId, Guid wrongId, CancellationToken ct)
     {
         db.ChangeTracker.Clear();
@@ -53,12 +67,23 @@ public sealed class UsernameFixSweepJob(
         }
 
         CustomerIdentityMerger.RepointCounts counts;
+        int unbound;
         try
         {
             await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
             counts = await merger.RepointReferencesAsync(licenseId, wrongId, canonical, ct);
+            // Kaydedilmiş telefon: bağı yeniden kanıtlayan, asıl kaydın şimdiki hâlidir (kopya süzgeci aşılır: zincir adım
+            // sınırında bir kopyada durduysa da okunur, aşağıdaki denetim onu reddeder).
+            var target = await db.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+                .SingleAsync(p => p.LicenseId == licenseId && p.Id == canonical, ct);
+            var unboundLinks = await links.ReproveMovedAsync(licenseId, wrongId, target, ct);
             await db.SaveChangesAsync(ct);
+            await merger.ClearUnboundPaymentsAsync(unboundLinks, ct);
+            if (await customerIds.CanonicalOfAsync(licenseId, canonical, ct) != canonical)
+                throw new InvalidOperationException(
+                    $"Geç yazım süpürmesinin hedefi {canonical} commit'ten önce asıl kayıt değil (lisans {licenseId}, T {wrongId}); işlem geri alındı");
             if (transaction is not null) await transaction.CommitAsync(ct);
+            unbound = unboundLinks.Count;
         }
         finally
         {
@@ -75,8 +100,8 @@ public sealed class UsernameFixSweepJob(
             return;
         }
         logger.LogInformation(
-            "Geç yazım süpürmesi (lisans {LicenseId}, T {WrongId} → {CanonicalId}): {Orders} sipariş, {Shipments} kargo dosyası, {Links} uygulama bağı, {Transactions} bakiye hareketi, {Balances} bakiye, {Ibans} IBAN bağı, {Matches} eşleşme, {Conversations} WhatsApp sohbeti, {Payments} ödeme taşındı",
-            licenseId, wrongId, canonical, counts.Orders, counts.Shipments, counts.Links, counts.BalanceTransactions,
+            "Geç yazım süpürmesi (lisans {LicenseId}, T {WrongId} → {CanonicalId}): {Orders} sipariş, {Shipments} kargo dosyası, {Links} uygulama bağı ({Unbound} asıl kaydı kanıtlamadı, beklemeye alındı), {Transactions} bakiye hareketi, {Balances} bakiye, {Ibans} IBAN bağı, {Matches} eşleşme, {Conversations} WhatsApp sohbeti, {Payments} ödeme taşındı",
+            licenseId, wrongId, canonical, counts.Orders, counts.Shipments, counts.Links, unbound, counts.BalanceTransactions,
             counts.Balances, counts.IbanMemories, counts.PaymentMatches, counts.WaConversations, counts.Payments);
     }
 }

@@ -275,17 +275,18 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
     /// gönderimin telefonu R'nin (takma adın güncel asıl kaydının) telefonuna eşitse (<see cref="UsernameFixPhone.Same"/>)
     /// gönderim T'nin düzeltme kaydının listesine girer; dolu ve farklıysa (R'nin telefonu boşken de) takma ada yalnız
     /// alınış anı ve gönderim Id'si yazılır, kişisel veri yazılmaz; boşsa ikisi de yapılmaz. Kaldırılmış takma ad hiçbirini
-    /// yapmaz; işaret yüklemesi Kaldır'ı yeniden denetler (arama ile yükleme arasında kaldırılan takma ad işaret almaz;
-    /// kalan pencere yükleme ile kayıt arasıdır). Etkin takma adın düzeltme kaydı yoksa (tutarsız veri: uygulama ikisini
-    /// aynı işlemde yazar) gönderimin gireceği liste yoktur; yalnız Id'lerle uyarı yazılır.
+    /// yapmaz. Kaldır aynı anahtar kilidini özel kipte alır (aşağıda): alınış sürerken commit edemez; işaret yüklemesi
+    /// Kaldır'ı yine de yeniden denetler. Etkin takma adın düzeltme kaydı yoksa (tutarsız veri: uygulama ikisini aynı işlemde
+    /// yazar) gönderimin gireceği liste yoktur; yalnız Id'lerle uyarı yazılır.
     /// <para><b>Düzeltmeyle yarış.</b> Takma ad okunmadan önce gönderimin her (lisans, platform, anahtar) üçlüsünün anahtar
     /// kilidi (<see cref="SalesCommandLock.UsernameKeyResource"/>) PAYLAŞIMLI kipte, ad sırasıyla alınır ve çağıranın işlemiyle
-    /// commit'e dek tutulur; düzeltme aynı kaynağı ÖZEL kipte alır (<see cref="UsernameFixService"/>). Kilitsiz ikisi birbirinin
-    /// commit edilmemiş yazımını görmezdi: alınış takma adı, düzeltmenin taraması (<see cref="MatchingAsync"/>) gönderimi görmez,
-    /// R'nin telefonlu form listeye girmez. Sırayla gelen ikinci, birincinin commit'inden sonra okur. Bu yüzden ilişkisel
+    /// commit'e dek tutulur; düzeltme ve takma adın Kaldır'ı aynı kaynağı ÖZEL kipte alır (<see cref="UsernameFixService"/>).
+    /// Kilitsiz ikisi birbirinin commit edilmemiş yazımını görmezdi: alınış takma adı, düzeltmenin taraması
+    /// (<see cref="MatchingAsync"/>) gönderimi görmez, R'nin telefonlu form listeye girmez; Kaldır'dan sonra commit eden alınış
+    /// gönderimi yine listeye eklerdi. Sırayla gelen ikinci, birincinin commit'inden sonra okur. Bu yüzden ilişkisel
     /// sağlayıcıda açık işlem şarttır (yoksa <see cref="InvalidOperationException"/>); kilit
     /// <see cref="SalesCommandLock.DefaultTimeout"/> içinde alınamazsa <see cref="SalesCommandRejection"/> atar, hiçbir şey
-    /// yazılmaz.</para>
+    /// yazılmaz (herkese açık form sayfası onu yakalar: girdiyi koruyup iletiyle yeniden çizer, müşteri yeniden gönderir).</para>
     /// </summary>
     public async Task OnSubmissionAsync(IntakeFormSubmission submission, Guid tenantCustomerId, CancellationToken ct)
     {
