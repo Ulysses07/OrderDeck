@@ -383,8 +383,9 @@ public sealed class UsernameFixPreviewService(
 
     /// <summary>
     /// R'nin birleşme sonrası kimlik ve ad alanları (spec §7): ad soyad çakışıyorsa <paramref name="fullNameChoice"/>'ın
-    /// değeri, değilse biri boşsa dolu olan (iki dolu ve uyumluysa R'ninki); telefon biri boşsa dolu olan (iki dolu ve farklı
-    /// telefon reddedilir, R'ninki kalır). Görünen ad R'nin kalır. Kaydedilmeyen bir kopyadır.
+    /// değeri, değilse biri boşsa dolu olan (iki dolu ve uyumluysa R'ninki); telefon alan yazımının tek kuralıyla
+    /// (<see cref="UsernameFixFieldRules.PhoneAfter"/>: rakamsız telefon boştur). Görünen ad R'nin kalır. Kaydedilmeyen bir
+    /// kopyadır.
     /// </summary>
     private static WpfCustomerProjection RealAfter(
         WpfCustomerProjection wrong, WpfCustomerProjection real, IReadOnlyList<string> conflicts, string fullNameChoice) => new()
@@ -400,7 +401,7 @@ public sealed class UsernameFixPreviewService(
         FullName = conflicts.Contains(UsernameFixFieldRules.FullName)
             ? (fullNameChoice == UsernameFixFieldRules.WrongChoice ? wrong.FullName : real.FullName)
             : (string.IsNullOrWhiteSpace(real.FullName) ? wrong.FullName : real.FullName),
-        Phone = string.IsNullOrWhiteSpace(real.Phone) ? wrong.Phone : real.Phone,
+        Phone = UsernameFixFieldRules.PhoneAfter(wrong, real),
     };
 
     /// <summary>T'nin anahtarındaki kaldırılmamış takma adın güncel hedefi (<c>alias-exists</c> metnindeki hesap).</summary>

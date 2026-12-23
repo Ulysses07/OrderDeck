@@ -1,7 +1,9 @@
 using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.UsernameFixTestKit;
@@ -339,6 +341,39 @@ public sealed class UsernameFixPreviewTests : IClassFixture<ApiFactory>
         var row = await kit.PreviewAsync(wrong, real, new CustomerPersonScopeOptions { Enabled = false });
 
         row.RepresentativeAfter.Should().Be(new UsernameFixRepresentativeDto(Hex(real), realName, real.FullName));
+    }
+
+    /// <summary>
+    /// Tek telefon kuralı (<c>UsernameFixFieldRules.PhoneAfter</c>; plan Görev 7 dilim E): R'nin telefonu rakamsız
+    /// ("-"), yani boştur; T'nin geçerli cebi R'ye geçer. Hedef grupta aynı cepli X var. Uygulama R'ye T'nin cebini yazar ve
+    /// temsil kuralı iki cepli üyeden Id sırasıyla R'yi seçer; önizlemenin temsil satırı da odur. Önizleme "boş"u ayrı
+    /// tanımlasaydı R'yi "-" ile telefonsuz sayar, X'i gösterirdi.
+    /// </summary>
+    [Fact]
+    public async Task R_nin_rakamsiz_telefonunda_temsil_satiri_uygulamanin_sectigi_satirdir()
+    {
+        var kit = await CreateAsync(_factory);
+        var group = NewGroup();
+        var phone = TestPhone.NewE164();
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid() }.OrderBy(id => id.ToString("N"), StringComparer.Ordinal).ToArray();
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, phone);
+        var real = await kit.RowAsync(realName, "-", group, shape: r => r.Id = ids[0]);
+        var other = await kit.RowAsync(phone: phone, group: group, platform: "youtube", shape: r => r.Id = ids[1]);
+
+        var preview = await kit.PreviewAsync(wrong, real);
+
+        preview.Eligible.Should().BeTrue("R'nin rakamsız telefonu boştur: satır kuralı ret vermez");
+        var applied = await kit.ReloadAsync(real);
+        UsernameFixFieldRules.Write(await kit.ReloadAsync(wrong), applied, new UsernameFixChoices(null, null, null, null),
+            _factory.Services.GetRequiredService<TcknProtector>(), DateTimeOffset.UtcNow);
+        applied.Phone.Should().Be(phone, "uygulama T'nin cebini R'ye yazar");
+        PersonRepresentativeRule.Pick([
+                new PersonMembership.MemberRow(applied.Id, false, applied.Phone),
+                new PersonMembership.MemberRow(other.Id, false, other.Phone),
+            ])
+            .Should().Be(real.Id, "uygulamadan sonra iki cepli üyeden Id sırası R'yi seçer");
+        preview.RepresentativeAfter.CustomerId.Should().Be(Hex(real), "önizleme uygulamanın seçeceği satırı gösterir");
     }
 
     /// <summary>

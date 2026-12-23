@@ -85,12 +85,28 @@ public static class SalesCommandLock
 
     /// <summary>
     /// Bir müşteri satırının senkron kilidi (yazım düzeltmesi, spec 2026-12-22 §10): düzeltme yazacağı ya da telefonuna
-    /// dayandığı satırları <see cref="ExclusiveMode"/>, senkron itişi güncellediği asıl kayıtları <see cref="SharedMode"/>
-    /// alır (<see cref="AcquireCustomersAsync"/>). Tanecik müşteri satırıdır, lisans düzeyinde kilit yoktur. Id'ler küçük harf
-    /// "N" biçimindedir: <c>sp_getapplock</c> adları ikili karşılaştırır, aynı satırı farklı yazan iki yol birbirini beklemezdi.
+    /// dayandığı satırları <see cref="ExclusiveMode"/>, senkron itişi güncellediği asıl kayıtları ve ödeme isteğinin
+    /// <c>begin</c>'i ile geri doldurması isteğin sahibinin ve üyelerinin asıl kayıtlarını <see cref="SharedMode"/> alır
+    /// (<see cref="AcquireCustomersAsync"/>). Tanecik müşteri satırıdır, lisans düzeyinde kilit yoktur. Id'ler küçük harf "N"
+    /// biçimindedir: <c>sp_getapplock</c> adları ikili karşılaştırır, aynı satırı farklı yazan iki yol birbirini beklemezdi.
+    /// <para><b>Kilit sırası.</b> Bu kilidi alan her yol onu ilk alır: düzeltme sonra kargo (<see cref="ShipmentResource"/>)
+    /// ve takma ad anahtarı (<see cref="UsernameKeyResource"/>), <c>begin</c> sonra ödeme isteği kilitlerini
+    /// (<c>payreq:</c>, <c>payreq-m:</c>) alır; itiş ve geri doldurma başka kilit almaz. Bu kilitlerden birini tutup sonra bunu
+    /// isteyen yol yoktur: yeni bir kilitlenme döngüsü doğmaz.</para>
     /// </summary>
     public static string CustomerResource(Guid licenseId, Guid customerId) =>
         $"customer-sync:{licenseId:N}:{customerId:N}";
+
+    /// <summary>
+    /// Bir yazımın takma ad anahtarı kilidi (yazım düzeltmesi, spec 2026-12-22 §9 #7, §13): lisans, platform (küçük harf) ve
+    /// kimlik anahtarı. Düzeltme T'nin anahtarını <see cref="ExclusiveMode"/>, müşteri ve kargo kilitlerinden sonra alır; form
+    /// alınışı gönderimin her üçlüsünü <see cref="SharedMode"/>, takma ad okumasından commit'e dek tutar. Böylece biri öbürünün
+    /// commit'inden sonra okur: alınış düzeltmenin takma adını, düzeltmenin form taraması alınışın gönderimini görür. Anahtar
+    /// eşleşmenin kendi değeridir (ordinal, ham): ad ikili karşılaştırılır, eşleşen iki yazım aynı kilidi ister. Platform
+    /// kırpılıp küçük harfe çevrilir: form taraması platformu harf duyarsız tanır.
+    /// </summary>
+    public static string UsernameKeyResource(Guid licenseId, string platform, string identityKey) =>
+        $"username-key:{licenseId:N}:{platform.Trim().ToLowerInvariant()}:{identityKey}";
 
     /// <summary>
     /// Yazıcının ilk kilidi (G17): <see cref="OrderReturnsResource"/> üzerinde <see cref="SharedMode"/>. Paylaşımlı

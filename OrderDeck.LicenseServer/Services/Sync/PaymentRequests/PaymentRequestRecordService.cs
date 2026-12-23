@@ -2,8 +2,10 @@ using System.Diagnostics.CodeAnalysis;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 using static OrderDeck.LicenseServer.Services.Sync.PaymentRequests.PaymentRequestRules;
 
 namespace OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
@@ -330,9 +332,20 @@ public sealed class PaymentRequestRecordService
     ///   şey yazılmaz. Aynı partide aynı Id ikinci kez gelirse ilkiyle karşılaştırılır.</item>
     ///   <item>Parti tek <c>SaveChanges</c>'tir. Aynı Id'nin eşzamanlı eklemesi (birincil anahtar) partiyi bir kez
     ///   baştan değerlendirir: kazananın satırı artık vardır.</item>
+    ///   <item><b>Müşteri satırı kilidi</b> (yazım düzeltmesi spec'i 2026-12-22 §6 <c>open-payment-request</c>, §10): parti
+    ///   tek işlemdir ve ilk iş olarak öğelerin GUID'li üyelerinin asıl kayıtlarını
+    ///   (<see cref="SalesCommandLock.CustomerResource"/>) PAYLAŞIMLI kipte, <see cref="PaymentRequestRules.CustomerLockTimeout"/>
+    ///   ile alır. Yazım düzeltmesi aynı satırları ÖZEL kipte tutarken açık istek denetimini yapar: ikisi serileşir, denetimle
+    ///   commit arasında T'ye <c>c:T</c> anahtarlı açık kayıt yazılamaz (bölünme). Kişiler kilit altında kurulur: düzeltme
+    ///   beklenirken commit ettiyse kayıt doğru sahibe (R'ye) yazılır. Yazılacak kayıtların bir üyesi kilitlenmemişse
+    ///   (arada birleştirme, istemcinin bilmediği grup üyesi) deneme geri alınır ve küme genişletilerek bir kez yinelenir;
+    ///   sürerse ya da kilit süresinde alınamazsa parti 409 <c>in-progress-elsewhere</c> alır, hiçbir şey yazılmaz ve
+    ///   istemci partiyi kuyrukta tutup sonra yeniden gönderir. <b>Kilit sırası:</b> geri doldurma başka kilit almaz;
+    ///   <c>begin</c> de bu kilidi ödeme isteği kilitlerinden önce alır.</item>
     /// </list>
     /// Parti en çok <see cref="PaymentRequestRules.MaxBackfillBatch"/> kayıt taşır: Ws'nin geçmiş yüklemesi aynı NAT
-    /// arkasındaki PC'lerin 100 istek/dk/IP bütçesinde kalır (risk 9).
+    /// arkasındaki PC'lerin 100 istek/dk/IP bütçesinde kalır (risk 9). <c>finish</c> bu kilidi almaz: yeni kayıt açmaz ve
+    /// kaydın kişisini, üyelerini değiştirmez.
     /// </summary>
     public async Task<PaymentRequestReply> BackfillAsync(
         Guid licenseId, PaymentRequestBackfillRequest request, string? userAgent, CancellationToken ct)
@@ -343,7 +356,7 @@ public sealed class PaymentRequestRecordService
 
         try
         {
-            return await BackfillOnceAsync(licenseId, envelope.ReplicaId, items, ct);
+            return await BackfillLockedAsync(licenseId, envelope.ReplicaId, items, ct);
         }
         catch (DbUpdateException ex) when (IsDuplicateKey(ex))
         {
@@ -354,12 +367,75 @@ public sealed class PaymentRequestRecordService
                 "payment-requests/backfill: eşzamanlı aynı kayıt, parti yeniden değerlendiriliyor (license={LicenseId}, "
                 + "replica={ReplicaId})",
                 licenseId, envelope.ReplicaId);
-            return await BackfillOnceAsync(licenseId, envelope.ReplicaId, items, ct);
+            return await BackfillLockedAsync(licenseId, envelope.ReplicaId, items, ct);
         }
     }
 
-    private async Task<PaymentRequestReply> BackfillOnceAsync(
+    /// <summary>
+    /// Partinin tek işlemi: önce müşteri satırı kilitleri (kilitsiz çözülen üyelerin asıl kayıtları), sonra kilit altında
+    /// değerlendirme ve kayıt (<see cref="BackfillOnceAsync"/>). Yazılacak bir üye kilitlenmemişse deneme geri alınır, küme
+    /// genişletilir ve en çok <see cref="PaymentRequestRules.MaxCustomerLockAttempts"/> kez denenir; ilişkisel olmayan
+    /// sağlayıcıda (testler) işlem ve kilit yoktur.
+    /// </summary>
+    private async Task<PaymentRequestReply> BackfillLockedAsync(
         Guid licenseId, Guid replicaId, IReadOnlyList<BackfillInput> items, CancellationToken ct)
+    {
+        var locked = PaymentPersonResolver.CustomerIdsOf(
+            await _people.CanonicalMembersAsync(licenseId, items.SelectMany(i => i.MemberIds), ct));
+        for (var attempt = 1; ; attempt++)
+        {
+            await using var transaction = _db.Database.IsRelational()
+                ? await _db.Database.BeginTransactionAsync(ct)
+                : null;
+            try
+            {
+                await SalesCommandLock.AcquireCustomersAsync(
+                    _db, licenseId, locked, CustomerLockTimeout, ct, SalesCommandLock.SharedMode);
+                var (reply, unlocked) = await BackfillOnceAsync(licenseId, replicaId, items, locked, ct);
+                if (reply is not null)
+                {
+                    if (transaction is not null) await transaction.CommitAsync(ct);
+                    return reply;
+                }
+
+                await RollbackAsync(transaction);
+                locked.UnionWith(unlocked);
+                if (attempt < MaxCustomerLockAttempts)
+                {
+                    _log.LogInformation(
+                        "payment-requests/backfill: kayıtların kilitlenmemiş {Count} üyesi var (arada birleştirme ya da "
+                        + "istemcinin bilmediği grup üyesi); parti genişlemiş kümeyle yineleniyor (license={LicenseId}, "
+                        + "replica={ReplicaId})",
+                        unlocked.Count, licenseId, replicaId);
+                    continue;
+                }
+                _log.LogInformation(
+                    "payment-requests/backfill: kayıtların yeniden denemede de kilitlenmemiş {Count} üyesi var, 409 "
+                    + "in-progress-elsewhere (license={LicenseId}, replica={ReplicaId})",
+                    unlocked.Count, licenseId, replicaId);
+                return CustomersBusy();
+            }
+            catch (SalesCommandRejection)
+            {
+                // Kilit zaman aşımı ya da kilitlenme kurbanı: üyelerin satırlarında bir yazım düzeltmesi sürüyor.
+                await RollbackAsync(transaction);
+                _log.LogInformation(
+                    "payment-requests/backfill: müşteri satırı kilidi alınamadı, 409 in-progress-elsewhere "
+                    + "(license={LicenseId}, replica={ReplicaId})",
+                    licenseId, replicaId);
+                return CustomersBusy();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Partinin değerlendirmesi ve kaydı, kilit altında. Yazılacak kayıtların (yeni kayıtlar ve üye eklenen var olanlar)
+    /// GUID'li üyelerinden biri <paramref name="locked"/>'da değilse kaydetmez: yanıt boş, kilitlenmemiş üyeler döner (çağıran
+    /// geri alır, izleyiciyi boşaltır).
+    /// </summary>
+    private async Task<(PaymentRequestReply? Reply, IReadOnlyList<Guid> Unlocked)> BackfillOnceAsync(
+        Guid licenseId, Guid replicaId, IReadOnlyList<BackfillInput> items, IReadOnlySet<Guid> locked,
+        CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
         var machine = await _db.WpfReplicas.AsNoTracking()
@@ -379,6 +455,8 @@ public sealed class PaymentRequestRecordService
         var unchanged = 0;
         var membersAdded = 0;
         var conflicts = new List<Guid>();
+        // Yazılacak kayıtların (yeni kayıt ve üye eklenen var olan kayıt) kilitlenmemiş GUID'li üyeleri; çakışan öğe yazmaz.
+        var unlocked = new HashSet<Guid>();
         foreach (var item in items)
         {
             var person = await _people.ResolveAsync(licenseId, item.OwnerId, item.MemberIds, ct);
@@ -401,12 +479,14 @@ public sealed class PaymentRequestRecordService
                     continue;
                 }
 
+                unlocked.UnionWith(PaymentPersonResolver.CustomerIdsOf(members).Where(id => !locked.Contains(id)));
                 membersAdded += UnionMembers(existing, members);
                 unchanged++;
                 results.Add(new PaymentRequestBackfillResult(item.RecordId, StatusUnchanged));
                 continue;
             }
 
+            unlocked.UnionWith(PaymentPersonResolver.CustomerIdsOf(members).Where(id => !locked.Contains(id)));
             var record = new PaymentRequestRecord
             {
                 Id = item.RecordId,
@@ -441,6 +521,7 @@ public sealed class PaymentRequestRecordService
             results.Add(new PaymentRequestBackfillResult(item.RecordId, StatusApplied));
         }
 
+        if (unlocked.Count > 0) return (null, unlocked.ToList());
         await _db.SaveChangesAsync(ct);
 
         _log.LogInformation(
@@ -452,7 +533,7 @@ public sealed class PaymentRequestRecordService
                 "payment-requests/backfill: aynı Id'de farklı içerik, başka lisansın ya da kiranın kaydı — {RecordIds} "
                 + "(license={LicenseId}, replica={ReplicaId})",
                 string.Join(",", conflicts.Distinct()), licenseId, replicaId);
-        return new PaymentRequestSucceeded(new PaymentRequestBackfillResponse(results));
+        return (new PaymentRequestSucceeded(new PaymentRequestBackfillResponse(results)), []);
     }
 
     /// <summary>Yeniden oynatmanın yeni üyelerini kayda ekler; birincil anahtarın (varsayılan harman) eşit saydığı üye
@@ -565,6 +646,19 @@ public sealed class PaymentRequestRecordService
     /// <summary>Birincil anahtar ya da tekil indeks ihlali (2601/2627).</summary>
     private static bool IsDuplicateKey(DbUpdateException ex) =>
         ex.InnerException is SqlException { Number: 2601 or 2627 };
+
+    /// <summary>Geri doldurmanın müşteri satırı kilidi alınamadı: <c>begin</c>'in kilit zaman aşımıyla aynı yanıt (409
+    /// <c>in-progress-elsewhere</c>); hiçbir şey yazılmadı, istemci partiyi kuyrukta tutar.</summary>
+    private static PaymentRequestFailed CustomersBusy() =>
+        Fail(StatusCodes.Status409Conflict, CodeInProgressElsewhere,
+            "Bu kişilerin müşteri kayıtları şu an güncelleniyor; kayıtlar sonra yeniden gönderilmeli.");
+
+    /// <summary>İşlemi geri alır ve izleyiciyi boşaltır: sonraki deneme veritabanını görür.</summary>
+    private async Task RollbackAsync(IDbContextTransaction? transaction)
+    {
+        if (transaction is not null) await transaction.RollbackAsync(CancellationToken.None);
+        _db.ChangeTracker.Clear();
+    }
 
     private static bool Invalid(string code, string detail, out PaymentRequestFailed failure)
     {

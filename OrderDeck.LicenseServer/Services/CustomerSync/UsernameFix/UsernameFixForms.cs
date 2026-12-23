@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 
 namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 
@@ -131,7 +132,7 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
     /// Eşleşen gönderimlerin telefonla ayrımı (spec §13, §9 #7; <see cref="UsernameFixPhone"/>): <c>Listed</c> telefonu boş
     /// ya da T'ninkine ya da R'ninkine eşit olanlar (aynı kişinin formları; düzeltme kaydının gönderim listesine girer),
     /// <c>Conflicting</c> telefonu dolu ve ikisine de eşit olmayanlar (eski yazımla başka biri olabilir; takma adın çakışma
-    /// işaretine gider). Telefon <see cref="UsernameFixPhone.KeyOf"/> boşsa boş sayılır. Girdinin sırası korunur.
+    /// işaretine gider). Telefon <see cref="UsernameFixPhone.IsFilled"/> değilse boş sayılır. Girdinin sırası korunur.
     /// </summary>
     public static (IReadOnlyList<Guid> Listed, IReadOnlyList<FormMatch> Conflicting) Classify(
         IReadOnlyList<FormMatch> matches, string? wrongPhone, string? realPhone)
@@ -140,7 +141,7 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
         var conflicting = new List<FormMatch>();
         foreach (var match in matches)
         {
-            if (UsernameFixPhone.KeyOf(match.Phone) is null
+            if (!UsernameFixPhone.IsFilled(match.Phone)
                 || UsernameFixPhone.Same(match.Phone, wrongPhone)
                 || UsernameFixPhone.Same(match.Phone, realPhone))
                 listed.Add(match.Id);
@@ -277,6 +278,14 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
     /// yapmaz; işaret yüklemesi Kaldır'ı yeniden denetler (arama ile yükleme arasında kaldırılan takma ad işaret almaz;
     /// kalan pencere yükleme ile kayıt arasıdır). Etkin takma adın düzeltme kaydı yoksa (tutarsız veri: uygulama ikisini
     /// aynı işlemde yazar) gönderimin gireceği liste yoktur; yalnız Id'lerle uyarı yazılır.
+    /// <para><b>Düzeltmeyle yarış.</b> Takma ad okunmadan önce gönderimin her (lisans, platform, anahtar) üçlüsünün anahtar
+    /// kilidi (<see cref="SalesCommandLock.UsernameKeyResource"/>) PAYLAŞIMLI kipte, ad sırasıyla alınır ve çağıranın işlemiyle
+    /// commit'e dek tutulur; düzeltme aynı kaynağı ÖZEL kipte alır (<see cref="UsernameFixService"/>). Kilitsiz ikisi birbirinin
+    /// commit edilmemiş yazımını görmezdi: alınış takma adı, düzeltmenin taraması (<see cref="MatchingAsync"/>) gönderimi görmez,
+    /// R'nin telefonlu form listeye girmez. Sırayla gelen ikinci, birincinin commit'inden sonra okur. Bu yüzden ilişkisel
+    /// sağlayıcıda açık işlem şarttır (yoksa <see cref="InvalidOperationException"/>); kilit
+    /// <see cref="SalesCommandLock.DefaultTimeout"/> içinde alınamazsa <see cref="SalesCommandRejection"/> atar, hiçbir şey
+    /// yazılmaz.</para>
     /// </summary>
     public async Task OnSubmissionAsync(IntakeFormSubmission submission, Guid tenantCustomerId, CancellationToken ct)
     {
@@ -291,7 +300,13 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
             .Where(l => l.CustomerId == tenantCustomerId)
             .Select(l => l.Id)
             .ToListAsync(ct);
-        var phoneFilled = UsernameFixPhone.KeyOf(submission.Phone) is not null;
+        foreach (var resource in licenseIds
+                     .SelectMany(licenseId => keys.Select(k =>
+                         SalesCommandLock.UsernameKeyResource(licenseId, k.Platform, k.IdentityKey)))
+                     .Distinct(StringComparer.Ordinal)
+                     .Order(StringComparer.Ordinal))
+            await SalesCommandLock.AcquireAsync(db, resource, SalesCommandLock.DefaultTimeout, ct, SalesCommandLock.SharedMode);
+        var phoneFilled = UsernameFixPhone.IsFilled(submission.Phone);
         var listedFor = new Dictionary<(Guid LicenseId, Guid WrongId), Guid>(); // → takma adın Id'si (uyarı için)
         var conflicting = new List<Guid>();
         foreach (var licenseId in licenseIds)

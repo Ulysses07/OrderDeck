@@ -50,8 +50,12 @@ public sealed record UsernameFixOutcome(
 ///   döner.</item>
 ///   <item>Özne kilitsiz okunur (bilinmeyen satır 404, farklı lisans 409 <c>different-license</c>; ancak ondan sonra T başka
 ///   bir hedefe kopyaysa 409 <c>already-merged-elsewhere</c>). İşlem açılır; kilit kümesi (<see cref="LockSetOf"/>) müşteri
-///   kilidinde özel kipte, tek bütçeyle (<see cref="CustomerLockTimeout"/>), sonra T ve R kargo kilidinde alınır. İkisinin de
-///   zaman aşımı 409 <c>busy</c>.</item>
+///   kilidinde özel kipte, tek bütçeyle (<see cref="CustomerLockTimeout"/>), sonra T ve R kargo kilidinde, en son T'nin
+///   yazımının anahtar kilidinde (<see cref="SalesCommandLock.UsernameKeyResource"/>, özel kipte, aynı bütçe) alınır. Müşteri
+///   kilidi ödeme isteğinin <c>begin</c>'i ve geri doldurmasıyla (paylaşımlı, isteğin üyeleri) serileşir: açık istek denetimi
+///   ile commit arasında T'ye istek yazılamaz. Anahtar kilidi form alınışıyla (paylaşımlı) serileşir: gönderim listesinin
+///   taraması (<see cref="UsernameFixForms.MatchingAsync"/>) eşzamanlı alınan formu kaçırmaz, alınış da takma adı görür.
+///   Üçünün de zaman aşımı 409 <c>busy</c>.</item>
 ///   <item>İzleyici temizlenir, özne kilit altında yeniden okunur (<c>hold: true</c>) ve 1. adım yinelenir: eşzamanlı eş istek
 ///   burada ilk sonucu alır. Kilit kümesi değiştiyse ya da sürüm belirteçleri T'nin ve R'nin <c>ChangeSeq</c>'ini tutmuyorsa
 ///   409 <c>stale</c>; ret kodu varsa (<see cref="UsernameFixSubjectReader.ReasonsAsync"/>) 409 <c>not-eligible</c>.</item>
@@ -98,7 +102,8 @@ public sealed class UsernameFixService(
     ILogger<UsernameFixService> logger)
 {
     /// <summary>Müşteri kilitlerinin bütün küme için bekleme süresi (spec §10 adım 1, §20): kısa, dolarsa 409 <c>busy</c> ve
-    /// yeniden denemek güvenlidir. Kargo kilidi kendi sınırını (<see cref="SalesCommandLock.DefaultTimeout"/>) kullanır.</summary>
+    /// yeniden denemek güvenlidir. Takma ad anahtarı kilidi de bunu kullanır (alınışın işlemi kısadır); kargo kilidi kendi
+    /// sınırını (<see cref="SalesCommandLock.DefaultTimeout"/>) kullanır.</summary>
     public static readonly TimeSpan CustomerLockTimeout = TimeSpan.FromSeconds(2);
 
     private static readonly UsernameFixChoices NoChoices = new(null, null, null, null);
@@ -134,11 +139,16 @@ public sealed class UsernameFixService(
             await SalesCommandLock.AcquireCustomersAsync(
                 db, subject.LicenseId, locked, CustomerLockTimeout, ct, SalesCommandLock.ExclusiveMode);
             await SalesCommandLock.AcquireShipmentsAsync(db, subject.LicenseId, [N(wrongId), N(realId)], ct);
+            // T'nin yazımı hiçbir yerde yeniden yazılmaz: kilitsiz okumanın anahtarı kilitli okumanınkiyle aynıdır.
+            await SalesCommandLock.AcquireAsync(db,
+                SalesCommandLock.UsernameKeyResource(
+                    subject.LicenseId, subject.Wrong.Platform, WpfCustomerProjection.IdentityKeyOf(subject.Wrong.Username)),
+                CustomerLockTimeout, ct, SalesCommandLock.ExclusiveMode);
         }
         catch (SalesCommandRejection)
         {
             logger.LogInformation(
-                "Yazım düzeltmesi müşteri ya da kargo kilidini süresinde alamadı (lisans {LicenseId}, T {WrongId}, {Count} müşteri); 409 busy",
+                "Yazım düzeltmesi müşteri, kargo ya da takma ad anahtarı kilidini süresinde alamadı (lisans {LicenseId}, T {WrongId}, {Count} müşteri); 409 busy",
                 subject.LicenseId, wrongId, locked.Count);
             return Failed(UsernameFixReasons.Busy);
         }
@@ -228,7 +238,8 @@ public sealed class UsernameFixService(
     ///   (<see cref="UsernameFixForms.MatchingAsync"/>), düzeltmeden önceki telefonlarla ayrılır
     ///   (<see cref="UsernameFixForms.Classify"/>): telefonu boş ya da T'ninkine ya da R'ninkine eşit olanlar listeye girer.
     ///   Telefonu dolu ve ikisine de eşit olmayanlar girmez; gönderim anı en yeni olanı takma adın çakışma işaretidir, yalnız
-    ///   alınış anı ve gönderim Id'si (S5 kural 3).</item>
+    ///   alınış anı ve gönderim Id'si (S5 kural 3). Tarama T'nin yazımının anahtar kilidi altındadır: eşzamanlı alınan form ya
+    ///   burada görünür ya da alınış bu takma adı commit'ten sonra görür (<see cref="UsernameFixForms.OnSubmissionAsync"/>).</item>
     /// </list>
     /// Takma ad ve kayıt aynı anı (<paramref name="now"/>) taşır.
     /// </summary>

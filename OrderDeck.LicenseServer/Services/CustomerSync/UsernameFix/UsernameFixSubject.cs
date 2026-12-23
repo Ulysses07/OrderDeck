@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 
 namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
@@ -113,6 +114,10 @@ public sealed class UsernameFixSubjectReader(
     ///   <item><c>person-key-change-open-request</c>: <see cref="UsernameFixGroupRule.TargetOf"/>'un taşıdığı üyelerden birinin
     ///   bugünkü kişisinde açık istek.</item>
     /// </list>
+    /// Açık istek okuması kilitsizdir; yarışını customer-sync kilidi tutar: ödeme isteğinin <c>begin</c>'i ve geri doldurması
+    /// isteğin üyelerinin asıl kayıtlarını paylaşımlı kipte alır, uygulama ucu T, R, iki kişi ve taşınanları özel kipte tutarken
+    /// bu soruyu sorar (<see cref="SalesCommandLock.CustomerResource"/>). Aynı kişi anahtarının açık kayıtları bir kez okunur:
+    /// satır sorusu ve kişi sorusu aynı okumayı kullanır (taşınan üyenin kişisi çoğunlukla T'ninkidir).
     /// </summary>
     /// <param name="s">Özne; T asıl kayıt.</param>
     /// <param name="now">Soru anı: açık isteğin canlı kirası ve süresi buna göre.</param>
@@ -136,11 +141,33 @@ public sealed class UsernameFixSubjectReader(
         if (real.CreatedByShopper) reasons.Add(UsernameFixReasons.RealShopperCreated);
         if (PhonesDiffer(s)) reasons.Add(UsernameFixReasons.PhonesDiffer);
         if (await AliasExistsAsync(s, ct)) reasons.Add(UsernameFixReasons.AliasExists);
+
+        // Kişi anahtarı başına tek okuma: satır sorusu ve kişi sorusu aynı sonucu kullanır.
+        var openOf = new Dictionary<string, IReadOnlyList<Guid>>(StringComparer.Ordinal);
+        async Task<IReadOnlyList<Guid>> OpenOfAsync(WpfCustomerProjection canonical)
+        {
+            var key = PaymentPersonKey.ForCanonical(canonical.Id, canonical.GroupId);
+            if (!openOf.TryGetValue(key, out var open))
+                openOf[key] = open = await openRequests.OpenRecordIdsAsync(s.LicenseId, canonical.Id, now, ct);
+            return open;
+        }
+
         if (!UsernameFixGroupRule.SameGroup(wrong.GroupId, UsernameFixGroupRule.RealGroupOf(real))
-            && await openRequests.RowHasOpenAsync(s.LicenseId, wrong.Id, now, ct))
+            && await RowHasOpenAsync(s, OpenOfAsync, ct))
             reasons.Add(UsernameFixReasons.OpenPaymentRequest);
-        if (await MovingPersonHasOpenAsync(s, now, ct)) reasons.Add(UsernameFixReasons.PersonKeyChangeOpenRequest);
+        if (await MovingPersonHasOpenAsync(s, OpenOfAsync)) reasons.Add(UsernameFixReasons.PersonKeyChangeOpenRequest);
         return reasons;
+    }
+
+    /// <summary>T'nin kendi satırının (ve kopyalarının) açık isteği (<see cref="UsernameFixOpenRequests.RowHasOpenAsync"/>'in
+    /// kuralı): önce satırın kendi kayıtları, kişinin açık kayıtları yalnız kayıt varsa okunur.</summary>
+    private async Task<bool> RowHasOpenAsync(
+        UsernameFixSubject s, Func<WpfCustomerProjection, Task<IReadOnlyList<Guid>>> openOf, CancellationToken ct)
+    {
+        var own = await openRequests.OwnRecordIdsAsync(s.LicenseId, s.Wrong.Id, ct);
+        if (own.Count == 0) return false;
+        var open = await openOf(s.Wrong);
+        return own.Any(open.Contains);
     }
 
     /// <summary>
@@ -174,11 +201,12 @@ public sealed class UsernameFixSubjectReader(
 
     /// <summary>Taşınan üyelerin bugünkü kişilerinden birinde açık istek var mı; aynı kişiye (aynı kişi anahtarı) bir kez
     /// sorulur.</summary>
-    private async Task<bool> MovingPersonHasOpenAsync(UsernameFixSubject s, DateTimeOffset now, CancellationToken ct)
+    private static async Task<bool> MovingPersonHasOpenAsync(
+        UsernameFixSubject s, Func<WpfCustomerProjection, Task<IReadOnlyList<Guid>>> openOf)
     {
         var (_, moving) = UsernameFixGroupRule.TargetOf(s);
         foreach (var member in moving.DistinctBy(m => PaymentPersonKey.ForCanonical(m.Id, m.GroupId)))
-            if (await openRequests.PersonHasOpenAsync(s.LicenseId, member.Id, now, ct))
+            if ((await openOf(member)).Count > 0)
                 return true;
         return false;
     }

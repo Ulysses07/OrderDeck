@@ -1,5 +1,10 @@
+using System.Collections.Concurrent;
+using System.Data.Common;
 using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
@@ -22,14 +27,14 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 public sealed class UsernameFixOpenRequestsRelationalTests : IAsyncLifetime
 {
     private readonly SqlServerContainerFixture _sql;
-    private RelationalApiFactory _factory = null!;
+    private CountingFactory _factory = null!;
     private Kit _kit = null!;
 
     public UsernameFixOpenRequestsRelationalTests(SqlServerContainerFixture sql) => _sql = sql;
 
     public async Task InitializeAsync()
     {
-        _factory = new RelationalApiFactory(await _sql.CreateDatabaseAsync());
+        _factory = new CountingFactory(await _sql.CreateDatabaseAsync());
         _kit = await Kit.CreateAsync(_factory);
     }
 
@@ -117,7 +122,109 @@ public sealed class UsernameFixOpenRequestsRelationalTests : IAsyncLifetime
         withCopy.Open.Should().Equal(ofOther, ofCopy);
     }
 
+    /// <summary>
+    /// Ret denetiminde aynı kişi anahtarının açık kayıtları bir kez okunur (plan Görev 7 dilim E, madde 6), kilit altındaki
+    /// yeniden okumayla: T'nin grubundaki M R'nin grubuna taşınır, M'nin kişisi T'ninkidir (aynı <c>g:</c> anahtarı). Satır
+    /// sorusu (T'nin kendi isteği: <c>open-payment-request</c>) ve kişi sorusu (M'nin kişisi:
+    /// <c>person-key-change-open-request</c>) aynı okumayı kullanır: ret denetiminin istek kaydı okumaları tek bir beklenti
+    /// okumasınınki kadardır.
+    /// </summary>
+    [Fact]
+    public async Task Ayni_kisi_anahtarinin_acik_kayitlari_ret_denetiminde_bir_kez_okunur()
+    {
+        var kit = await UsernameFixTestKit.CreateAsync(_factory);
+        var (wrongName, realName) = UsernameFixTestKit.NewSpellings();
+        var (wrongGroup, realGroup) = ($"g-{Guid.NewGuid():N}", $"g-{Guid.NewGuid():N}");
+        var wrong = await kit.RowAsync(wrongName, UsernameFixTestKit.NewPhone(), wrongGroup);
+        await kit.RowAsync(group: wrongGroup, platform: "youtube");
+        var real = await kit.RowAsync(realName, group: realGroup);
+        await kit.OpenRequestAsync(wrong);
+        var now = DateTimeOffset.UtcNow;
+
+        int single;
+        using (var di = _factory.Services.CreateScope())
+        {
+            _factory.Commands.Start();
+            await di.ServiceProvider.GetRequiredService<PaymentExpectationReader>()
+                .ReadAsync(kit.LicenseId, wrong.Id, 0m, now, CancellationToken.None);
+            single = RecordReads(_factory.Commands.Stop());
+        }
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var reader = scope.ServiceProvider.GetRequiredService<UsernameFixSubjectReader>();
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        var read = await reader.ReadAsync(kit.TenantId, wrong.Id, real.Id, hold: true, CancellationToken.None);
+        var subject = read.Should().BeOfType<UsernameFixSubjectResult.Found>().Which.Subject;
+        _factory.Commands.Start();
+        var reasons = await reader.ReasonsAsync(subject, now, CancellationToken.None);
+        var counted = RecordReads(_factory.Commands.Stop());
+
+        reasons.Should().Equal("open-payment-request", "person-key-change-open-request");
+        single.Should().BePositive("beklenti okuması istek kayıtlarını okur");
+        counted.Should().Be(single, "satır sorusu ve kişi sorusu T'nin kişisinin açık kayıtlarını bir kez okur");
+    }
+
     // ── Kurulum ve okuma ─────────────────────────────────────────────────────
+
+    /// <summary>Okuma komutlarından istek kaydı tablosuna gidenlerin sayısı.</summary>
+    private static int RecordReads(IReadOnlyList<string> commands) =>
+        commands.Count(c => c.Contains("[PaymentRequestRecords]", StringComparison.Ordinal));
+
+    /// <summary><see cref="RelationalApiFactory"/> + kayıt açıkken atılan okuma komutlarının metnini toplayan kanca.</summary>
+    private sealed class CountingFactory(string connectionString) : RelationalApiFactory(connectionString)
+    {
+        public CommandLog Commands { get; } = new();
+
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Commands);
+    }
+
+    /// <summary>Kayıt açıkken atılan okuma komutlarının metni.</summary>
+    private sealed class CommandLog : DbCommandInterceptor
+    {
+        private readonly ConcurrentQueue<string> _texts = new();
+        private volatile bool _recording;
+
+        public void Start()
+        {
+            _texts.Clear();
+            _recording = true;
+        }
+
+        public IReadOnlyList<string> Stop()
+        {
+            _recording = false;
+            return _texts.ToList();
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            Note(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
+        {
+            Note(command);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<object>> ScalarExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<object> result,
+            CancellationToken cancellationToken = default)
+        {
+            Note(command);
+            return ValueTask.FromResult(result);
+        }
+
+        private void Note(DbCommand command)
+        {
+            if (_recording) _texts.Enqueue(command.CommandText);
+        }
+    }
 
     /// <summary>Grupsuz asıl kayıt ("N" hex).</summary>
     private Task<string> RowAsync() => _kit.SeedProjectionAsync(groupId: null);

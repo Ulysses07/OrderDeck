@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 
@@ -22,12 +23,15 @@ public static class UsernameFixGroupRule
     /// Hedef grup ve grubu (yani kişi anahtarı) değişecek canlı asıl üyeler. 1. durumda T'nin grubu hedef değilse T'nin
     /// grubundaki öbür üyeler hedefe taşınır; 2. durumda yalnız R taşınır (T'nin grubuna girer); 3. durumda kimse. R'nin grubu
     /// değişmiyorsa R listede yoktur. T hiç yoktur: kopya olur ve üyelikten düşer. Silinmiş üye ve kopya hedef doğurmaz,
-    /// taşınmaz; R'nin numarası <see cref="RealGroupOf"/>'tur. Kişiler öznededir (<see cref="UsernameFixSubject"/>); kural
-    /// saftır, veritabanına gitmez.
+    /// taşınmaz; R'nin numarası <see cref="RealGroupOf"/>'tur. R kopyaysa (<c>real-not-canonical</c>) hedef yok ve kimse
+    /// taşınmaz: kopyanın kişisi yoktur; yoksa 2. durum kopya R'yi "taşır" ve kopyanın kendi açık isteği sahte
+    /// <c>person-key-change-open-request</c> doğururdu. Kişiler öznededir (<see cref="UsernameFixSubject"/>); kural saftır,
+    /// veritabanına gitmez.
     /// </summary>
     public static (string? Target, IReadOnlyList<WpfCustomerProjection> Moving) TargetOf(UsernameFixSubject s)
     {
         var (wrong, real) = (s.Wrong, s.Real);
+        if (real.MergedIntoId is not null) return (null, []);
         var realGroup = RealGroupOf(real);
         var wrongOthers = s.WrongPerson
             .Where(m => m.Id != wrong.Id && m.Id != real.Id && m.PurgedAt is null && m.MergedIntoId is null)
@@ -55,7 +59,9 @@ public static class UsernameFixGroupRule
     ///   bunu sunucuya yazardı. Tek istisna: R ile T'nin ikisi de zaten hedefte (ordinal); T'nin numarası R'ninkiyle aynıdır,
     ///   R'nin damgası değişmez. Öbür taşınan üyeler <see cref="CustomerGroupUnion.MoveToGroup"/> ile taşınır; sonra hedefin son
     ///   üyelerinde (T hariç: kopya olur) kara liste yayılır (<see cref="CustomerGroupUnion.PropagateBlacklist"/>). Alan kuralı
-    ///   önce koşar: VEYA'lanan kara liste böylece gruba da yayılır.</item>
+    ///   önce koşar: VEYA'lanan kara liste böylece gruba da yayılır. Yayılım R'yi listeye aldıysa R'nin damgası T'ninkinden de
+    ///   tazedir (<see cref="UsernameFixFieldRules.FreshStamp"/>): yayılımın kendi damgası yalnız R'ninkine bakar, T'nin saati
+    ///   ileri bir bilgisayardan gelmiş "listede değil"i yönlendirmede R'yi listeden çıkarırdı.</item>
     ///   <item>Hedef yoksa R grupsuz kalır ama damgası yine tazelenir (değer null): T'nin damgalı numarası yerelde kazanır ve
     ///   R'yi T'nin grubuna geri gönderirdi.</item>
     /// </list>
@@ -66,9 +72,14 @@ public static class UsernameFixGroupRule
     /// <param name="s">Özne, kilit altında izlenerek okunmuş.</param>
     /// <param name="now">Düzeltmenin anı.</param>
     /// <param name="ct">İptal.</param>
+    /// <exception cref="InvalidOperationException">R <paramref name="db"/>'de izlenmiyor (kilitsiz okunmuş özne): yazım hiçbir
+    /// kayda inmez, R'nin grubu sessizce eski kalırdı.</exception>
     public static async Task WriteAsync(LicenseDbContext db, UsernameFixSubject s, DateTimeOffset now, CancellationToken ct)
     {
         var (wrong, real) = (s.Wrong, s.Real);
+        if (db.Entry(real).State == EntityState.Detached)
+            throw new InvalidOperationException(
+                "Grup kuralı izlenen R'ye yazar: özne kilit altında izlenerek okunmalıdır (hold: true).");
         var (target, moving) = TargetOf(s);
         var stamp = UsernameFixFieldRules.FreshStamp(now, real.GroupIdChangedAt, wrong.GroupIdChangedAt);
         if (target is null)
@@ -86,12 +97,15 @@ public static class UsernameFixGroupRule
         // Hedefin veritabanındaki üyeleri (silinmişler dahil: kara liste kaynağı olabilirler) ve bu kayıtta hedefe girenler.
         // Yükleyici kırpılmış numarayla daraltır; aynı grup ham numaranın ordinal eşitliğidir (PersonMembership).
         var members = await CustomerGroupUnion.LoadGroupRowsAsync(db, s.LicenseId, [CustomerGroupUnion.KeyOf(target)!], ct);
+        var (realListed, realStamp) = (real.IsBlacklisted, real.BlacklistChangedAt);
         CustomerGroupUnion.PropagateBlacklist(
             members.Concat(others).Append(real)
                 .Where(m => m.Id != wrong.Id && string.Equals(m.GroupId, target, StringComparison.Ordinal))
                 .DistinctBy(m => m.Id)
                 .ToList(),
             now);
+        if (!realListed && real.IsBlacklisted)
+            real.BlacklistChangedAt = UsernameFixFieldRules.FreshStamp(now, realStamp, wrong.BlacklistChangedAt);
     }
 
     /// <summary>

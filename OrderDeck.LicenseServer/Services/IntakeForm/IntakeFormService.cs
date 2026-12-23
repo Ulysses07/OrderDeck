@@ -237,11 +237,18 @@ public sealed class IntakeFormService
         // Eski yazımla gelen gönderim telefonu R'ninkine eşitse düzeltme
         // kaydının listesine girer (akış onu R'nin adıyla verir), dolu ve
         // farklıysa takma ada çakışma işareti düşer. Yapılandırma yoksa adım
-        // atlanır.
+        // atlanır. Adım takma adı okumadan önce yazımın anahtar kilidini
+        // paylaşımlı alır ve kilit commit'e dek tutulur (düzeltme aynı kaynağı
+        // özel alır): bu yüzden açık işlemde; işlem yalnız ilişkisel
+        // sağlayıcıda açılır (InMemory'de kilit de yok).
+        await using var transaction = config is not null && _db.Database.IsRelational()
+            ? await _db.Database.BeginTransactionAsync(ct)
+            : null;
         if (config is not null)
             await _usernameFixForms.OnSubmissionAsync(sub, config.CustomerId, ct);
 
         await _db.SaveChangesAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
         return sub;
     }
 

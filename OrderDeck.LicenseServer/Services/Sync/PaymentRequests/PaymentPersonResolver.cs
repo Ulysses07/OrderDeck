@@ -165,6 +165,16 @@ public sealed class PaymentPersonResolver
     /// farkı katlanır.</summary>
     public static string StorageKey(string member) => member.TrimEnd(' ').ToUpperInvariant();
 
+    /// <summary>
+    /// Üyelerin müşteri satırı kilidi kümesi (<c>SalesCommandLock.CustomerResource</c>; yazım düzeltmesi spec'i
+    /// 2026-12-22 §10): GUID'li ("N" hex) üyelerin Id'leri. GUID'siz yerel Id'nin sunucuda satırı yoktur, kilitlenmez.
+    /// </summary>
+    public static HashSet<Guid> CustomerIdsOf(IEnumerable<string> members) =>
+        members
+            .Select(m => PaymentPersonKey.TryParseGuid(m, out var id) ? id : (Guid?)null)
+            .OfType<Guid>()
+            .ToHashSet();
+
     private Task<IReadOnlyDictionary<Guid, Guid>> CanonicalOfAsync(
         Guid licenseId, IEnumerable<string> ids, CancellationToken ct) =>
         _customerIds.CanonicalOfAsync(

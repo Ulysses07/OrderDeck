@@ -26,6 +26,20 @@ public static class PaymentRequestRules
     /// <summary>Listenin en çok kayıt sayısı: en yeni 200.</summary>
     public const int MaxListRecords = 200;
 
+    /// <summary>
+    /// <c>begin</c>'in ve geri doldurmanın müşteri satırı kilidini (<see cref="SalesCommandLock.CustomerResource"/>, paylaşımlı)
+    /// bekleme süresi (yazım düzeltmesi spec'i 2026-12-22 §10): kısa. Yalnız aynı satırları özel tutan yazım düzeltmesini bekler;
+    /// dolarsa yolun bugünkü meşgul yanıtı (409 <c>in-progress-elsewhere</c>) döner, istemci yeniden dener.
+    /// </summary>
+    public static readonly TimeSpan CustomerLockTimeout = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Kilit altında kurulan kişinin kilitlenmemiş bir asıl kayda varması (arada bir birleştirme) üzerine denemenin en çok
+    /// sayısı: deneme geri alınır, küme genişletilir ve bir kez daha denenir (müşteri senkronu itişinin deseni). Kilitler her
+    /// denemede baştan ve sıralı alınır.
+    /// </summary>
+    public const int MaxCustomerLockAttempts = 2;
+
     public const string CumulativeScope = "cumulative";
     public const string SessionScopePrefix = "session:";
     public const string LegacyScope = "legacy";

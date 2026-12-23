@@ -22,7 +22,7 @@ public sealed class UsernameFixOpenRequests(
     /// <param name="now">Soru anı: canlı kira ve süre buna göre.</param>
     /// <param name="ct">İptal.</param>
     public async Task<bool> PersonHasOpenAsync(Guid licenseId, Guid canonicalId, DateTimeOffset now, CancellationToken ct) =>
-        (await expectations.ReadAsync(licenseId, canonicalId, 0m, now, ct)).OpenRecordIds.Count > 0;
+        (await OpenRecordIdsAsync(licenseId, canonicalId, now, ct)).Count > 0;
 
     /// <summary>
     /// Satırın kendi açık isteği var mı (<c>open-payment-request</c>): kişinin açık kayıtları satırın kendi kayıtlarıyla (üyesi satır
@@ -37,9 +37,30 @@ public sealed class UsernameFixOpenRequests(
     /// <param name="ct">İptal.</param>
     public async Task<bool> RowHasOpenAsync(Guid licenseId, Guid rowId, DateTimeOffset now, CancellationToken ct)
     {
-        var own = await PaymentExpectationReader.MemberRecordIdsAsync(db, people, licenseId, [rowId], ct);
+        var own = await OwnRecordIdsAsync(licenseId, rowId, ct);
         if (own.Count == 0) return false;
-        var open = (await expectations.ReadAsync(licenseId, rowId, 0m, now, ct)).OpenRecordIds;
+        var open = await OpenRecordIdsAsync(licenseId, rowId, now, ct);
         return own.Any(open.Contains);
     }
+
+    /// <summary>
+    /// Kişinin açık kayıtları (<see cref="PersonExpectations.OpenRecordIds"/>): kişinin (asıl kaydın grubu, grupsuzsa kayıt)
+    /// beklenti okuması, havale 0 ve verilen anla. İki sorunun ortak okumasıdır; aynı kişiyi birden çok kez soran çağıran sonucu
+    /// kişi anahtarıyla saklayıp yeniden kullanabilir (<see cref="UsernameFixSubjectReader.ReasonsAsync"/>).
+    /// </summary>
+    /// <param name="licenseId">Lisans.</param>
+    /// <param name="canonicalId">Kişinin bir asıl kaydı (kopya değil).</param>
+    /// <param name="now">Soru anı: canlı kira ve süre buna göre.</param>
+    /// <param name="ct">İptal.</param>
+    public async Task<IReadOnlyList<Guid>> OpenRecordIdsAsync(
+        Guid licenseId, Guid canonicalId, DateTimeOffset now, CancellationToken ct) =>
+        (await expectations.ReadAsync(licenseId, canonicalId, 0m, now, ct)).OpenRecordIds;
+
+    /// <summary>Satırın kendi kayıtları: üyesi satır ya da kopyalarından biri olan kayıtlar
+    /// (<see cref="PaymentExpectationReader.MemberRecordIdsAsync"/>), açık olsun olmasın.</summary>
+    /// <param name="licenseId">Lisans.</param>
+    /// <param name="rowId">Satır (asıl kayıt; kopya değil).</param>
+    /// <param name="ct">İptal.</param>
+    public async Task<IReadOnlyList<Guid>> OwnRecordIdsAsync(Guid licenseId, Guid rowId, CancellationToken ct) =>
+        await PaymentExpectationReader.MemberRecordIdsAsync(db, people, licenseId, [rowId], ct);
 }

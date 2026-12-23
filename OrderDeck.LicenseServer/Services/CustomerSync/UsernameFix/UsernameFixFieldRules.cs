@@ -91,8 +91,9 @@ public static class UsernameFixFieldRules
     ///   <item>Görünen ad ve notlar: R'nin kalır. Kurala bırakılsaydı form adı sohbet adını silerdi; T'nin notu kaybolur
     ///   (önizleme söyler).</item>
     ///   <item>Ad soyad, telefon, e-posta, TCKN ve adres: biri boşsa dolu olan; çakışan birimde (<see cref="ConflictsOf"/>)
-    ///   seçilen; iki dolu ve çakışmayan birimde R'ninki. Telefon <see cref="UsernameFixPhone.IsFilled"/> ile dolu sayılır:
-    ///   rakamsız değer boştur, yoksa R'nin anlamsız değeri T'nin gerçek telefonunu silerdi. Adres tek birimdir (adres satırı +
+    ///   seçilen; iki dolu ve çakışmayan birimde R'ninki. Telefonun sonucu <see cref="PhoneAfter"/>'dır (dolu
+    ///   <see cref="UsernameFixPhone.IsFilled"/>: rakamsız değer boştur, yoksa R'nin anlamsız değeri T'nin gerçek telefonunu
+    ///   silerdi). Adres tek birimdir (adres satırı +
     ///   ilçe + il): seçilen tarafın bloğu bütün alınır; çakışmayan iki dolu blokta R'nin boş parçaları T'den tamamlanır
     ///   (<see cref="CustomerFieldMerge"/>'in doldurma kipiyle aynı sonuç; yoksa T'nin ilçesi ve adres satırı T boşaltılırken
     ///   kaybolurdu). TCKN şifreli değeriyle kopyalanır, çözülmüş değeriyle karşılaştırılır.</item>
@@ -136,9 +137,7 @@ public static class UsernameFixFieldRules
         if (Changes(fullName, real.FullName, wrong.FullName, SameValue))
             (real.FullName, real.FullNameChangedAt) = (fullName, Stamp(real.FullNameChangedAt, wrong.FullNameChangedAt));
 
-        var phone = UsernameFixPhone.IsFilled(wrong.Phone) && !UsernameFixPhone.IsFilled(real.Phone)
-            ? CustomerFieldMerge.Norm(wrong.Phone, CustomerFieldMerge.PhoneMax)
-            : real.Phone;
+        var phone = PhoneAfter(wrong, real);
         if (Changes(phone, real.Phone, wrong.Phone, SamePhone))
             (real.Phone, real.PhoneChangedAt) = (phone, Stamp(real.PhoneChangedAt, wrong.PhoneChangedAt));
 
@@ -176,6 +175,18 @@ public static class UsernameFixFieldRules
     /// </summary>
     internal static DateTimeOffset FreshStamp(DateTimeOffset now, DateTimeOffset? real, DateTimeOffset? wrong) =>
         CustomerGroupUnion.StampAt(now, real is null || (wrong is not null && wrong > real) ? wrong : real);
+
+    /// <summary>
+    /// R'nin düzeltmeden sonraki telefonu, TEK tanım (spec §7 telefon satırı): T'nin telefonu dolu ve R'ninki boşsa T'ninki
+    /// (kolon sınırına kırpılmış), değilse R'ninki. Dolu <see cref="UsernameFixPhone.IsFilled"/>'tir: rakamsız değer ("-")
+    /// boştur. İki dolu ve farklı telefon S3 satır kuralıyla reddedilir, buraya gelmez. Alan yazımı (<see cref="Write"/>) ve
+    /// önizlemenin düzeltme sonrası kartı aynı değeri kullanır: ayrı tanımlansaydı önizleme rakamsız telefonlu R'yi telefonsuz
+    /// sayar, uygulamanın seçmeyeceği temsil satırını gösterirdi.
+    /// </summary>
+    internal static string? PhoneAfter(WpfCustomerProjection wrong, WpfCustomerProjection real) =>
+        UsernameFixPhone.IsFilled(wrong.Phone) && !UsernameFixPhone.IsFilled(real.Phone)
+            ? CustomerFieldMerge.Norm(wrong.Phone, CustomerFieldMerge.PhoneMax)
+            : real.Phone;
 
     private static List<string> Missing(IReadOnlyList<string> conflicts, UsernameFixChoices choices) =>
         conflicts.Where(unit => ChoiceOf(choices, unit) is not (WrongChoice or RealChoice)).ToList();

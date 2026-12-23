@@ -5,6 +5,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.UsernameFixTestKit;
@@ -258,10 +259,11 @@ public sealed class UsernameFixGroupRuleTests : IClassFixture<ApiFactory>
     }
 
     /// <summary>
-    /// R kopyaysa (<c>real-not-canonical</c>) numarası bayattır ve kuralda sayılmaz: kopyanın numarası okumalarda etkisizdir.
-    /// Sayılsaydı bayat numara hedef olur, T'nin grubundaki X "taşınır" ve X'in açık isteği sahte
-    /// <c>person-key-change-open-request</c> doğururdu. Ret kodlarının "aynı grup" istisnası da aynı kuralı kullanır: R'nin bayat
-    /// numarası T'ninkiyle aynı olsa da T'nin kendi açık isteği <c>open-payment-request</c> verir.
+    /// R kopyaysa (<c>real-not-canonical</c>) kuralın hedefi yoktur ve kimse taşınmaz: kopyanın kişisi yoktur, numarası
+    /// okumalarda etkisizdir ve bayat olabilir. Bayat numara hedef olsaydı T'nin grubundaki X "taşınır" ve X'in açık isteği
+    /// sahte <c>person-key-change-open-request</c> doğururdu; T'nin grubu hedef olsaydı kopya R "taşınır" ve kopyanın kendi açık
+    /// isteği aynı sahte reddi doğururdu. Ret kodlarının "aynı grup" istisnası da aynı kuralı kullanır: R'nin bayat numarası
+    /// T'ninkiyle aynı olsa da T'nin kendi açık isteği <c>open-payment-request</c> verir.
     /// </summary>
     [Fact]
     public async Task R_kopyaysa_bayat_grubu_yok_sayilir()
@@ -275,14 +277,16 @@ public sealed class UsernameFixGroupRuleTests : IClassFixture<ApiFactory>
         var wrong = await kit.RowAsync(wrongName, NewPhone(), wrongGroup);
         var other = await kit.RowAsync(group: wrongGroup, platform: "youtube");
         await kit.OpenRequestAsync(other);
+        await kit.Requests.SeedRecordAsync("c:" + Hex(real), [Hex(real)], PaymentRequestKind.Lease,
+            PaymentRequestState.Sending, DateTimeOffset.UtcNow.AddSeconds(-30));
 
         var subject = (await kit.ReadAsync(wrong.Id, real.Id)).Should().BeOfType<UsernameFixSubjectResult.Found>()
             .Which.Subject;
         var (target, moving) = UsernameFixGroupRule.TargetOf(subject);
-        target.Should().NotBe(staleGroup, "kopyanın numarası hedef olmaz");
-        moving.Select(m => m.Id).Should().NotContain(other.Id, "X'in grubu değişmez");
+        target.Should().BeNull("kopya R'nin kişisi yok: bayat numarası da T'nin grubu da hedef olmaz");
+        moving.Should().BeEmpty("hiçbir şey taşınmaz: ne X ne kopya R");
         (await kit.ReasonsAsync(wrong, real)).Should().Equal(new[] { "real-not-canonical" },
-            "sahte person-key-change-open-request yok");
+            "kopya R'nin kendi canlı kirası varken de sahte person-key-change-open-request yok");
 
         var (sameWrongName, sameRealName) = NewSpellings();
         var group = NewGroup();
@@ -292,6 +296,96 @@ public sealed class UsernameFixGroupRuleTests : IClassFixture<ApiFactory>
 
         (await kit.ReasonsAsync(sameWrong, sameReal)).Should().Equal(
             new[] { "real-not-canonical", "open-payment-request" }, "kopyanın numarası aynı grup sayılmaz");
+    }
+
+    /// <summary>
+    /// Kural izlenen örneklere yazar (plan Görev 7 dilim E): kilitsiz okunan (izlenmeyen) özneyle çağrılırsa
+    /// <see cref="InvalidOperationException"/> atar. Atmasaydı yazım hiçbir kayda inmez, R'nin grubu sessizce eski kalırdı.
+    /// </summary>
+    [Fact]
+    public async Task Izlenmeyen_ozneyle_yazim_atar()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var real = await kit.RowAsync(realName, group: NewGroup());
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), NewGroup());
+        var subject = (await kit.ReadAsync(wrong.Id, real.Id)).Should().BeOfType<UsernameFixSubjectResult.Found>()
+            .Which.Subject;
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+
+        await FluentActions.Awaiting(() => UsernameFixGroupRule.WriteAsync(db, subject, DateTimeOffset.UtcNow, default))
+            .Should().ThrowAsync<InvalidOperationException>();
+    }
+
+    /// <summary>
+    /// Yayılımın R'ye yazdığı kara liste T'nin damgasından da yenidir (spec §7 "kara liste hiç kaybolmaz"): T "listede değil",
+    /// damgası saati ileri bir bilgisayardan (iki gün sonrası); R'nin grubunda listede X. Yayılım R'yi listeye alır ve damgası
+    /// T'ninkinin 1 ms sonrasıdır: bilgisayar yönlendirmede yerel T'yi R'ye birim kuralıyla katınca T'nin "listede değil"i R'yi
+    /// listeden çıkarmaz.
+    /// </summary>
+    [Fact]
+    public async Task Yayilan_kara_liste_T_nin_ileri_damgali_listede_degilini_gecer()
+    {
+        var kit = await CreateAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var wrongStamp = now.AddDays(2);
+        var (wrongName, realName) = NewSpellings();
+        var group = NewGroup();
+        var real = await kit.RowAsync(realName, group: group);
+        var listed = await kit.RowAsync(group: group, platform: "youtube", shape: r =>
+            (r.IsBlacklisted, r.BlacklistReason, r.BlacklistedAt, r.BlacklistChangedAt) =
+            (true, $"sebep-{Guid.NewGuid():N}", now.AddDays(-2), now.AddDays(-2)));
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r =>
+            (r.IsBlacklisted, r.BlacklistChangedAt) = (false, wrongStamp));
+
+        await ApplyGroupRuleAsync(kit, wrong, real, now);
+
+        var after = await ReloadAsync(kit, real);
+        (after.IsBlacklisted, after.BlacklistReason).Should().Be((true, listed.BlacklistReason));
+        after.BlacklistChangedAt.Should().Be(wrongStamp.AddMilliseconds(1));
+        CustomerFieldMerge.Apply(after, CustomerSyncFields.From(await ReloadAsync(kit, wrong)));
+        after.IsBlacklisted.Should().BeTrue("yönlendirmede T'nin ileri damgalı 'listede değil'i R'yi listeden çıkarmaz");
+    }
+
+    /// <summary>
+    /// Uygulamanın sırası (spec §7, §8): önce alan kuralı (<see cref="UsernameFixFieldRules.Write"/>), sonra grup kuralı. T
+    /// listede, R ve R'nin grubundaki M değil: alan kuralının VEYA'sı R'yi T'nin sebebi ve tarihiyle listeye alır, grup kuralı
+    /// aynı listeyi M'ye yayar. T'ye iki kural da dokunmaz.
+    /// </summary>
+    [Fact]
+    public async Task Alan_kurali_sonra_grup_kurali_T_nin_kara_listesi_gruba_yayilir()
+    {
+        var kit = await CreateAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var (wrongName, realName) = NewSpellings();
+        var group = NewGroup();
+        var real = await kit.RowAsync(realName, group: group);
+        var member = await kit.RowAsync(group: group, platform: "youtube");
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r =>
+            (r.IsBlacklisted, r.BlacklistReason, r.BlacklistedAt, r.BlacklistChangedAt) =
+            (true, $"sebep-{Guid.NewGuid():N}", now.AddDays(-3), now.AddDays(-3)));
+        var wrongBefore = await ReloadAsync(kit, wrong);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var read = await scope.ServiceProvider.GetRequiredService<UsernameFixSubjectReader>()
+                .ReadAsync(kit.TenantId, wrong.Id, real.Id, hold: true, CancellationToken.None);
+            var subject = read.Should().BeOfType<UsernameFixSubjectResult.Found>().Which.Subject;
+            UsernameFixFieldRules.Write(subject.Wrong, subject.Real, new UsernameFixChoices(null, null, null, null),
+                scope.ServiceProvider.GetRequiredService<TcknProtector>(), now);
+            await UsernameFixGroupRule.WriteAsync(db, subject, now, CancellationToken.None);
+            await db.SaveChangesAsync();
+        }
+
+        foreach (var row in new[] { real, member })
+        {
+            var after = await ReloadAsync(kit, row);
+            (after.IsBlacklisted, after.BlacklistReason, after.BlacklistedAt)
+                .Should().Be((true, wrong.BlacklistReason, wrong.BlacklistedAt), "T'nin sebebi ve tarihiyle");
+        }
+        (await ReloadAsync(kit, wrong)).Should().BeEquivalentTo(wrongBefore, "T'ye dokunulmaz");
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────

@@ -12,6 +12,7 @@ using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
+using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.UsernameFixFormsSeed;
 using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.UsernameFixTestKit;
 
 namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
@@ -39,6 +40,11 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
 
     private const string MovedMember = "tasinan";
     private const string PhoneReadMember = "telefonu-okunan";
+
+    private const string FixFirst = "duzeltme-once";
+    private const string IntakeFirst = "alinis-once";
+    private const string SameAsReal = "R-nin-telefonu";
+    private const string OtherPhone = "farkli-telefon";
 
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
 
@@ -481,6 +487,200 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
             "kopyaya ya da asıl kayda kargo dosyası, iade paketi ve alacak yazılmadı");
     }
 
+    // ── Açık ödeme isteği yarışı (dilim E, madde 1) ───────────────────────────
+
+    /// <summary>
+    /// Açık ödeme isteği yarışı, düzeltme önce (spec §6 <c>open-payment-request</c>, §10), kanca K1: düzeltmenin ön koşulları
+    /// kilit altında geçti (T'de açık istek yok) ve R'yi yazmak üzere; o an bir bilgisayar T'ye <c>begin</c> ister.
+    /// <c>begin</c> T'nin müşteri kilidini paylaşımlı kipte, ödeme isteği kilitlerinden önce ister ve düzeltmenin özel kilidinde
+    /// bekler. Düzeltme 200. Kilit bırakılınca <c>begin</c> kişiyi kilit altında yeniden kurar: T artık R'nin kopyası, kira
+    /// doğru sahibe, R'ye açılır. Bölünme yok: <c>c:T</c> anahtarlı ya da T'ye sahipli kayıt yazılmaz.
+    /// </summary>
+    [Fact]
+    public async Task Duzeltmenin_kilidinde_bekleyen_begin_kirayi_R_ye_acar_bolunme_yok()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var recordId = Guid.NewGuid();
+        var lease = PaymentRequestTestKit.Body(recordId, Guid.NewGuid(), Hex(wrong), [Hex(wrong)]);
+        var (firstWritesRealOnly, beginWaited) = (false, false);
+        Task<HttpResponseMessage>? begin = null;
+        _factory.Hook.Once(async first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            begin = Task.Run(() => kit.Requests.BeginAsync(lease));
+            beginWaited = await WaitsOnLockAsync(begin);
+        });
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+
+        begin.Should().NotBeNull("kanca begin'i ilk kayıttan önce başlatmalı");
+        await RawOkAsync(await begin!.WaitAsync(WaitLimit));
+        (firstWritesRealOnly, beginWaited).Should().Be((true, true),
+            "kanca R'yi yazan ilk kayıtta kuruldu; begin T'nin müşteri kilidinde bekledi");
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().Be(real.Id);
+        var record = await kit.Requests.RecordAsync(recordId);
+        record.Should().NotBeNull();
+        (record!.OwnerWpfCustomerId, record.PersonKey).Should().Be((Hex(real), "c:" + Hex(real)), "kira doğru sahibe açılır");
+        record.Members.Select(m => m.WpfCustomerId).Should().Equal(Hex(real));
+    }
+
+    /// <summary>
+    /// Açık ödeme isteği yarışı, <c>begin</c> önce: kanca <c>begin</c>'in kira kaydının hemen önünde düzeltmeyi başlatır.
+    /// <c>begin</c> T'nin müşteri kilidini paylaşımlı kipte tutuyor, düzeltme özel kilidinde bekler. <c>begin</c> commit eder
+    /// (200, <c>c:T</c> kirası); düzeltme kilit altında T'nin canlı kirasını görür: 409 <c>not-eligible</c>, <c>reasons</c> yalnız
+    /// <c>open-payment-request</c>. Bölünme yok: T asıl kayıt kalır, kira T'nin, düzeltmenin izi yok.
+    /// </summary>
+    [Fact]
+    public async Task Once_commit_eden_begin_duzeltmeyi_open_payment_request_ile_reddettirir()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var recordId = Guid.NewGuid();
+        var lease = PaymentRequestTestKit.Body(recordId, Guid.NewGuid(), Hex(wrong), [Hex(wrong)]);
+        var fixWaited = false;
+        Task<HttpResponseMessage>? fix = null;
+        OnRequestRecordSave(async () =>
+        {
+            fix = Task.Run(() => kit.PostFixAsync(wrong.Id, body));
+            fixWaited = await WaitsOnLockAsync(fix);
+        });
+
+        await RawOkAsync(await kit.Requests.BeginAsync(lease));
+
+        fix.Should().NotBeNull("kanca düzeltmeyi kira kaydından önce başlatmalı");
+        var problem = await ExpectConflictAsync(await fix!.WaitAsync(WaitLimit), "not-eligible");
+        fixWaited.Should().BeTrue("düzeltme T'nin müşteri kilidinde bekledi");
+        problem.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()).Should().Equal("open-payment-request");
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().BeNull("T asıl kayıt kalır");
+        var record = await kit.Requests.RecordAsync(recordId);
+        record.Should().NotBeNull();
+        (record!.OwnerWpfCustomerId, record.PersonKey).Should().Be((Hex(wrong), "c:" + Hex(wrong)));
+        await NoTracesAsync(wrong);
+    }
+
+    /// <summary>
+    /// Açık ödeme isteği yarışı, kirasız kayıt (<c>payment-requests/backfill</c>), düzeltme önce, kanca K1: düzeltme R'yi yazmak
+    /// üzereyken bir bilgisayar T'nin teslim edilmiş isteğini geri doldurur. Geri doldurma T'nin müşteri kilidini paylaşımlı
+    /// kipte ister ve düzeltmenin özel kilidinde bekler; kilit bırakılınca kişiyi kilit altında kurar ve kaydı R'ye yazar.
+    /// Bölünme yok: kayıt <c>c:R</c>, sahibi ve tek üyesi R.
+    /// </summary>
+    [Fact]
+    public async Task Duzeltmenin_kilidinde_bekleyen_geri_doldurma_kaydi_R_ye_yazar()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var recordId = Guid.NewGuid();
+        var backfill = PaymentRequestTestKit.BackfillBody(Guid.NewGuid(), PaymentRequestTestKit.BackfillItem(
+            recordId, Hex(wrong), [Hex(wrong)], DateTimeOffset.UtcNow.AddHours(-1), netAmount: 100m));
+        var backfillWaited = false;
+        Task<HttpResponseMessage>? sent = null;
+        _factory.Hook.Once(async _ =>
+        {
+            sent = Task.Run(() => kit.Requests.BackfillAsync(backfill));
+            backfillWaited = await WaitsOnLockAsync(sent);
+        });
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+
+        sent.Should().NotBeNull("kanca geri doldurmayı ilk kayıttan önce başlatmalı");
+        var reply = await OkAsync(await sent!.WaitAsync(WaitLimit));
+        backfillWaited.Should().BeTrue("geri doldurma T'nin müşteri kilidinde bekledi");
+        reply.GetProperty("records")[0].GetProperty("status").GetString().Should().Be("applied");
+        var record = await kit.Requests.RecordAsync(recordId);
+        record.Should().NotBeNull();
+        (record!.OwnerWpfCustomerId, record.PersonKey).Should().Be((Hex(real), "c:" + Hex(real)), "kayıt doğru sahibe yazılır");
+        record.Members.Select(m => m.WpfCustomerId).Should().Equal(Hex(real));
+    }
+
+    // ── Form alınışı ile düzeltme (dilim E, madde 2) ──────────────────────────
+
+    /// <summary>
+    /// Form alınışı düzeltmeyle yarışır (spec §9 #7, §13): ikisi T'nin yazımının anahtar kilidinde (<c>username-key</c>)
+    /// sıralanır, düzeltme özel, alınış paylaşımlı kipte. İki sırada da sonuç aynıdır: R'nin telefonuyla gelen form düzeltme
+    /// kaydının listesine girer, farklı telefonlu form takma adı işaretler.
+    /// <list type="bullet">
+    ///   <item><b>Düzeltme önce</b>, kanca K2: düzeltme gönderimleri taradı ve takma adı yazmak üzere; form gelir, kilitte bekler
+    ///   ve düzeltmenin commit'inden sonra takma adı görür.</item>
+    ///   <item><b>Alınış önce</b>: alınış takma adları okudu (yok) ve gönderimi kaydetmek üzere; düzeltme gelir, kilitte bekler ve
+    ///   alınışın commit'inden sonra gönderimi tarar.</item>
+    /// </list>
+    /// Kilit olmasaydı ikisi birbirinin commit edilmemiş yazımını görmez; gönderim ne listeye girer ne işaret bırakırdı.
+    /// </summary>
+    [Theory]
+    [InlineData(FixFirst, SameAsReal)]
+    [InlineData(FixFirst, OtherPhone)]
+    [InlineData(IntakeFirst, SameAsReal)]
+    [InlineData(IntakeFirst, OtherPhone)]
+    public async Task Form_alinisi_ve_duzeltme_ayni_anahtarda_siralanir(string order, string phoneKind)
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var realPhone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName);
+        var real = await kit.RowAsync(realName, realPhone);
+        await kit.FormAsync(null, f => f.InstagramUsername = $"ornek_{Guid.NewGuid():N}"); // formun ayarı önceden açılır
+        var body = await kit.FixBodyAsync(wrong, real);
+        var formPhone = phoneKind == SameAsReal ? realPhone : NewPhone(realPhone);
+        var waited = false;
+        IntakeFormSubmission submission;
+
+        if (order == FixFirst)
+        {
+            Task<IntakeFormSubmission>? intake = null;
+            _factory.Hook.Once(first =>
+            {
+                _factory.Hook.Once(async second =>
+                {
+                    intake = Task.Run(() => SubmitAsync(_factory, kit, formPhone, instagram: wrong.Username));
+                    waited = await WaitsOnLockAsync(intake);
+                });
+                return Task.CompletedTask;
+            });
+            await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+            intake.Should().NotBeNull("kanca formu ikinci kayıttan önce göndermeli");
+            submission = await intake!.WaitAsync(WaitLimit);
+        }
+        else
+        {
+            Task<HttpResponseMessage>? fix = null;
+            _factory.Hook.Once(async _ =>
+            {
+                fix = Task.Run(() => kit.PostFixAsync(wrong.Id, body));
+                waited = await WaitsOnLockAsync(fix);
+            });
+            submission = await SubmitAsync(_factory, kit, formPhone, instagram: wrong.Username);
+            fix.Should().NotBeNull("kanca düzeltmeyi gönderimin kaydından önce başlatmalı");
+            await OkAsync(await fix!.WaitAsync(WaitLimit));
+        }
+
+        waited.Should().BeTrue("ikinci gelen T'nin yazımının anahtar kilidinde bekledi");
+        var traces = await TracesAsync(wrong);
+        var record = traces.Records.Should().ContainSingle().Subject;
+        var alias = traces.Aliases.Should().ContainSingle().Subject;
+        var listed = await ListedAsync(kit, record.Id);
+        if (phoneKind == SameAsReal)
+        {
+            listed.Should().Contain(submission.Id, "R'nin telefonuyla gelen form listeye girer");
+            (alias.ConflictSeenAt, alias.ConflictSubmissionId).Should().Be(NoMark);
+        }
+        else
+        {
+            listed.Should().NotContain(submission.Id, "farklı telefonlu form listeye girmez");
+            (alias.ConflictSeenAt, alias.ConflictSubmissionId).Should().Be(Mark(submission),
+                "farklı telefonlu form takma adı işaretler");
+        }
+    }
+
     // ── Kilitlenme kurbanı ────────────────────────────────────────────────────
 
     /// <summary>
@@ -516,6 +716,25 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private static string NewGroup() => $"g-{Guid.NewGuid():N}";
+
+    /// <summary>
+    /// Kancayı ödeme isteği kaydı ekleyen ilk kayda kurar (<c>begin</c>'in kira yazımı): araya giren öbür kayıtlar (kopyanın
+    /// kalp atışı) kancayı yeniden kurar ve geçer.
+    /// </summary>
+    private void OnRequestRecordSave(Func<Task> action)
+    {
+        Func<DbContext, Task>? arm = null;
+        arm = async saving =>
+        {
+            if (!saving.ChangeTracker.Entries<PaymentRequestRecord>().Any(e => e.State == EntityState.Added))
+            {
+                _factory.Hook.Once(arm!);
+                return;
+            }
+            await action();
+        };
+        _factory.Hook.Once(arm);
+    }
 
     /// <summary>Kaydedilmekte olan bağlam bu satırı yazıyor mu (izlenen değişiklik; <c>Entries</c> değişiklikleri algılar).</summary>
     private static bool Writes(DbContext saving, Guid customerId) =>
