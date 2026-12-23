@@ -14,9 +14,10 @@ using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.Use
 namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 
 /// <summary>
-/// Yazım düzeltmenin uygulaması (<c>POST api/panel/customers/{wrongId}/username-fixes</c>; spec 2026-12-22 §7, §8, §10,
-/// §16-3; plan Görev 7 dilim A), InMemory, uçtan: tekrar, kilit altındaki yeniden okuma, sürüm, ön koşullar, seçimler, alan ve
-/// grup kuralları, birleştirme. Kilitlerin ve rowversion'ın kendisi gerçek SQL'de
+/// Yazım düzeltmenin uygulaması (<c>POST api/panel/customers/{wrongId}/username-fixes</c>; spec 2026-12-22 §7, §8, §10, §12,
+/// §16-3; plan Görev 7 dilim A ve B), InMemory, uçtan: tekrar, kilit altındaki yeniden okuma, sürüm, ön koşullar, seçimler,
+/// alan ve grup kuralları, birleştirme, Shopper bağlarının R'ye karşı yeniden kanıtı ve bekleyen bağlar. Kilitlerin,
+/// rowversion'ın ve kayıttan sonraki küme UPDATE'inin kendisi gerçek SQL'de
 /// (<see cref="UsernameFixApplyRelationalTests"/>); uçun hata eşlemesi ve yetki <c>PanelUsernameFixControllerTests</c>'te.
 /// Gövde panelin akışıyla kurulur: önce önizleme (sürüm belirteçleri), sonra gönderim. Kapatma anahtarı açıktır. Kişisel
 /// veri yoktur: adlar ve metinler kimliklerden üretilir, telefonlar <see cref="TestPhone"/>'dan, TCKN
@@ -432,6 +433,81 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
         await reasons.Should().ThrowAsync<InvalidOperationException>();
     }
 
+    // ── Shopper bağları (plan Görev 7 dilim B; spec §12) ──────────────────────
+
+    /// <summary>
+    /// T'den taşınan her bağ, ayrılmışlar dahil, R'nin düzeltmeden sonraki telefonuna karşı yeniden kanıtlanır (spec §12,
+    /// B11): form satırı geçici kopya olmasa da. Kanıtlamayan bağ beklemeye düşer ve müşterisini o bağdan almış dekont
+    /// müşterisiz kalır; banka satırının müşterisi insan kararıdır, R'ye geçer. Kanıtlayan bağ ve dekontu R'de kalır. T'nin
+    /// telefonu R'ye geçer; kanıtlamayan iki Shopper'ın doğrulanmış telefonu başkadır (bağ, T'nin telefonu sonradan
+    /// değişmiş gibi).
+    /// </summary>
+    [Fact]
+    public async Task Tasinan_bag_R_yi_kanitlamazsa_beklemeye_duser_dekontu_kesilir()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var phone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, phone);
+        var real = await kit.RowAsync(realName);
+        var otherPhone = NewPhone(phone);
+        var unproven = await kit.ShopperAsync(otherPhone);
+        var unprovenLink = await kit.LinkAsync(unproven, wrong.Platform, wrongName, wrong.Id);
+        var unprovenReceipt = await kit.ShopperPaymentAsync(unproven, wrong.Id);
+        var unprovenBank = await kit.ShopperPaymentAsync(unproven, wrong.Id, PaymentSource.Bank);
+        var leftLink = await kit.LinkAsync(await kit.ShopperAsync(NewPhone(phone, otherPhone)), wrong.Platform, wrongName,
+            wrong.Id, leftAt: DateTimeOffset.UtcNow.AddDays(-3));
+        var proven = await kit.ShopperAsync(phone);
+        var provenLink = await kit.LinkAsync(proven, wrong.Platform, wrongName, wrong.Id);
+        var provenReceipt = await kit.ShopperPaymentAsync(proven, wrong.Id);
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
+
+        (await kit.ReloadAsync(real)).Phone.Should().Be(phone, "ön koşul: R'nin yeni telefonu T'ninki");
+        (await kit.LinkTargetsAsync(unprovenLink, leftLink, provenLink)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [unprovenLink] = null, [leftLink] = null, [provenLink] = real.Id },
+            "R'yi kanıtlamayan bağ, ayrılmış da olsa, beklemeye düşer; kanıtlayan R'de kalır");
+        (await kit.PaymentCustomersAsync(unprovenReceipt, unprovenBank, provenReceipt)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [unprovenReceipt] = null, [unprovenBank] = real.Id, [provenReceipt] = real.Id },
+            "kesilen bağın dekontu müşterisiz kalır; banka satırı ve kanıtlayan bağın dekontu R'de");
+    }
+
+    /// <summary>
+    /// R'nin adıyla ya da eski yazımla bekleyen, ayrılmamış bağ R'nin düzeltmeden sonraki telefonunu kanıtlıyorsa R'ye bağlanır
+    /// ve Shopper'ın bağ beklerken gönderdiği dekont türetme kuralıyla R'yi alır (spec §12, S5 kural 5); yoksa doğru adla
+    /// kayıtlı Shopper beklemede kalırdı (geriye dönük eşleştirme yalnız itişteki Id'ler için koşar). Aynı Shopper'ın eski,
+    /// ayrılmış bağı ve telefonu R'yi kanıtlamayan başka bir Shopper'ın aynı adlı bağı beklemede kalır, dekontu müşterisiz.
+    /// </summary>
+    [Theory]
+    [InlineData("gercek-ad")]
+    [InlineData("eski-yazim")]
+    public async Task Bekleyen_dogrulanmis_shopper_R_ye_baglanir_ve_odemesi_turetilir(string pendingAs)
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var phone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, phone);
+        var real = await kit.RowAsync(realName);
+        var name = pendingAs == "gercek-ad" ? realName : wrongName;
+        var shopper = await kit.ShopperAsync(phone);
+        var pendingLink = await kit.LinkAsync(shopper, real.Platform, name, boundTo: null);
+        var oldVisit = await kit.LinkAsync(shopper, real.Platform, name, boundTo: null,
+            leftAt: DateTimeOffset.UtcNow.AddDays(-3));
+        var receipt = await kit.ShopperPaymentAsync(shopper, customerId: null);
+        var stranger = await kit.ShopperAsync(NewPhone(phone));
+        var strangerLink = await kit.LinkAsync(stranger, real.Platform, name, boundTo: null);
+        var strangerReceipt = await kit.ShopperPaymentAsync(stranger, customerId: null);
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
+
+        (await kit.LinkTargetsAsync(pendingLink, oldVisit, strangerLink)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [pendingLink] = real.Id, [oldVisit] = null, [strangerLink] = null },
+            "yalnız ayrılmamış ve R'yi kanıtlayan bekleyen bağ R'ye bağlanır");
+        (await kit.PaymentCustomersAsync(receipt, strangerReceipt)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [receipt] = real.Id, [strangerReceipt] = null },
+            "bağlanan Shopper'ın dekontu yeniden türetilir; bağlanmayanınki müşterisiz kalır");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private static string NewGroup() => $"g-{Guid.NewGuid():N}";
@@ -462,27 +538,8 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
         });
 
     /// <summary>Satıra bağlı, telefonu (OTP ile doğrulanmış) verilen telefon olan bir uygulama bağı; bağın Id'si.</summary>
-    private static async Task<Guid> ProvenLinkAsync(UsernameFixTestKit kit, WpfCustomerProjection row, string phone)
-    {
-        var linkId = Guid.NewGuid();
-        await kit.Sales.WithDbAsync(db =>
-        {
-            var now = DateTimeOffset.UtcNow;
-            var shopper = new Shopper
-            {
-                Id = Guid.NewGuid(), FullName = $"ad-{Guid.NewGuid():N}", Phone = phone, PhoneVerifiedAt = now,
-                PasswordHash = $"h-{Guid.NewGuid():N}", Address = "-", CreatedAt = now, UpdatedAt = now,
-            };
-            db.Shoppers.Add(shopper);
-            db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
-            {
-                Id = linkId, ShopperId = shopper.Id, LicenseId = kit.LicenseId, Platform = row.Platform,
-                Username = row.Username, WpfCustomerId = row.Id, JoinedAt = now,
-            });
-            return Task.CompletedTask;
-        });
-        return linkId;
-    }
+    private static async Task<Guid> ProvenLinkAsync(UsernameFixTestKit kit, WpfCustomerProjection row, string phone) =>
+        await kit.LinkAsync(await kit.ShopperAsync(phone), row.Platform, row.Username, row.Id);
 
     /// <summary>Yayıncı bilgisayarının satırı kendi Id'siyle itmesi (format 2), yalnız grup birimi damgalı.</summary>
     private static async Task PushGroupAsync(

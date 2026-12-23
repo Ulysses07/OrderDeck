@@ -18,12 +18,13 @@ using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.Use
 namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 
 /// <summary>
-/// Yazım düzeltmenin uygulaması gerçek SQL Server'da (spec 2026-12-22 §10, §18; plan Görev 7 dilim A): rowversion sırası (R
-/// önce, T sonra), taşınan siparişlerin ve dosyaların satış akışına R'nin Id'siyle yeniden girmesi, sürüm belirteci,
+/// Yazım düzeltmenin uygulaması gerçek SQL Server'da (spec 2026-12-22 §10, §12, §18; plan Görev 7 dilim A ve B): rowversion
+/// sırası (R önce, T sonra), taşınan siparişlerin ve dosyaların satış akışına R'nin Id'siyle yeniden girmesi, sürüm belirteci,
 /// önizlemeden sonra değişen R ve üye telefonu, müşteri ve kargo kilitlerinin zaman aşımı (409 <c>busy</c>), kilitli yeniden
-/// okumanın işlem şartı. Rakip kilitler testin kendi işleminde, üretimdeki yardımcılarla (<see cref="SalesCommandLock"/>)
-/// tutulur; rakip yazımlar ayrı bağlamdan ve sırayla. Kapatma anahtarı açıktır. Testcontainers kullandığı için canlı yayın
-/// sırasında ÇALIŞTIRILMAZ. Kimlikler ve metinler üretilir, telefonlar <see cref="TestPhone"/>'dan.
+/// okumanın işlem şartı, kanıtı düşen bağın arada gelen dekontu. Rakip kilitler testin kendi işleminde, üretimdeki
+/// yardımcılarla (<see cref="SalesCommandLock"/>) tutulur; rakip yazımlar ayrı bağlamdan ve sırayla, gerekirse düzeltmenin
+/// kayıtlarından birinin hemen önünde (<see cref="RaceSaveHook"/>). Kapatma anahtarı açıktır. Testcontainers kullandığı için
+/// canlı yayın sırasında ÇALIŞTIRILMAZ. Kimlikler ve metinler üretilir, telefonlar <see cref="TestPhone"/>'dan.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -56,11 +57,16 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
         return Task.CompletedTask;
     }
 
-    /// <summary>Kapatma anahtarı açık <see cref="RelationalApiFactory"/>.</summary>
+    /// <summary>Kapatma anahtarı açık <see cref="RelationalApiFactory"/>; yarış kancası (<see cref="RaceSaveHook"/>) yalnız
+    /// kurulunca tetiklenir.</summary>
     private sealed class EnabledRelationalFactory(string connectionString) : RelationalApiFactory(connectionString)
     {
+        public RaceSaveHook Hook { get; } = new();
+
         protected override IDictionary<string, string?> ExtraConfig =>
             new Dictionary<string, string?> { [EnabledKey] = "true" };
+
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook);
     }
 
     /// <summary>
@@ -273,7 +279,54 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
         await transaction.RollbackAsync();
     }
 
+    /// <summary>
+    /// Kanıt kaybının okuma→kayıt penceresi (spec §12; banka havalesi S3b planı Karar 22), kanca K2: bağı R'yi kanıtlamayan
+    /// Shopper'ın yeni dekontu, düzeltme R'yi ilk kayıtla yazdıktan sonra ve T'yi yazan ikinci kayıttan önce commit olur;
+    /// müşterisini veritabanında hâlâ T'de duran bağdan almıştır (T). İzlenen boşaltma onu görmez; ikinci kayıttan sonraki küme
+    /// UPDATE'i, aynı işlemde, onu da boşaltır. Önceden var olan dekont izlenen boşaltmayla boşalır, bağ beklemeye düşer.
+    /// </summary>
+    [Fact]
+    public async Task Kesilen_baga_arada_gelen_dekont_da_bosalir()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var phone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, phone);
+        var real = await kit.RowAsync(realName);
+        var shopper = await kit.ShopperAsync(NewPhone(phone));
+        var link = await kit.LinkAsync(shopper, wrong.Platform, wrongName, wrong.Id);
+        var earlier = await kit.ShopperPaymentAsync(shopper, wrong.Id);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var (firstWritesRealOnly, secondWritesWrong) = (false, false);
+        Guid? arrived = null;
+        _factory.Hook.Once(first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            _factory.Hook.Once(async second =>
+            {
+                secondWritesWrong = Writes(second, wrong.Id);
+                arrived = await kit.ShopperPaymentAsync(shopper, wrong.Id);
+            });
+            return Task.CompletedTask;
+        });
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+
+        (firstWritesRealOnly, secondWritesWrong).Should().Be((true, true),
+            "kanca R'yi yazan ilk kayıtta kuruldu, T'yi yazan ikinci kayıttan hemen önce koştu");
+        (await kit.LinkTargetsAsync(link)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [link] = null }, "bağ R'nin yeni telefonunu kanıtlamıyor");
+        (await kit.PaymentCustomersAsync(earlier, arrived!.Value)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [earlier] = null, [arrived.Value] = null },
+            "önceki dekontu izlenen boşaltma, arada geleni ikinci kayıttan sonraki küme UPDATE'i boşaltır");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
+
+    /// <summary>Kaydedilmekte olan bağlam bu satırı yazıyor mu (izlenen değişiklik; <c>Entries</c> değişiklikleri algılar).</summary>
+    private static bool Writes(DbContext saving, Guid customerId) =>
+        saving.ChangeTracker.Entries<WpfCustomerProjection>()
+            .Any(e => e.State == EntityState.Modified && e.Entity.Id == customerId);
 
     private static JsonElement Parse(string raw) => JsonSerializer.Deserialize<JsonElement>(raw, Web);
 

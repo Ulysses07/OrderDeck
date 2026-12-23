@@ -356,6 +356,78 @@ public sealed class UsernameFixTestKit
         Sales.ReadDbAsync(db =>
             db.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking().SingleAsync(p => p.Id == row.Id));
 
+    // ── Shopper bağları ───────────────────────────────────────────────────────
+
+    /// <summary>Telefonu OTP ile doğrulanmış bir Shopper; Id'si. Ad ve parola özeti üretilir.</summary>
+    public async Task<Guid> ShopperAsync(string phone)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var shopper = new Shopper
+        {
+            Id = Guid.NewGuid(), FullName = $"ad-{Guid.NewGuid():N}", Phone = phone, PhoneVerifiedAt = now,
+            PasswordHash = $"h-{Guid.NewGuid():N}", Address = "-", CreatedAt = now, UpdatedAt = now,
+        };
+        await Sales.WithDbAsync(db =>
+        {
+            db.Shoppers.Add(shopper);
+            return Task.CompletedTask;
+        });
+        return shopper.Id;
+    }
+
+    /// <summary>Shopper'ın bu lisanstaki bir bağı, verilen platform ve adla: <paramref name="boundTo"/> boşsa bekliyor,
+    /// <paramref name="leftAt"/> doluysa ayrılmış. Bağın Id'si.</summary>
+    public async Task<Guid> LinkAsync(
+        Guid shopperId, string platform, string username, Guid? boundTo, DateTimeOffset? leftAt = null)
+    {
+        var link = new ShopperBroadcasterLink
+        {
+            Id = Guid.NewGuid(), ShopperId = shopperId, LicenseId = LicenseId, Platform = platform, Username = username,
+            WpfCustomerId = boundTo, JoinedAt = (leftAt ?? DateTimeOffset.UtcNow).AddDays(-1), LeftAt = leftAt,
+        };
+        await Sales.WithDbAsync(db =>
+        {
+            db.ShopperBroadcasterLinks.Add(link);
+            return Task.CompletedTask;
+        });
+        return link.Id;
+    }
+
+    /// <summary>Shopper'ın bu lisanstaki bir ödemesi, müşterisi <paramref name="customerId"/> (boş: müşterisiz): bekleyen
+    /// dekont ya da "Evet"le onaylanmış banka satırı. Zaman damgaları geçmişte, referansı üretilir. Ödemenin Id'si.</summary>
+    public async Task<Guid> ShopperPaymentAsync(
+        Guid shopperId, Guid? customerId, PaymentSource source = PaymentSource.Receipt)
+    {
+        var at = DateTimeOffset.UtcNow.AddDays(-2);
+        var bank = source == PaymentSource.Bank;
+        var payment = new Payment
+        {
+            Id = Guid.NewGuid(), LicenseId = LicenseId, ShopperId = shopperId, WpfCustomerId = customerId, Amount = 10m,
+            PaidAt = at, ReferansNo = bank ? $"bank:{Guid.NewGuid():N}:1" : $"r-{Guid.NewGuid():N}",
+            Status = bank ? PaymentStatus.Approved : PaymentStatus.Pending, ApprovedAt = bank ? at : null, Source = source,
+            ApprovalSource = bank ? PaymentApprovalSource.BankHuman : null, BankTransactionId = bank ? Guid.NewGuid() : null,
+            CreatedAt = at, UpdatedAt = at,
+        };
+        await Sales.WithDbAsync(db =>
+        {
+            db.Payments.Add(payment);
+            return Task.CompletedTask;
+        });
+        return payment.Id;
+    }
+
+    /// <summary>Verilen bağların kaydedilmiş müşterileri, bağ Id'sine göre (boş: bekliyor).</summary>
+    public Task<Dictionary<Guid, Guid?>> LinkTargetsAsync(params Guid[] linkIds) =>
+        Sales.ReadDbAsync(db => db.ShopperBroadcasterLinks.AsNoTracking()
+            .Where(l => linkIds.Contains(l.Id))
+            .ToDictionaryAsync(l => l.Id, l => l.WpfCustomerId));
+
+    /// <summary>Verilen ödemelerin kaydedilmiş müşterileri, ödeme Id'sine göre (boş: müşterisiz).</summary>
+    public Task<Dictionary<Guid, Guid?>> PaymentCustomersAsync(params Guid[] paymentIds) =>
+        Sales.ReadDbAsync(db => db.Payments.AsNoTracking()
+            .Where(p => paymentIds.Contains(p.Id))
+            .ToDictionaryAsync(p => p.Id, p => p.WpfCustomerId));
+
     // ── Uygulama ──────────────────────────────────────────────────────────────
 
     /// <summary>

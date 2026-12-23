@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Privacy;
+using OrderDeck.LicenseServer.Services.ShopperLinking;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 
 namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
@@ -56,7 +58,14 @@ public sealed record UsernameFixOutcome(
 ///   VEYA'lanan kara liste gruba da yayılır) yazılır. Birleştirme çekirdeği (<see cref="CustomerMergeCore.ApplyMergeAsync"/>)
 ///   önizlemenin otomatik sonuçlarıyla aynı seçenekle (<see cref="UsernameFixFieldRules.ExcludedUnits"/> dışarıda) kalan
 ///   birimleri damga kuralıyla aktarır, R'yi İLK kayıtla yazar, T'yi boşaltıp yönlendirir ve başvurularını (siparişler ve kargo
-///   dosyaları dahil) taşır. İkinci kayıt T'yi ve taşınanları yazar: T'nin ChangeSeq'i R'ninkinden büyük olur. Commit.</item>
+///   dosyaları dahil) taşır.</item>
+///   <item>Sırası kesin. Önce Shopper bağları, veritabanında hâlâ T'deyken ve R'nin yeni telefonuna karşı
+///   (<see cref="UsernameFixLinks.ReproveAsync"/>): taşınan bağ yeniden kanıtlanır, kanıtlamayan beklemeye düşer ve dekontu
+///   kesilir; R'yi kanıtlayan bekleyen bağ R'ye bağlanır. İkinci kayıt T'yi ve taşınanları yazar: T'nin ChangeSeq'i R'ninkinden
+///   büyük olur. Kayıttan sonra, aynı işlemde, kesilen bağların küme UPDATE'i
+///   (<see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/>): okumadan sonra commit olmuş dekontu da boşaltır. Commit.
+///   Commit'ten sonra bağlanan Shopper'ların dekontları türetme kuralıyla yeniden yazılır
+///   (<see cref="ShopperCustomerResolver.TryRederivePaymentsAsync"/>; yazım koşulludur, düşerse yanıt değişmez).</item>
 /// </list>
 /// Gövde denetimi her şeyden önce gelir: <c>into</c> GUID değilse 404 (önizlemeyle aynı), <c>requestId</c> yok ya da boşsa ya
 /// da sürüm belirteçleri 8 baytlık base64 değilse 400. Kapatma anahtarını ve T'nin Id'sini denetleyici denetler. Hiçbir ret bir
@@ -66,6 +75,8 @@ public sealed class UsernameFixService(
     LicenseDbContext db,
     UsernameFixSubjectReader subjects,
     CustomerMergeCore mergeCore,
+    CustomerIdentityMerger merger,
+    UsernameFixLinks links,
     CustomerIdResolver customerIds,
     TcknProtector tckn,
     ILogger<UsernameFixService> logger)
@@ -138,12 +149,21 @@ public sealed class UsernameFixService(
         await UsernameFixGroupRule.WriteAsync(db, held, now, ct);
         var counts = await mergeCore.ApplyMergeAsync(held.LicenseId, held.Real, [held.Wrong],
             new CustomerMergeOptions(Exclude: UsernameFixFieldRules.ExcludedUnits, SaveCanonicalFirst: true), ct);
+
+        // 6. Bağlar, veritabanında hâlâ T'deyken; ikinci kayıt; kayıttan sonra kesilen bağların küme UPDATE'i; commit; bağlanan
+        //    Shopper'ların dekontları.
+        var linked = await links.ReproveAsync(
+            held.LicenseId, wrongId, held.Real, WpfCustomerProjection.IdentityKeyOf(held.Wrong.Username), ct);
         await db.SaveChangesAsync(ct);
+        await merger.ClearUnboundPaymentsAsync(linked.UnboundLinks, ct);
         if (transaction is not null) await transaction.CommitAsync(ct);
+        foreach (var shopperId in linked.BoundShopperIds)
+            await ShopperCustomerResolver.TryRederivePaymentsAsync(db, shopperId, [held.LicenseId], logger, ct);
 
         logger.LogInformation(
-            "Yazım düzeltmesi uygulandı (lisans {LicenseId}, T {WrongId} → R {RealId}): {Orders} sipariş, {Shipments} kargo dosyası, {Links} uygulama bağı, {Balances} bakiye taşındı",
-            held.LicenseId, wrongId, realId, counts.Orders, counts.Shipments, counts.Links, counts.Balances);
+            "Yazım düzeltmesi uygulandı (lisans {LicenseId}, T {WrongId} → R {RealId}): {Orders} sipariş, {Shipments} kargo dosyası, {Links} uygulama bağı, {Balances} bakiye taşındı; {Unbound} bağ R'yi kanıtlamadı, {Bound} bekleyen Shopper R'ye bağlandı",
+            held.LicenseId, wrongId, realId, counts.Orders, counts.Shipments, counts.Links, counts.Balances,
+            linked.UnboundLinks.Count, linked.BoundShopperIds.Count);
         return Succeeded(new UsernameFixResult(requestId, N(held.Real.Id), AliasId: null));
     }
 

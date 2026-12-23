@@ -427,6 +427,9 @@ public class Program
         // Yazım düzeltme önizlemesi (spec 2026-12-22 §16-2): eski yazıma eşleşen form gönderimleri ve önizleme gövdesi; salt okunur.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixForms>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixPreviewService>();
+        // Yazım düzeltmede Shopper bağları (spec 2026-12-22 §12): taşınan bağın R'ye karşı yeniden kanıtı ve R'yi kanıtlayan
+        // bekleyen bağların bağlanması; kaydetmez, uygulamanın işleminde koşar.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixLinks>();
         // Yazım düzeltmenin uygulaması (spec 2026-12-22 §7, §8, §10, §16-3): müşteri ve kargo kilitleri altında tek işlem.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixService>();
         // Tahsisin tek yazıcısı (spec 2026-10-10 §4.2, §5.3; S3b): tahsis satırları ve tahsis yazan ya da geri alan yolların
