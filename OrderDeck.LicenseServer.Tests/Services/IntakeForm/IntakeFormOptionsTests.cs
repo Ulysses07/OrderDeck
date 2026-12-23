@@ -46,7 +46,9 @@ public sealed class IntakeFormOptionsTests : IClassFixture<ApiFactory>
     /// <summary>Okunamayan değer (<c>true</c>/<c>false</c> dışı) kapalı sayılır ve formu düşürmez (F1 incelemesi): bağlayıcı
     /// böyle bir değerde her <c>CurrentValue</c> okumasında atardı, form GET ve POST'u 500 dönerdi; form müşterinin tek kayıt
     /// yolu. Açılışta anahtarın adıyla tek uyarı yazılır, istek yenisini yazmaz. Bölüm işaretlemesiyle aranır, ham metinle
-    /// değil (KVKK metni "Fatura türü" sözünü geçirebilir).</summary>
+    /// değil (KVKK metni "Fatura türü" sözünü geçirebilir): seçici <see cref="CompanyInvoiceFactory.SectionSelector"/>, anahtar
+    /// açık sayfada eşleştiği ayrıca iddia ediliyor. Sayfanın iddiaları seçeneğinkinden önce: okuma bozulup değeri açık
+    /// sayarsa düşen, bölümün çizilmediği iddiası olur.</summary>
     [Fact]
     public async Task Okunamayan_deger_kapali_sayilir_form_acilir_acilista_tek_uyari()
     {
@@ -57,27 +59,33 @@ public sealed class IntakeFormOptionsTests : IClassFixture<ApiFactory>
             builder.ConfigureLogging(l => l.AddProvider(log));
         });
 
-        Enabled(configured).Should().BeFalse("okunamayan değer kapalı sayılır");
         var slug = await SeedFormAsync(configured);
         var resp = await configured.CreateClient().GetAsync($"/musteri-kayit/{slug}");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK, "okunamayan anahtar formu düşürmez");
         var page = await ParseAsync(await resp.Content.ReadAsStringAsync());
-        page.QuerySelectorAll("fieldset.seg, [name='Input.InvoiceKind'], #companyPart")
+        page.QuerySelectorAll(CompanyInvoiceFactory.SectionSelector)
             .Should().BeEmpty("kapalı sayılan anahtarla Fatura türü bölümü çizilmez");
-        log.Entries.Where(e => e.Level == LogLevel.Warning && e.Message.Contains(Key))
-            .Should().ContainSingle("açılışta tek uyarı, anahtarın adıyla");
+        Enabled(configured).Should().BeFalse("okunamayan değer kapalı sayılır");
+        KeyWarnings(log).Should().ContainSingle("açılışta tek uyarı, anahtarın adıyla");
     }
 
     /// <summary>Değer <c>bool.TryParse</c> ile okunur: harf duyarsız. Hoşgörülü bağlama <see cref="IOptionsMonitor{TOptions}"/>'un
     /// değişim izlemesini korur: yapılandırma yeniden yüklenince yeni değer yeniden başlatmadan okunur; okunamayan değer de
-    /// orada kapalı sayılır, okuma atmaz.</summary>
+    /// orada kapalı sayılır, okuma atmaz. Uyarı yalnız açılışta okunamayan değerdedir: okunabilen değerle açılışta yazılmaz,
+    /// yeniden yüklenen değer okunurken de yazılmaz.</summary>
     [Fact]
     public void Deger_harf_duyarsiz_okunur_degisim_izlenir()
     {
-        using var configured = _factory.WithWebHostBuilder(builder => builder.UseSetting(Key, "TRUE"));
+        var log = new LogRecorderProvider(LogLevel.Warning);
+        using var configured = _factory.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting(Key, "TRUE");
+            builder.ConfigureLogging(l => l.AddProvider(log));
+        });
 
         Enabled(configured).Should().BeTrue("bool.TryParse harf duyarsız");
+        KeyWarnings(log).Should().BeEmpty("okunabilen değerle açılışta uyarı yazılmaz");
 
         // AngleSharp'ın da IConfiguration'ı var: uygulamanınki tam adla.
         var config = (Microsoft.Extensions.Configuration.IConfigurationRoot)configured.Services
@@ -86,6 +94,25 @@ public sealed class IntakeFormOptionsTests : IClassFixture<ApiFactory>
         config.Reload();
 
         Enabled(configured).Should().BeFalse("yeniden yüklenen değer izlenir; okunamayan değer kapalı sayılır");
+        KeyWarnings(log).Should().BeEmpty("uyarı yalnız açılışta: yeniden yüklenen değerin okunuşu yazmaz");
+    }
+
+    /// <summary>Uyarının tetiği ve anahtarın açılışı saf kuraldır (Program.cs ikisini de bunlardan okur): uyarı yalnız
+    /// yazılmış ama <c>bool.TryParse</c>'ın okuyamadığı değerde; yok, boş ve okunabilen değer (dış boşluk ve harf farkı
+    /// dahil) uyarı istemez. Açan yalnız <c>true</c> okunan değer.</summary>
+    [Theory]
+    [InlineData("true", false, true)]
+    [InlineData("TRUE", false, true)]
+    [InlineData(" true ", false, true)]
+    [InlineData("FALSE", false, false)]
+    [InlineData("", false, false)]
+    [InlineData(null, false, false)]
+    [InlineData("evet", true, false)]
+    [InlineData("1", true, false)]
+    public void Yalniz_okunamayan_deger_uyari_ister_yalniz_true_acar(string? raw, bool unreadable, bool enabled)
+    {
+        IntakeFormOptions.IsUnreadable(raw).Should().Be(unreadable);
+        IntakeFormOptions.ReadEnabled(raw).Should().Be(enabled);
     }
 
     [Fact]
@@ -103,6 +130,10 @@ public sealed class IntakeFormOptionsTests : IClassFixture<ApiFactory>
 
     private static bool Enabled(Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactory<Program> factory) =>
         factory.Services.GetRequiredService<IOptionsMonitor<IntakeFormOptions>>().CurrentValue.CompanyInvoiceEnabled;
+
+    /// <summary>Anahtarın adını taşıyan uyarılar (Program.cs'in açılış uyarısı).</summary>
+    private static IEnumerable<LogEntry> KeyWarnings(LogRecorderProvider log) =>
+        log.Entries.Where(e => e.Level == LogLevel.Warning && e.Message.Contains(Key));
 
     /// <summary>Etkin lisanslı bir yayıncının açık formu; dönen değer formun adresindeki ad.</summary>
     private static async Task<string> SeedFormAsync(WebApplicationFactory<Program> factory)
