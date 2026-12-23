@@ -444,7 +444,8 @@ public sealed class IntakeFormSyncService
                 nowUnix,
                 formId: FormIdOf(sub, identities),
                 submittedAtMs: sub.SubmittedAt.ToUnixTimeMilliseconds(),
-                city: sub.City, district: sub.District, mode: mode);
+                city: sub.City, district: sub.District, mode: mode,
+                invoice: InvoiceOf(sub));
         }
         else
         {
@@ -455,6 +456,24 @@ public sealed class IntakeFormSyncService
                 submittedAtMs: sub.SubmittedAt.ToUnixTimeMilliseconds(), mode: mode);
         }
         return true;
+    }
+
+    /// <summary>
+    /// Formun şirket adına fatura bloğu (spec 2026-12-23 §7, §8): vergi nosu boşsa null (Bireysel, anahtar kapalı, bu
+    /// özellikten önceki form ya da sunucu vergi nosunu çözemedi); öbür fatura alanlarına bakılmaz. "Fatura adresi kargo
+    /// adresiyle aynı" işaretsiz gelmedikçe (<c>InvoiceAddressSameAsShipping != false</c>) fatura il, ilçe ve adresi
+    /// yok sayılır. Metinler <see cref="InvoiceBlock.FromColumns"/> kuralıyla kırpılır. Blok günlüğe yazılmaz (vergi no).
+    /// </summary>
+    internal static InvoiceBlock? InvoiceOf(IntakeFormSubmissionDto sub)
+    {
+        if (string.IsNullOrWhiteSpace(sub.InvoiceTaxNumber)) return null;
+        var sameAsShipping = sub.InvoiceAddressSameAsShipping != false;
+        return InvoiceBlock.FromColumns(
+            sub.InvoiceTitle, sub.InvoiceTaxNumber, sub.InvoiceTaxOffice,
+            sub.InvoiceEInvoiceDeclared, sameAsShipping,
+            sameAsShipping ? null : sub.InvoiceCity,
+            sameAsShipping ? null : sub.InvoiceDistrict,
+            sameAsShipping ? null : sub.InvoiceAddress);
     }
 
     /// <summary>

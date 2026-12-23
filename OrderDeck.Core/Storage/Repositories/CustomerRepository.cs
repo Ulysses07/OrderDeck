@@ -42,6 +42,9 @@ public sealed class CustomerRepository
     /// açılan satırın öbüründen temizlenmemesi demek olurdu.
     ///
     /// Neyin KALDIĞI ve gerekçesi <see cref="ScrubPersonalData"/>'da yazılı.
+    ///
+    /// <para>Şirket adına fatura bloğu (göç 056; spec 2026-12-23 §9, §10: kişisel veri gibi işlenir) sekiz parçasıyla
+    /// boşalır; damgası (<c>InvoiceChangedAt</c>) öbür birimlerin damgaları gibi kalır.</para>
     /// </summary>
     private const string ScrubAssignments = @"
         DisplayName     = '[Silindi]',
@@ -54,7 +57,15 @@ public sealed class CustomerRepository
         Tckn            = NULL,
         AvatarUrl       = NULL,
         WhatsAppConsent = 0,
-        SmsConsent      = 0";
+        SmsConsent      = 0,
+        InvoiceTitle                 = NULL,
+        InvoiceTaxNumber             = NULL,
+        InvoiceTaxOffice             = NULL,
+        InvoiceEInvoiceDeclared      = NULL,
+        InvoiceAddressSameAsShipping = NULL,
+        InvoiceCity                  = NULL,
+        InvoiceDistrict              = NULL,
+        InvoiceAddress               = NULL";
 
     /// <summary>Boş ya da yalnız boşluk → null; değilse kırpılmış değer. Formdan gelen
     /// boş alan bir birim DEĞİLDİR, yazılmaz (bağlayıcı kural 3).</summary>
@@ -1275,12 +1286,18 @@ public sealed class CustomerRepository
     /// <param name="formId">Sunucudaki form gönderiminin kimliği (zorunlu, boş olamaz).</param>
     /// <param name="mode">U14: taze bilgisayarın ilk oynatmasında <see cref="IntakeApplyMode.FillOnly"/>
     /// (<see cref="FillPersonFromIntake"/>).</param>
+    /// <param name="invoice">Formun şirket adına fatura bloğu (spec 2026-12-23 §8). Vergi nosu doluysa formdaki her kimlik
+    /// satırına BÜTÜN yazılır (boş parça NULL; "boş form alanı yazılmaz" kuralı bloğun parçalarına uygulanmaz), damga =
+    /// <paramref name="submittedAtMs"/>, yerel blok damgası daha eskiyse ya da yoksa. Null ya da vergi nosu boşsa bloğa
+    /// dokunulmaz (Bireysel seçimi "değişiklik yok" demektir). Kolon değerleri <see cref="InvoiceBlock.ColumnsOf"/>'tan
+    /// (yazar sözleşmesi). Blok yalnız formdaki satırlara yazılır; telefonla gruplanan öbür üyeleri kişi düzeyi okuma
+    /// (<see cref="InvoiceBlockRule"/>) kapsar.</param>
     public string UpsertPersonFromIntake(
         IReadOnlyList<(string Platform, string Username, string? PreferredDisplayName)> identities,
         string fullName, string address, string? phone,
         string? email, string? tckn, bool whatsAppConsent, bool smsConsent,
         long nowUnix, Guid formId, long submittedAtMs, string? city = null, string? district = null,
-        IntakeApplyMode mode = IntakeApplyMode.Stamped)
+        IntakeApplyMode mode = IntakeApplyMode.Stamped, InvoiceBlock? invoice = null)
     {
         // Normalize + boşları ele. PreferredDisplayName: YouTube'da channelId
         // Username olduğunda operatöre @handle gösterilsin diye taşınır (UI asla
@@ -1306,6 +1323,8 @@ public sealed class CustomerRepository
         var emailValue = Clean(email);
         var tcknValue = Clean(tckn);
         var hasAddress = addressValue is not null || cityValue is not null || districtValue is not null;
+        // Fatura bloğu tek birim, her yolda BÜTÜN (göç 056): vergi nosu boşsa sekizi null, blok yok.
+        var invoiceColumns = InvoiceBlock.ColumnsOf(invoice);
         // Damga = formun gönderim anı, işleme anı DEĞİL: her bilgisayar formları kendi
         // imleciyle oynatır; geç açılan bilgisayar eski formu "şimdi" damgasıyla yazsaydı
         // sonradan yapılmış elle düzeltmeleri her yerde ezerdi.
@@ -1321,7 +1340,7 @@ public sealed class CustomerRepository
         if (mode == IntakeApplyMode.FillOnly)
             return FillPersonFromIntake(norm, formId, submittedAtMs,
                 fullNameValue, phoneValue, addressValue, cityValue, districtValue, emailValue, tcknValue,
-                whatsAppConsent, smsConsent);
+                whatsAppConsent, smsConsent, invoice);
 
         // Bütün form TEK yazma işleminde (BEGIN IMMEDIATE — okumadan önce yazma kilidi):
         // arama → grup çözümü → güncelleme/ekleme → telefonla gruplama → kara liste
@@ -1350,19 +1369,19 @@ public sealed class CustomerRepository
             var existing = FindExistingForIntake(conn, tx, p, u);
             if (existing is not null)
             {
-                conn.Execute(IntakeUpdateSql, new
+                conn.Execute(IntakeUpdateSql, WithInvoice(new
                 {
                     id = existing.Id, at, now = nowUnix, groupId,
                     hasAddress = hasAddress ? 1 : 0, address = addressValue, city = cityValue, district = districtValue,
                     phone = phoneValue, email = emailValue, tckn = tcknValue,
                     wa = whatsAppConsent ? 1 : 0, sms = smsConsent ? 1 : 0,
                     displayForRow, fullName = fullNameValue,
-                }, tx);
+                }, invoiceColumns), tx);
             }
             else
             {
                 var newId = Guid.NewGuid().ToString("N");
-                conn.Execute(IntakeInsertSql, new
+                conn.Execute(IntakeInsertSql, WithInvoice(new
                 {
                     id = newId, p, u, key = CustomerIdentity.KeyOrNull(u), displayForRow, now = nowUnix,
                     address = addressValue, city = cityValue, district = districtValue,
@@ -1377,7 +1396,7 @@ public sealed class CustomerRepository
                     tcknAt = tcknValue is null ? (long?)null : at,
                     consentAt = at,
                     fullNameAt = fullNameValue is null ? (long?)null : at,
-                }, tx);
+                }, invoiceColumns, invoiceAt: invoiceColumns.TaxNumber is null ? null : at), tx);
 
                 // R11-D01: yukarıdaki UPDATE dalı "AND PurgedAt IS NULL" ile
                 // kapılıydı ama yerelde satırı hiç olmayan silinmiş kimlik bu
@@ -1482,12 +1501,15 @@ public sealed class CustomerRepository
     /// </summary>
     /// <param name="submittedAtMs">Formun gönderim anı: açılan satırın ilk/son görülmesi (saniyeye
     /// çevrilir) ve kara liste yayılımının tarih yedeği.</param>
+    /// <param name="invoice">Formun fatura bloğu: yalnız boş (vergi nosu boş) ve damgasız bloğu bütün doldurur, damga
+    /// yazmaz; açılan satıra damgasız yazılır. Damgalı boş blok kaldırılmıştır, doldurulmaz.</param>
     private string FillPersonFromIntake(
         List<(string Platform, string Username, string? Display)> norm, Guid formId, long submittedAtMs,
         string? fullName, string? phone, string? address, string? city, string? district,
-        string? email, string? tckn, bool whatsAppConsent, bool smsConsent)
+        string? email, string? tckn, bool whatsAppConsent, bool smsConsent, InvoiceBlock? invoice)
     {
         var hasAddress = address is not null || city is not null || district is not null;
+        var invoiceColumns = InvoiceBlock.ColumnsOf(invoice);
         // Oynatmanın açtığı satırın görülme anı formun gönderim anı — "şimdi" değil.
         var seenAt = submittedAtMs / 1000;
 
@@ -1504,26 +1526,26 @@ public sealed class CustomerRepository
             var existing = FindExistingForIntake(conn, tx, p, u);
             if (existing is not null)
             {
-                if (conn.Execute(IntakeFillSql, new
+                if (conn.Execute(IntakeFillSql, WithInvoice(new
                     {
                         id = existing.Id, groupId,
                         hasAddress = hasAddress ? 1 : 0, address, city, district,
                         phone, email, tckn, wa = whatsAppConsent ? 1 : 0, sms = smsConsent ? 1 : 0,
                         displayForRow, fullName,
-                    }, tx) > 0)
+                    }, invoiceColumns), tx) > 0)
                     touched.Add(existing.Id);          // yalnız en az bir birim doldurulduysa (UPDATE koşulu)
             }
             else
             {
                 var newId = Guid.NewGuid().ToString("N");
-                conn.Execute(IntakeInsertSql, new
+                conn.Execute(IntakeInsertSql, WithInvoice(new
                 {
                     id = newId, p, u, key = CustomerIdentity.KeyOrNull(u), displayForRow, now = seenAt,
                     address, city, district, phone, groupId, email, tckn,
                     wa = whatsAppConsent ? 1 : 0, sms = smsConsent ? 1 : 0, fullName,
                     displayAt = (long?)null, groupAt = (long?)null, addressAt = (long?)null, phoneAt = (long?)null,
                     emailAt = (long?)null, tcknAt = (long?)null, consentAt = (long?)null, fullNameAt = (long?)null,
-                }, tx);
+                }, invoiceColumns, invoiceAt: null), tx);
                 conn.Execute(ScrubIfTombstonedSql, new { id = newId }, tx);   // R11-D01: kilit altında → damgasız
             }
         }
@@ -1551,7 +1573,8 @@ public sealed class CustomerRepository
 
     /// <summary>U14 doldurma: her birim yalnız yerel birim BOŞ ve damgasızsa; damga kolonlarına ve
     /// LastSeenAt'e dokunulmaz. Bayrak yalnız "evet" doldurur; adres bloğu yalnız üç parçası boşsa
-    /// bütün. Doldurulacak birim yoksa satır eşleşmez (0 döner).</summary>
+    /// bütün; fatura bloğu (göç 056) yalnız vergi nosu boş ve damgasızsa, sekiz parçasıyla bütün (damgalı
+    /// boş blok kaldırılmıştır). Doldurulacak birim yoksa satır eşleşmez (0 döner).</summary>
     private const string IntakeFillSql = @"
         UPDATE Customer SET
             GroupId  = CASE WHEN NULLIF(TRIM(GroupId), '') IS NULL AND GroupIdChangedAt IS NULL THEN @groupId ELSE GroupId END,
@@ -1572,7 +1595,15 @@ public sealed class CustomerRepository
             DisplayName = CASE WHEN @displayForRow IS NOT NULL AND DisplayNameChangedAt IS NULL
                                 AND NULLIF(TRIM(DisplayName), '') IS NULL THEN @displayForRow ELSE DisplayName END,
             FullName    = CASE WHEN @fullName IS NOT NULL AND FullNameChangedAt IS NULL
-                                AND NULLIF(TRIM(FullName), '') IS NULL THEN @fullName ELSE FullName END
+                                AND NULLIF(TRIM(FullName), '') IS NULL THEN @fullName ELSE FullName END,
+            InvoiceTitle                 = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceTitle                 ELSE InvoiceTitle                 END,
+            InvoiceTaxNumber             = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceTaxNumber             ELSE InvoiceTaxNumber             END,
+            InvoiceTaxOffice             = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceTaxOffice             ELSE InvoiceTaxOffice             END,
+            InvoiceEInvoiceDeclared      = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceEInvoiceDeclared      ELSE InvoiceEInvoiceDeclared      END,
+            InvoiceAddressSameAsShipping = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceAddressSameAsShipping ELSE InvoiceAddressSameAsShipping END,
+            InvoiceCity                  = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceCity                  ELSE InvoiceCity                  END,
+            InvoiceDistrict              = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceDistrict              ELSE InvoiceDistrict              END,
+            InvoiceAddress               = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceAddress               ELSE InvoiceAddress               END
         WHERE Id = @id
           AND PurgedAt IS NULL
           -- LastSeenAt ilerlemediğinden UPDATE başka hiçbir şeyi değiştirmez: yalnız en az bir birim
@@ -1586,7 +1617,8 @@ public sealed class CustomerRepository
                OR (@wa = 1 AND WhatsAppConsentChangedAt IS NULL AND WhatsAppConsent = 0)
                OR (@sms = 1 AND SmsConsentChangedAt IS NULL AND SmsConsent = 0)
                OR (@displayForRow IS NOT NULL AND DisplayNameChangedAt IS NULL AND NULLIF(TRIM(DisplayName), '') IS NULL)
-               OR (@fullName IS NOT NULL AND FullNameChangedAt IS NULL AND NULLIF(TRIM(FullName), '') IS NULL))";
+               OR (@fullName IS NOT NULL AND FullNameChangedAt IS NULL AND NULLIF(TRIM(FullName), '') IS NULL)
+               OR (@hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL))";
 
     /// <summary>Form → mevcut satır. Her birim: form değeri doluysa VE yerel damga daha
     /// eski ya da yoksa yaz + damga = @at (kural 3). Eşit damga yankıdır. SET ifadeleri
@@ -1596,7 +1628,10 @@ public sealed class CustomerRepository
     /// <para>SyncSeq tetikleyicisi değere değil SET listesine bakar (<c>UPDATE OF</c>): bu
     /// ifade bütün birim kolonlarını SET'te taşıdığı için (silinmemiş) satırı HER koşuşta —
     /// hiçbir birim yazılmasa da, eşit damgalı yankıda bile — gönderime yeniden koyar.
-    /// Zararsız (sunucu aynı damgaları yok sayar), yalnız fazladan bir gönderim.</para></summary>
+    /// Zararsız (sunucu aynı damgaları yok sayar), yalnız fazladan bir gönderim.</para>
+    ///
+    /// <para>Fatura bloğu (göç 056) tek birim: formda vergi no varsa (<c>@hasInvoice</c>) sekiz parça
+    /// formun değeriyle BÜTÜN yazılır, boş parça NULL — eski fatura adresi ya da eski unvan kalmaz.</para></summary>
     private const string IntakeUpdateSql = @"
         UPDATE Customer SET
             GroupId          = CASE WHEN GroupIdChangedAt IS NULL OR GroupIdChangedAt < @at THEN @groupId ELSE GroupId END,
@@ -1623,6 +1658,15 @@ public sealed class CustomerRepository
                                         THEN @at ELSE DisplayNameChangedAt END,
             FullName          = CASE WHEN @fullName IS NOT NULL AND (FullNameChangedAt IS NULL OR FullNameChangedAt < @at) THEN @fullName ELSE FullName END,
             FullNameChangedAt = CASE WHEN @fullName IS NOT NULL AND (FullNameChangedAt IS NULL OR FullNameChangedAt < @at) THEN @at ELSE FullNameChangedAt END,
+            InvoiceTitle                 = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceTitle                 ELSE InvoiceTitle                 END,
+            InvoiceTaxNumber             = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceTaxNumber             ELSE InvoiceTaxNumber             END,
+            InvoiceTaxOffice             = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceTaxOffice             ELSE InvoiceTaxOffice             END,
+            InvoiceEInvoiceDeclared      = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceEInvoiceDeclared      ELSE InvoiceEInvoiceDeclared      END,
+            InvoiceAddressSameAsShipping = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceAddressSameAsShipping ELSE InvoiceAddressSameAsShipping END,
+            InvoiceCity                  = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceCity                  ELSE InvoiceCity                  END,
+            InvoiceDistrict              = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceDistrict              ELSE InvoiceDistrict              END,
+            InvoiceAddress               = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceAddress               ELSE InvoiceAddress               END,
+            InvoiceChangedAt             = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @at                            ELSE InvoiceChangedAt             END,
             LastSeenAt = MAX(LastSeenAt + 1, @now) -- N03-k: delta imleci için kesin artan
         WHERE Id = @id
           AND PurgedAt IS NULL -- R10-D02: KVKK tombstone'u geç gelen form cevabına yenilmez";
@@ -1630,7 +1674,8 @@ public sealed class CustomerRepository
     /// <summary>Form → yeni satır. Dolu birimler açık damga taşır; GroupId ve izinler
     /// (WhatsApp, SMS) HER ZAMAN damgalanır — grup formdan türer, izin formun cevabıdır
     /// ("hayır" da). Boş birimin damgası null: INSERT tetikleyicisi de damgalamaz, çünkü
-    /// birim boştur.</summary>
+    /// birim boştur. Fatura bloğu (göç 056) varsa bütün, damgası <c>@invoiceAt</c> (damgalı kipte
+    /// formun anı, doldurma kipinde null); yoksa sekiz parça ve damga null.</summary>
     private const string IntakeInsertSql = @"
         INSERT INTO Customer
           (Id, Platform, Username, IdentityKey, DisplayName, AvatarUrl, FirstSeenAt, LastSeenAt,
@@ -1638,14 +1683,39 @@ public sealed class CustomerRepository
            BlacklistedAt, Address, Phone, RecipientPaysActive,
            GroupId, Email, Tckn, WhatsAppConsent, SmsConsent, FullName, City, District,
            DisplayNameChangedAt, GroupIdChangedAt, AddressChangedAt, PhoneChangedAt, EmailChangedAt,
-           TcknChangedAt, WhatsAppConsentChangedAt, SmsConsentChangedAt, FullNameChangedAt)
+           TcknChangedAt, WhatsAppConsentChangedAt, SmsConsentChangedAt, FullNameChangedAt,
+           InvoiceTitle, InvoiceTaxNumber, InvoiceTaxOffice, InvoiceEInvoiceDeclared, InvoiceAddressSameAsShipping,
+           InvoiceCity, InvoiceDistrict, InvoiceAddress, InvoiceChangedAt)
         VALUES
           (@id, @p, @u, @key, @displayForRow, NULL, @now, @now,
            0, NULL, NULL, 0, 0,
            NULL, @address, @phone, 0,
            @groupId, @email, @tckn, @wa, @sms, @fullName, @city, @district,
            @displayAt, @groupAt, @addressAt, @phoneAt, @emailAt,
-           @tcknAt, @consentAt, @consentAt, @fullNameAt)";
+           @tcknAt, @consentAt, @consentAt, @fullNameAt,
+           @invoiceTitle, @invoiceTaxNumber, @invoiceTaxOffice, @invoiceEInvoiceDeclared, @invoiceAddressSameAsShipping,
+           @invoiceCity, @invoiceDistrict, @invoiceAddress, @invoiceAt)";
+
+    /// <summary>Form yazımının parametrelerine fatura bloğununkileri ekler: <c>@hasInvoice</c> (blok var: vergi nosu
+    /// dolu), sekiz parça (<see cref="InvoiceBlock.ColumnsOf"/>'un değerleri, yazar sözleşmesi; bayraklar 0/1) ve
+    /// <c>@invoiceAt</c> (yalnız ekleme ifadesinin damgası).</summary>
+    private static DynamicParameters WithInvoice(object parameters, InvoiceColumns invoice, long? invoiceAt = null)
+    {
+        static int? Bit(bool? value) => value is { } v ? (v ? 1 : 0) : null;
+
+        var p = new DynamicParameters(parameters);
+        p.Add("hasInvoice", invoice.TaxNumber is null ? 0 : 1);
+        p.Add("invoiceTitle", invoice.Title);
+        p.Add("invoiceTaxNumber", invoice.TaxNumber);
+        p.Add("invoiceTaxOffice", invoice.TaxOffice);
+        p.Add("invoiceEInvoiceDeclared", Bit(invoice.EInvoiceDeclared));
+        p.Add("invoiceAddressSameAsShipping", Bit(invoice.AddressSameAsShipping));
+        p.Add("invoiceCity", invoice.City);
+        p.Add("invoiceDistrict", invoice.District);
+        p.Add("invoiceAddress", invoice.Address);
+        p.Add("invoiceAt", invoiceAt);
+        return p;
+    }
 
     /// <summary>Grupta kara listede en az bir üye varsa, o üyenin sebep/tarihiyle
     /// tüm grubu kara listeye alır (birleştirme kara liste kaçışını kapatsın diye).
