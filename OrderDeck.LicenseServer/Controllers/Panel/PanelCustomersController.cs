@@ -49,8 +49,9 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///
 /// <para><b>Kimlik kuralı (spec 2026-12-22 §7; plan Görev 14).</b> Kimliği siparişten okunan kişide (tek hesaplı, siparişli)
 /// en yeni sipariş kişinin asıl kaydına hedeflenen bir takma adın yazımını taşıyorsa (düzeltmenin R'ye taşıdığı T siparişi)
-/// kimlik asıl kaydınkidir (<see cref="UsernameIdentityRule"/>; liste sayfası başına tek takma ad sorgusu). Gruplu ve
-/// siparişsiz kişi zaten temsil satırının projeksiyonundan okunur. Anahtardan bağımsızdır.</para>
+/// kimlik asıl kaydınkidir (<see cref="UsernameIdentityRule"/>; liste sayfası başına tek takma ad sorgusu, ad sıralı büyük
+/// listede 1000'lik parça başına bir: o sıralamada kural süzülen bütün satırlara uygulanır). Gruplu ve siparişsiz kişi zaten
+/// temsil satırının projeksiyonundan okunur. Anahtardan bağımsızdır.</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/customers")]

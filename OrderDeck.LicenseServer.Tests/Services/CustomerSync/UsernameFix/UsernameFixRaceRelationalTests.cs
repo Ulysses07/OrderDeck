@@ -33,8 +33,6 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 [Trait("Category", "Testcontainers")]
 public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
 {
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     private const string AttachShipment = "attach-shipment";
     private const string CancelUnshipped = "cancel-unshipped";
     private const string ReturnRecord = "iade-kaydi";
@@ -74,22 +72,25 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// Kapatma anahtarı açık <see cref="RelationalApiFactory"/>. Satış senkronunun sürüm kapısı kitin WPF başlığını kabul eder
-    /// (<c>attach-shipment</c> masaüstü komutudur). Yarış kancası ve kilitlenme enjektörü yalnız kurulunca tetiklenir.
+    /// Ortak yarış fabrikası (<see cref="UsernameFixRaceFactory"/>: kapatma anahtarı açık, kayıt ve okuma kancası) ve bu sınıfın
+    /// iki eki: satış senkronunun sürüm kapısı kitin WPF başlığını kabul eder (<c>attach-shipment</c> masaüstü komutudur),
+    /// kilitlenme enjektörü yalnız kurulunca tetiklenir.
     /// </summary>
-    private sealed class RaceFactory(string connectionString) : RelationalApiFactory(connectionString)
+    private sealed class RaceFactory(string connectionString) : UsernameFixRaceFactory(connectionString)
     {
-        public RaceSaveHook Hook { get; } = new();
-
         public DeadlockInjector Deadlock { get; } = new();
 
-        protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
-        {
-            [EnabledKey] = "true",
-            ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
-        };
+        protected override IDictionary<string, string?> ExtraConfig =>
+            new Dictionary<string, string?>(base.ExtraConfig)
+            {
+                ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
+            };
 
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook, Deadlock);
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt)
+        {
+            base.ConfigureDbContextOptions(opt);
+            opt.AddInterceptors(Deadlock);
+        }
     }
 
     // ── Eş ve rakip düzeltmeler ───────────────────────────────────────────────
@@ -319,8 +320,10 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
     ///   damgalı bir grup değişikliğini taşır. Bayat okumayla taşımayı ezerdi (grupta eşzamanlılık belirteci yok); düzeltmenin
     ///   taze damgası kalır.</item>
     ///   <item><b>Yalnız telefonu okunan üye</b> (R'nin grubunda, telefonu T'ninki; S3'ün kişi düzeyi denetimi onu okur): itiş
-    ///   telefonunu değiştirir. Paylaşımlı kipte beklemeseydi telefon denetimle commit arasında değişebilirdi; düzeltmeden
-    ///   sonra yazılır.</item>
+    ///   telefonunu değiştirir. Telefonu denetimle commit arasında kilitli yeniden okumanın <c>HOLDLOCK</c>'u sabitler (üye
+    ///   satırının paylaşımlı kilidi işlem sonuna dek tutulur). Bu kolun kanıtladığı, itişin satır kilidinde değil uygulama
+    ///   kilidinde (paylaşımlı kipte, düzeltmenin özel kilidinde) beklemesidir: yoklama yalnız uygulama kilidi beklemesini
+    ///   sayar. İtiş düzeltmeden sonra taze okumayla yazar.</item>
     /// </list>
     /// İki durumda da üye R'nin grubunda kalır ve itişin yeni adı yazılır.
     /// </summary>

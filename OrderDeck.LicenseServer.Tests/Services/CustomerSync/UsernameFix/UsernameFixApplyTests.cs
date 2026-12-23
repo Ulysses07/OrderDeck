@@ -27,9 +27,6 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// </summary>
 public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.EnabledFactory>
 {
-    /// <summary>Kapatma anahtarının yapılandırma anahtarı (ortamda <c>CustomerUsernameFix__Enabled</c>).</summary>
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
     /// <summary>Denetim satırının ayrıntısındaki alanlar (spec §13): yalnız Id ve sayı; sayılar düzeltme kaydınınkiler.</summary>
@@ -623,8 +620,8 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
     /// Gönderim listesi T'nin platform alanı T'nin anahtarına eşleşen formlardan, düzeltmeden önceki telefonlarla kurulur
     /// (spec §13, §9 #7): telefonu boş ya da T'ninkine ya da R'ninkine eşit olanlar listeye girer. Telefonu ikisine de eşit
     /// olmayan iki form girmez; gönderim anı en yeni olanı takma adın çakışma işaretidir (yalnız alınış anı ve gönderim Id'si),
-    /// kayda önce girmiş olsa da. İlk çiftte T telefonlu, R telefonsuz; ikincide T telefonsuz, R telefonlu. Başka platform
-    /// alanındaki aynı yazım eşleşmez.
+    /// gönderim anı eski olan listede önce gelse de. İlk çiftte T telefonlu, R telefonsuz; ikincide T telefonsuz, R telefonlu.
+    /// Başka platform alanındaki aynı yazım eşleşmez.
     /// </summary>
     [Fact]
     public async Task Gonderim_listesi_bos_T_ve_R_telefonlulari_alir_en_yeni_farkliyi_cakisma_isaretler()

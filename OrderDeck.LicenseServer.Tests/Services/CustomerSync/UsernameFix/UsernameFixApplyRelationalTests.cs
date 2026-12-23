@@ -33,15 +33,13 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 [Trait("Category", "Testcontainers")]
 public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
 {
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
 
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
     private readonly SqlServerContainerFixture _sql;
     private string _cs = null!;
-    private EnabledRelationalFactory _factory = null!;
+    private UsernameFixRaceFactory _factory = null!;
     private UsernameFixTestKit _kit = null!;
 
     public UsernameFixApplyRelationalTests(SqlServerContainerFixture sql) => _sql = sql;
@@ -49,7 +47,7 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _cs = await _sql.CreateDatabaseAsync();
-        _factory = new EnabledRelationalFactory(_cs);
+        _factory = new UsernameFixRaceFactory(_cs);
         _kit = await CreateAsync(_factory);
     }
 
@@ -58,20 +56,6 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
         _kit.Sales.Client.Dispose();
         _factory.Dispose();
         return Task.CompletedTask;
-    }
-
-    /// <summary>Kapatma anahtarı açık <see cref="RelationalApiFactory"/>; yarış kancası (<see cref="RaceSaveHook"/>) ve okuma
-    /// kancası (<see cref="ReadQueryHook"/>) yalnız kurulunca tetiklenir.</summary>
-    private sealed class EnabledRelationalFactory(string connectionString) : RelationalApiFactory(connectionString)
-    {
-        public RaceSaveHook Hook { get; } = new();
-
-        public ReadQueryHook Queries { get; } = new();
-
-        protected override IDictionary<string, string?> ExtraConfig =>
-            new Dictionary<string, string?> { [EnabledKey] = "true" };
-
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook, Queries);
     }
 
     /// <summary>

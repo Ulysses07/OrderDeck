@@ -37,9 +37,6 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// </summary>
 public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernameFixControllerTests.EnabledFactory>
 {
-    /// <summary>Kapatma anahtarının yapılandırma anahtarı (ortamda <c>CustomerUsernameFix__Enabled</c>).</summary>
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
     /// <summary>Önizlemenin üst düzey alanları: spec §16-2 ve plan Görev 4'ün ekleri (<c>aliasOwner</c>).</summary>
@@ -667,20 +664,6 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
     private static string PreviewPath(Guid wrongId, Guid realId) =>
         $"/api/panel/customers/{wrongId:N}/username-fix?into={realId:N}";
 
-    /// <summary>Kaldır'ın yolu: kartın hesabı ("N" hex) ve takma adın Id'si (kart alanındaki biçimiyle).</summary>
-    private static string AliasPath(Guid customerId, Guid aliasId) =>
-        $"/api/panel/customers/{customerId:N}/username-aliases/{aliasId}";
-
-    /// <summary>T → R düzeltmesi, panelin akışıyla (önizlemenin sürüm belirteçleri, sonra gönderim); yazılan takma adın Id'si.</summary>
-    private static async Task<Guid> FixAsync(
-        UsernameFixTestKit kit, WpfCustomerProjection wrong, WpfCustomerProjection real)
-    {
-        using var resp = await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real));
-        var raw = await resp.Content.ReadAsStringAsync();
-        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
-        return Parse(raw).GetProperty("aliasId").GetGuid();
-    }
-
     /// <summary>Takma adın kaydedilmiş hâli, izlenmeden.</summary>
     private static Task<CustomerUsernameAlias> AliasRowAsync(UsernameFixTestKit kit, Guid aliasId) =>
         kit.Sales.ReadDbAsync(db => db.CustomerUsernameAliases.AsNoTracking().SingleAsync(a => a.Id == aliasId));
@@ -692,13 +675,8 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
             .ToListAsync());
 
     /// <summary>Kiracının kartındaki <c>usernameFix</c> alanı (null olabilir).</summary>
-    private static async Task<JsonElement> CardFixAsync(UsernameFixTestKit kit, Guid customerId)
-    {
-        using var resp = await kit.Sales.Client.GetAsync($"/api/panel/customers/{customerId:N}");
-        var raw = await resp.Content.ReadAsStringAsync();
-        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
-        return Parse(raw).GetProperty("usernameFix");
-    }
+    private static async Task<JsonElement> CardFixAsync(UsernameFixTestKit kit, Guid customerId) =>
+        (await CardAsync(kit, customerId)).GetProperty("usernameFix");
 
     /// <summary>Uygun bir çift: formdan gelen telefonlu T ve sohbetten gelen telefonsuz R, aynı lisansta ve platformda.</summary>
     private static async Task<(WpfCustomerProjection Wrong, WpfCustomerProjection Real)> PairAsync(UsernameFixTestKit kit)

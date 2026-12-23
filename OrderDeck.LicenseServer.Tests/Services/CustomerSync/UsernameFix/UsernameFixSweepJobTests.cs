@@ -28,9 +28,6 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// </summary>
 public sealed class UsernameFixSweepJobTests : IClassFixture<UsernameFixSweepJobTests.EnabledFactory>
 {
-    /// <summary>Kapatma anahtarının yapılandırma anahtarı (ortamda <c>CustomerUsernameFix__Enabled</c>).</summary>
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     private readonly EnabledFactory _factory;
 
     public UsernameFixSweepJobTests(EnabledFactory factory)

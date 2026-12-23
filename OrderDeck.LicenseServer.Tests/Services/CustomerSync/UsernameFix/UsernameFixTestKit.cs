@@ -30,6 +30,10 @@ public sealed class UsernameFixTestKit
 {
     public const string Instagram = "instagram";
 
+    /// <summary>Kapatma anahtarının yapılandırma anahtarı (ortamda <c>CustomerUsernameFix__Enabled</c>): anahtarı açan test
+    /// fabrikaları ve kopya host'lar bunu kullanır (tek tanım).</summary>
+    public const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
+
     private readonly ApiFactory _factory;
 
     private UsernameFixTestKit(ApiFactory factory, PaymentRequestTestKit requests)
@@ -461,6 +465,42 @@ public sealed class UsernameFixTestKit
     /// <summary>Uygulama ucuna kiracının (ya da verilen) istemcisiyle gönderir.</summary>
     public Task<HttpResponseMessage> PostFixAsync(Guid wrongId, UsernameFixBody body, HttpClient? client = null) =>
         (client ?? Sales.Client).PostAsJsonAsync(FixPath(wrongId), body);
+
+    // ── Panel uçları ──────────────────────────────────────────────────────────
+    // Statik, ilk parametre kit: test sınıfları kiti using static ile alır, çağrı biçimi FixAsync(kit, …) değişmez.
+
+    /// <summary>
+    /// T → R düzeltmesi, panelin akışıyla (önizlemenin sürüm belirteçleri, sonra kiracının istemcisiyle gönderim); yazılan
+    /// takma adın Id'si. 200 dönmezse gövdeyle atar.
+    /// </summary>
+    public static async Task<Guid> FixAsync(UsernameFixTestKit kit, WpfCustomerProjection wrong, WpfCustomerProjection real)
+    {
+        using var resp = await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real));
+        var raw = await resp.Content.ReadAsStringAsync();
+        if (resp.StatusCode != HttpStatusCode.OK)
+            throw new InvalidOperationException($"Yazım düzeltmesi {(int)resp.StatusCode} döndü: {raw}");
+        return JsonSerializer.Deserialize<JsonElement>(raw).GetProperty("aliasId").GetGuid();
+    }
+
+    /// <summary>Takma adın Kaldır'ının yolu (<c>DELETE {customerId}/username-aliases/{aliasId}</c>): kartın hesabı ("N" hex) ve
+    /// takma adın Id'si (kart alanındaki biçimiyle).</summary>
+    public static string AliasPath(Guid customerId, Guid aliasId) =>
+        $"/api/panel/customers/{customerId:N}/username-aliases/{aliasId}";
+
+    /// <summary>Kiracının müşteri kartı (<c>GET api/panel/customers/{customerId}</c>): ham gövde ve ayrıştırılmış hâli. 200
+    /// dönmezse gövdeyle atar.</summary>
+    public static async Task<(string Raw, JsonElement Card)> CardRawAsync(UsernameFixTestKit kit, Guid customerId)
+    {
+        using var resp = await kit.Sales.Client.GetAsync($"/api/panel/customers/{customerId:N}");
+        var raw = await resp.Content.ReadAsStringAsync();
+        if (resp.StatusCode != HttpStatusCode.OK)
+            throw new InvalidOperationException($"Müşteri kartı {(int)resp.StatusCode} döndü: {raw}");
+        return (raw, JsonSerializer.Deserialize<JsonElement>(raw));
+    }
+
+    /// <summary>Kiracının müşteri kartı, ayrıştırılmış (<see cref="CardRawAsync"/>).</summary>
+    public static async Task<JsonElement> CardAsync(UsernameFixTestKit kit, Guid customerId) =>
+        (await CardRawAsync(kit, customerId)).Card;
 
     // ── Okuma ─────────────────────────────────────────────────────────────────
 

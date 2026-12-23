@@ -101,9 +101,10 @@ public enum UsernameAliasRemoval
 ///   Bakiye satırı açma yarışı (<see cref="PersonBalance.IsDuplicateBalanceRow"/>: R'nin bakiye satırı yokken birleştirme onu
 ///   izleyicide açar; kilit almayan bir yazıcı, panelin Bakiye Ekle'si gibi, arada açmışsa tekil indeks) <c>stale</c>.
 ///   Takma ad indeksinin ihlali (<see cref="CustomerUsernameAliasIndex.IsViolation(DbUpdateException)"/>: ön koşulun okumasından
-///   sonra aynı anahtara yazılmış etkin takma ad) <c>not-eligible</c> + <c>alias-exists</c>. Hepsinde işlem geri alınır ve
-///   hiçbir şey yazılmaz (R'nin ilk kaydı da); yeniden denemek güvenlidir. Kişi kapsamlı satış komutları 2. adımın kargo
-///   kilidinde bekler, bu yarışa girmez.</item>
+///   sonra aynı anahtara yazılmış etkin takma ad) <c>not-eligible</c> + <c>alias-exists</c>. Hepsinde, ilişkisel sağlayıcıda,
+///   işlem geri alınır ve hiçbir şey yazılmaz (R'nin ilk kaydı da); yeniden denemek güvenlidir. InMemory'de (testler) işlem
+///   yoktur: yanıt yine 409'dur ama R'nin ilk kaydı kalır. Kişi kapsamlı satış komutları 2. adımın kargo kilidinde bekler, bu
+///   yarışa girmez.</item>
 ///   <item>Commit'ten sonra geç yazım süpürmesi (<see cref="UsernameFixSweepJob"/>, spec §10): kilit almayan bir yazıcının
 ///   (panelin Bakiye Ekle'si gibi) T'yi commit'ten önce çözüp taşımanın okumasından sonra yazdığı kayıt kopyada kalmasın diye
 ///   önce <see cref="UsernameFixSweepJob.Delay"/> sonrasına zamanlanmış (Hangfire), sonra bir kez hemen. Düzeltme commit
@@ -111,8 +112,8 @@ public enum UsernameAliasRemoval
 /// </list>
 /// Gövde denetimi her şeyden önce gelir: <c>into</c> GUID değilse 404 (önizlemeyle aynı), <c>requestId</c> yok ya da boşsa ya
 /// da sürüm belirteçleri 8 baytlık base64 değilse 400. Kapatma anahtarını ve T'nin Id'sini denetleyici denetler. Hiçbir ret bir
-/// şey yazmaz: kilitli bölümdeki ret kayıttan önce, düşen yazım commit'ten önce döner ve işlem geri alınır. Günlükte ve
-/// denetimde yalnız Id ve sayı.
+/// şey yazmaz: kilitli bölümdeki ret kayıttan önce, düşen yazım commit'ten önce döner ve işlem geri alınır (ilişkisel
+/// sağlayıcıda; 7. madde). Günlükte ve denetimde yalnız Id ve sayı.
 ///
 /// <para>Takma adın "Kaldır"ı da buradadır (<see cref="RemoveAliasAsync"/>): denetleyici yalnız çağırır, takma ad tablosunu
 /// yalnız bu klasör okur. Kaldır da yazımın anahtar kilidini özel kipte alır: düzeltmeyle ve form alınışıyla serileşir.</para>
@@ -240,7 +241,8 @@ public sealed class UsernameFixService(
         catch (DbUpdateConcurrencyException ex)
         {
             return WriteRejected(subject.LicenseId, wrongId, realId,
-                $"eşzamanlı bir yazımla çakıştı ({ConflictingEntities(ex)})", Failed(UsernameFixReasons.Stale));
+                $"eşzamanlı bir yazımla çakıştı ({ConcurrencyConflicts.EntityNamesOf(ex)})",
+                Failed(UsernameFixReasons.Stale));
         }
         catch (DbUpdateException ex) when (CustomerUsernameAliasIndex.IsViolation(ex))
         {
@@ -549,23 +551,20 @@ public sealed class UsernameFixService(
             .ToHashSet();
 
     /// <summary>
-    /// Kilitli bölümün yazımı commit'ten önce düştü (plan Görev 7 adım 7): işlem geri alınır (çağıranın <c>await using</c>'i;
-    /// kilitlenme kurbanında sunucu zaten geri almıştır). İzleyici boşaltılır: yarım uygulanmış düzeltme bu istekteki sonraki
-    /// bir kayıtla diske inmesin. Günlüğe yalnız Id, neden ve varlık türü; istisnanın iletisi yazılmaz (indeks ihlalinde
-    /// anahtarın değerini, yani kullanıcı adını taşır).
+    /// Kilitli bölümün yazımı commit'ten önce düştü (plan Görev 7 adım 7): ilişkisel sağlayıcıda işlem geri alınır (çağıranın
+    /// <c>await using</c>'i; kilitlenme kurbanında sunucu zaten geri almıştır). InMemory'de işlem yoktur, R'nin ilk kaydı kalır.
+    /// İzleyici boşaltılır: yarım uygulanmış düzeltme bu istekteki sonraki bir kayıtla diske inmesin. Günlüğe yalnız Id, neden
+    /// ve varlık türü; istisnanın iletisi yazılmaz (indeks ihlalinde anahtarın değerini, yani kullanıcı adını taşır).
     /// </summary>
     private UsernameFixOutcome WriteRejected(
         Guid licenseId, Guid wrongId, Guid realId, string cause, UsernameFixOutcome outcome)
     {
         db.ChangeTracker.Clear();
         logger.LogInformation(
-            "Yazım düzeltmesinin yazımı {Cause} (lisans {LicenseId}, T {WrongId} → R {RealId}); işlem geri alındı, 409 {Error}",
+            "Yazım düzeltmesinin yazımı {Cause} (lisans {LicenseId}, T {WrongId} → R {RealId}); ilişkisel sağlayıcıda işlem geri alındı, 409 {Error}",
             cause, licenseId, wrongId, realId, outcome.Error);
         return outcome;
     }
-
-    private static string ConflictingEntities(DbUpdateConcurrencyException ex) =>
-        string.Join(",", ex.Entries.Select(e => e.Metadata.ClrType.Name).Distinct());
 
     private static UsernameFixOutcome Succeeded(UsernameFixResult result) => new(result, null);
 

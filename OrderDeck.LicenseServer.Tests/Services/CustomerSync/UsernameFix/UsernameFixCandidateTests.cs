@@ -24,9 +24,6 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// </summary>
 public sealed class UsernameFixCandidateTests : IClassFixture<UsernameFixCandidateTests.EnabledFactory>
 {
-    /// <summary>Kapatma anahtarının yapılandırma anahtarı (ortamda <c>CustomerUsernameFix__Enabled</c>).</summary>
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     /// <summary>Aday satırının alanları (spec §16-1); panel (<c>pickCandidate</c>) bu adları okur.</summary>
     private static readonly string[] CandidateFields =
         ["customerId", "platform", "handle", "displayName", "orderCount", "lastOrderAt", "phoneMasked", "sameGroup"];
