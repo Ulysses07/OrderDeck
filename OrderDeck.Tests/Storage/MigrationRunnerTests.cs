@@ -1,6 +1,8 @@
 using Dapper;
 using FluentAssertions;
+using OrderDeck.App.Services.Sync;
 using OrderDeck.Core.Storage;
+using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Tests.TestHelpers;
 using Xunit;
 
@@ -117,9 +119,10 @@ public class MigrationRunnerTests
     }
 
     /// <summary>
-    /// Göç 055 (yazım düzeltmesi T19W): yalnız yerel bekleyen yönlendirme tablosunu ekler — var olan satırlar ve yönlendirmeler
-    /// aynen kalır, tablo boş doğar. Yalnız yerleşik SQL: önceki sürümün koşucusu (054'e kadar) yeni şemada iş yapmaz, tabloyu
-    /// okumaz.
+    /// Göç 055 (yazım düzeltmesi T19W, bütün dal düzeltmesi madde 31): yalnız yerel bekleyen yönlendirme ve silinmiş asıl kayıt
+    /// tablolarını ekler — var olan satırlar ve yönlendirmeler aynen kalır, tablolar boş doğar. Tek veri değişikliği müşteri
+    /// akışının çekiş imlecidir (madde 32, ayrı test). Yalnız yerleşik SQL: önceki sürümün koşucusu (054'e kadar) yeni şemada iş
+    /// yapmaz, tabloları okumaz.
     /// </summary>
     [Fact]
     public void Goc055_bekleyen_yonlendirme_tablosunu_yalniz_ekler_onceki_surum_dokunmaz()
@@ -144,10 +147,47 @@ public class MigrationRunnerTests
         conn.ExecuteScalar<long>(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'IX_CustomerPendingRedirect_ToId'")
             .Should().Be(1);
+        conn.Query<string>("SELECT name FROM pragma_table_info('CustomerPurgedCanonical') ORDER BY cid")
+            .Should().Equal("Id", "PurgedAt");
+        conn.ExecuteScalar<long>("SELECT COUNT(*) FROM CustomerPurgedCanonical").Should().Be(0);
 
         new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(54)).Run();
         conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(55,
             "önceki sürümün koşucusu yeni şemada no-op");
+    }
+
+    /// <summary>
+    /// Göç 055, bütün dal düzeltmesi madde 32 (T19W S5): 055'li ilk açılışta müşteri değişiklik akışı bir kez baştan okunur. Eski
+    /// sürüm hedefi yerelde olmayan yönlendirmeyi kalıcı olarak geçmişti ("@" ikizi birleştirmesinin eski öksüzleri dahil); akış
+    /// onları ancak yeniden okunursa yeniden verir. Yalnız çekiş imleci geri sarılır (her lisansın <c>customer-changes-in</c>'i);
+    /// gönderim imleci sıfırlanmaz (yerel değişiklikler yeniden gönderilmez), form ve satış akışı imleçleri değişmez. Bir kez:
+    /// tek seferlik bayrak göçün kendisidir (sürüm 55), ikinci açılışta göç koşmaz, imleç ilerlediği yerde kalır.
+    /// </summary>
+    [Fact]
+    public void Goc055_musteri_akisini_bir_kez_bastan_okutur_gonderim_imlecine_dokunmaz()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(54)).Run();
+        var (first, second) = ($"lisans-{Guid.NewGuid():N}", $"lisans-{Guid.NewGuid():N}");
+        var cursors = new SyncCursorRepository(db);
+        cursors.Upsert(CustomerChangesPullService.CursorName, first, seq: 900);
+        cursors.Upsert(CustomerChangesPullService.CursorName, second, seq: 40);
+        cursors.Upsert(WpfCustomerProjectionSyncService.CursorName, first, seq: 77);
+        cursors.Upsert("sales-changes-in", first, seq: 5);
+        var formLastId = Guid.NewGuid();
+        cursors.Upsert("intake-form-in", first, updatedAt: DateTimeOffset.UtcNow, lastId: formLastId);
+
+        new MigrationRunner(db).Run();
+
+        cursors.Get(CustomerChangesPullService.CursorName, first)!.Seq.Should().Be(0, "ilk açılışta akış baştan okunur");
+        cursors.Get(CustomerChangesPullService.CursorName, second)!.Seq.Should().Be(0, "her lisansın akışı");
+        cursors.Get(WpfCustomerProjectionSyncService.CursorName, first)!.Seq.Should().Be(77, "gönderim imleci sıfırlanmaz");
+        cursors.Get("sales-changes-in", first)!.Seq.Should().Be(5, "satış akışı imleci değişmez");
+        cursors.Get("intake-form-in", first)!.LastId.Should().Be(formLastId, "form imleci değişmez");
+
+        cursors.Upsert(CustomerChangesPullService.CursorName, first, seq: 900);   // akış yeniden ilerledi
+        new MigrationRunner(db).Run();                                           // ikinci açılış
+        cursors.Get(CustomerChangesPullService.CursorName, first)!.Seq.Should().Be(900, "bir kez: ikinci açılışta geri sarılmaz");
     }
 
     [Fact]

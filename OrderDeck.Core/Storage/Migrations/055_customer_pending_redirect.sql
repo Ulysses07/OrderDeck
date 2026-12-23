@@ -18,6 +18,23 @@
 -- bir Customer.Id'dir ama yabancı anahtar YOK: taşıma listesine (CustomerSyncRepository.CustomerReferenceTables) girmez, satırı
 -- kopyayı taşıyan yol siler. ToId sunucunun asıl kayıt Id'si: yerelde henüz yok ya da var ama kopya taşınamadı. Yalnız yerleşik
 -- SQL: önceki sürüme dönüşte tablo okunmaz, zararsızdır.
+--
+-- Bekleyen kopya kimlik sahibi değildir (bütün dal düzeltmesi madde 30, KVKK). Kimlik sahibi sayılsaydı akışta asıl kayıttan önce
+-- inen ve kopyanın yazımını taşıyan BAŞKA bir asıl kayda (ör. eski yazımla kayıtlı gerçek öbür hesap) taşınır, asıl kaydın kişisinin
+-- verisi o kayda geçip sunucuya ve bütün bilgisayarlara yayılırdı. Bekleyen satır yazılırken kopyanın yerel kimliği emekliye ayrılır
+-- (CustomerSyncRepository.UpsertPending): kullanıcı adı "<ad>#<Id>" olur, kimlik anahtarı aynı ifadede ona göre yazılır. Tekil
+-- indekse (UX_Customer_Platform_Username) çarpmaz, hiçbir eşleşmeye girmez; şema değişmez.
+--
+-- CustomerPurgedCanonical (madde 31): akıştan inen silinmiş asıl kayıt yerelde açılmadıysa (onu bekleyen kopya yok ya da kimlik
+-- sahibi yerelde) Id'si ve sunucunun silme anı. Silme öğesi kopyanın ona bağlanmasından önce inebilir: silinmişliği ve zincirin
+-- yeniden yönlendirmesini tek kayıtta yazan sunucu işi rowversion sırasını sabitlemez. Sonra o Id'ye (ya da çözüm zinciriyle ona)
+-- bağlanan her kopya aynı işlemde silme kuralıyla boşalır. Yalnız yerel, tetikleyicisiz, önceki sürüm okumaz.
+--
+-- Bir kerelik yeniden okuma (madde 32): göç müşteri değişiklik akışının çekiş imlecini (her lisansın customer-changes-in'i) baştan
+-- alır. 055'siz sürümün hedefi yerelde yok diye kalıcı olarak geçtiği yönlendirmeler ("@" ikizi birleştirmesinin eski öksüzleri
+-- dahil) yeniden okunur ve uygulanır. Gönderim imleci (customer-projection-out-v2), form ve satış akışı imleçleri değişmez: yerel
+-- değişiklikler yeniden gönderilmez. Tek seferlik bayrak göçün kendisidir (sürüm 55): ikinci açılışta koşmaz. Yeniden uygulama
+-- damga kurallarıyla zararsızdır (CursorReset ile aynı); önceki sürüme dönüşte geri sarılmış imleç o sürümün akışını da baştan okutur.
 
 CREATE TABLE CustomerPendingRedirect (
     FromId TEXT    NOT NULL PRIMARY KEY,
@@ -25,5 +42,12 @@ CREATE TABLE CustomerPendingRedirect (
     At     INTEGER NOT NULL
 );
 CREATE INDEX IX_CustomerPendingRedirect_ToId ON CustomerPendingRedirect(ToId);
+
+CREATE TABLE CustomerPurgedCanonical (
+    Id       TEXT    NOT NULL PRIMARY KEY,
+    PurgedAt INTEGER NOT NULL
+);
+
+UPDATE SyncCursor SET Seq = 0 WHERE Name = 'customer-changes-in';
 
 UPDATE _meta SET SchemaVersion = 55 WHERE Id = 1;

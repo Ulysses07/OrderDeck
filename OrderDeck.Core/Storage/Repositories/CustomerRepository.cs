@@ -1922,16 +1922,12 @@ public sealed class CustomerRepository
         }
 
         // Göç 055: bekleyen kopyalar Id kümesiyle. Yukarıda zaten boşalan satır (aynı anahtarlı kopya) yeniden sayılmaz.
-        if (customerId is not null && PendingCopiesOf(conn, tx, customerId) is { Count: > 0 } copies)
+        if (customerId is not null)
         {
-            var copyScrubbed = conn.Execute(
-                "UPDATE Customer SET " + ScrubAssignments + @",
-                      PurgedAt        = COALESCE(PurgedAt, @purgedAtUnix)
-                  WHERE Id IN @copies AND PurgedAt IS NULL",
-                new { copies, purgedAtUnix }, tx);
+            var (copyScrubbed, copyLabels) = ScrubPendingCopiesOf(conn, tx, customerId, purgedAtUnix);
             newlyScrubbed += copyScrubbed;
             scrubbed += copyScrubbed;
-            labels += ScrubPurgedCopyLabelText(conn, tx, copies);
+            labels += copyLabels;
         }
 
         scope.Commit();
@@ -2005,6 +2001,28 @@ public sealed class CustomerRepository
         var labels = conn.Execute(ScrubPurgedCopyLabelTextSql, new { copies }, tx);
         conn.Execute(ScrubPurgedCopyAttemptTextSql, new { copies }, tx);
         return labels;
+    }
+
+    /// <summary>
+    /// Göç 055: silinen asıl kaydın (<paramref name="canonicalId"/>) bekleyen kopyalarını (<see cref="PendingCopiesOf"/>) silme
+    /// kararının kuralıyla boşaltır: kişisel alanlar (<see cref="ScrubAssignments"/>, <c>PurgedAt</c> ilk tarih korunur) ve ayar
+    /// açıkken etiket metni (<see cref="ScrubPurgedCopyLabelText"/>). Kopyanın yazımına mezar taşı yazılmaz. Çağıranın kilitli
+    /// (<see cref="SyncApplyScope"/>) işleminde: <see cref="RecordPurge(string, string, long, out bool, out int, string)"/> ve
+    /// senkron deposunun, silme kararı daha önce inmiş (yerelde açılmamış) asıl kayda bağladığı kopya (bütün dal düzeltmesi
+    /// madde 31).
+    /// </summary>
+    /// <returns>Bu çağrıyla boşalan satır sayısı (zaten silinmiş kopya sayılmaz) ve metni boşalan etiket sayısı.</returns>
+    internal static (int Rows, int Labels) ScrubPendingCopiesOf(IDbConnection conn, IDbTransaction tx, string canonicalId,
+        long purgedAtUnix)
+    {
+        var copies = PendingCopiesOf(conn, tx, canonicalId);
+        if (copies.Count == 0) return (0, 0);
+        var rows = conn.Execute(
+            "UPDATE Customer SET " + ScrubAssignments + @",
+                  PurgedAt        = COALESCE(PurgedAt, @purgedAtUnix)
+              WHERE Id IN @copies AND PurgedAt IS NULL",
+            new { copies, purgedAtUnix }, tx);
+        return (rows, ScrubPurgedCopyLabelText(conn, tx, copies));
     }
 
     /// <summary>
