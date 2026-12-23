@@ -16,7 +16,8 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// <summary>
 /// Kimlik kuralının sorguları gerçek SQL Server'da (spec 2026-12-22 §7, §20 "kimlik kuralının takma ad okuması"; plan Görev
 /// 14): liste sayfası takma adı kiracının bütün lisansları için tek sorguda okur (satır ya da lisans başına sorgu yok);
-/// hedeflerin projeksiyonu yalnız takma ad çıkınca okunur. Okumalar <see cref="ReadQueryHook"/>'la sayılır: kancanın koşulu
+/// hedeflerin projeksiyonu yalnız takma ad çıkınca okunur. Siparişli tek hesaplı kart da takma adı tek sorguda okur: kart
+/// alanı ve kural aynı okumayı paylaşır. Okumalar <see cref="ReadQueryHook"/>'la sayılır: kancanın koşulu
 /// her okuma komutunda sorulur, metni kaydeder ve hiç tutmaz, yani gövde hiç koşmaz. Davranışın ayrıntısı
 /// <see cref="PanelUsernameIdentityTests"/>'te. Testler kapatma anahtarı kapalıyken koşar; kimlikler ve adlar üretilir.
 /// </summary>
@@ -75,6 +76,27 @@ public sealed class PanelUsernameIdentityRelationalTests : IAsyncLifetime
         }
     }
 
+    /// <summary>
+    /// Siparişli tek hesaplı kart (bütün dal düzeltmesi madde 40): takma ad tablosuna tek sorgu gider. Kartın
+    /// <c>usernameFix</c> alanı ve kimlik kuralı aynı okumayı paylaşır (kaldırılmışlar dahil okunur, alan yalnız etkinleri
+    /// gösterir). Kart R'nin kimliğini gösterir.
+    /// </summary>
+    [Fact]
+    public async Task Siparisli_tek_hesapli_kart_takma_adi_tek_sorguda_okur()
+    {
+        var kit = await CreateAsync(_factory);
+        var pair = await MovedPairAsync(kit);
+        await kit.AliasAsync(pair.Wrong, pair.Real.Id);
+
+        var (raw, reads) = await CountedAsync(kit, $"/api/panel/customers/{Hex(pair.Real)}");
+
+        reads.Count(IsAliasRead).Should().Be(1, "kart alanı ve kimlik kuralı takma adları tek okumada paylaşır");
+        var card = JsonSerializer.Deserialize<JsonElement>(raw, Web);
+        (card.GetProperty("username").GetString(), card.GetProperty("displayName").GetString())
+            .Should().Be((pair.Real.Username, pair.Real.FullName), "kural kartta uygulanır");
+        card.GetProperty("usernameFix").GetProperty("aliases").GetArrayLength().Should().Be(1, "etkin takma ad kartta");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private sealed record Pair(UsernameFixTestKit Kit, WpfCustomerProjection Real, WpfCustomerProjection Wrong);
@@ -101,6 +123,17 @@ public sealed class PanelUsernameIdentityRelationalTests : IAsyncLifetime
     /// komutlarının sayısı.</summary>
     private async Task<Counted> CountedListAsync(UsernameFixTestKit kit)
     {
+        var (raw, texts) = await CountedAsync(kit, "/api/panel/customers");
+        var rows = JsonSerializer.Deserialize<JsonElement>(raw, Web).GetProperty("customers").EnumerateArray()
+            .ToDictionary(
+                c => c.GetProperty("id").GetString()!,
+                c => (c.GetProperty("username").GetString(), c.GetProperty("displayName").GetString()));
+        return new Counted(rows, texts.Count(IsAliasRead), texts.Count);
+    }
+
+    /// <summary>Bir panel isteğinin ham gövdesi (200 olmalı) ve isteğin bütün okuma komutlarının metni.</summary>
+    private async Task<(string Raw, IReadOnlyList<string> Reads)> CountedAsync(UsernameFixTestKit kit, string path)
+    {
         var reads = new ConcurrentQueue<string>();
         _factory.Queries.Arm(
             when: text =>
@@ -112,7 +145,7 @@ public sealed class PanelUsernameIdentityRelationalTests : IAsyncLifetime
         string raw;
         try
         {
-            using var resp = await kit.Sales.Client.GetAsync("/api/panel/customers");
+            using var resp = await kit.Sales.Client.GetAsync(path);
             raw = await resp.Content.ReadAsStringAsync();
             resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
         }
@@ -120,14 +153,9 @@ public sealed class PanelUsernameIdentityRelationalTests : IAsyncLifetime
         {
             _factory.Queries.Disarm();
         }
-
-        var rows = JsonSerializer.Deserialize<JsonElement>(raw, Web).GetProperty("customers").EnumerateArray()
-            .ToDictionary(
-                c => c.GetProperty("id").GetString()!,
-                c => (c.GetProperty("username").GetString(), c.GetProperty("displayName").GetString()));
-        var texts = reads.ToList();
-        return new Counted(rows,
-            texts.Count(t => t.Contains("[CustomerUsernameAliases]", StringComparison.Ordinal)),
-            texts.Count);
+        return (raw, reads.ToList());
     }
+
+    /// <summary>Okuma komutu takma ad tablosuna mı gidiyor.</summary>
+    private static bool IsAliasRead(string text) => text.Contains("[CustomerUsernameAliases]", StringComparison.Ordinal);
 }

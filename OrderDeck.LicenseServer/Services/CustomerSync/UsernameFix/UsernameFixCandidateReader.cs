@@ -21,7 +21,9 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 /// olarak içermesidir (<see cref="string.Contains(string)"/>; SQL'de jokerler harf olarak aranır, harf büyüklüğü kolonun
 /// harmanına göre önemsizdir); Türkçe büyük <c>İ</c> için kimlik anahtarı terimin anahtarını
 /// (<see cref="WpfCustomerProjection.IdentityKeyOf"/>) içerir. Telefon tam eşleşir: terim <see cref="PhoneNormalizer.TryNormalize"/>
-/// ile normalize edilip projeksiyondaki telefona eşitlenir (<c>ReturnQueries.SearchCustomersAsync</c> deseni).</para>
+/// ile normalize edilip projeksiyondaki telefona eşitlenir (<c>ReturnQueries.SearchCustomersAsync</c> deseni). Süslü yazılı
+/// adlar (ek düzlemin harfleri; <see cref="SearchableLength"/>) adla bulunmaz: hesap kullanıcı adıyla ya da telefonla
+/// bulunur.</para>
 ///
 /// <para><b>Bilinen sınır:</b> Türkçe <c>İ</c>/<c>ı</c> katlaması yalnız kullanıcı adındadır (kimlik anahtarı). Ad soyad ve
 /// görünen ad kolonun harmanında karşılaştırılır (sunucunun varsayılanı <c>SQL_Latin1_General_CP1_CI_AS</c>); orada <c>İ</c>
@@ -35,9 +37,11 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 /// bütün eşleşmeler üzerinden kurulur, sınır ondan sonra uygulanır.</para>
 ///
 /// <para><b>Sayılar</b> adayın asıl kaydı ve kopyaları (<see cref="CustomerIdResolver.CopiesOfAsync"/>, zincir dahil)
-/// üzerindendir: sipariş sayısı bütün sipariş satırlarıdır (önizleme sütununun <c>orderCount</c>'u gibi, iptal edilmişler
-/// dahil), son sipariş en yeni <c>AddedAt</c>'tir. Id listeleri <see cref="LoadChunk"/>'lık parçalarla okunur (SQL Server
-/// parametre sınırı). Telefon yalnız son 2 haneyle (<see cref="PiiMasker.PhoneLast2"/>) gelir.</para>
+/// üzerindendir ve kartın satış tanımıyla sayılır (spec §16-1): basılmış, iptal edilmemiş, kargo ücreti ve onaysız yedek
+/// olmayan sipariş satırları (<see cref="PanelCustomersController"/> kartının sipariş sayısı ve listenin son siparişi de
+/// bunlardır). Sipariş sayısı bu satırların sayısı, son sipariş en yenisinin <c>AddedAt</c>'idir: aynı hesap aramada ve kartta
+/// aynı sayıyla görünür. Id listeleri <see cref="LoadChunk"/>'lık parçalarla okunur (SQL Server parametre sınırı). Telefon
+/// yalnız son 2 haneyle (<see cref="PiiMasker.PhoneLast2"/>) gelir.</para>
 /// </summary>
 public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixSubjectReader subjects)
 {
@@ -56,7 +60,7 @@ public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixS
         Guid Id, Guid LicenseId, Guid? MergedIntoId, DateTimeOffset? PurgedAt, bool CreatedByShopper, string Platform,
         string Username, string? DisplayName, string? FullName, string? GroupId, string? Phone);
 
-    /// <summary>Adayın asıl kaydı ve kopyaları üzerinden sipariş sayısı ve son siparişin anı.</summary>
+    /// <summary>Adayın asıl kaydı ve kopyaları üzerinden, kartın satış tanımıyla, sipariş sayısı ve son siparişin anı.</summary>
     private readonly record struct OrderStats(int Count, DateTimeOffset? LastOrderAt);
 
     /// <summary>T'nin gerçek hesap adayları; T bu kiracının değilse ya da projeksiyonu yoksa null (uçta 404).</summary>
@@ -106,13 +110,14 @@ public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixS
     }
 
     /// <summary>
-    /// Terimin aranabilir karakter sayısı, kod noktası olarak: harf, rakam, <c>_</c> ve <c>.</c>. Emoji ya da sıfır genişlikli
-    /// birleştirici gibi karakterlerin kolonların varsayılan SQL harmanında ağırlığı yoktur: <c>LIKE</c> onları yok sayar ve
-    /// yalnız onlardan oluşan terim lisansın o platformdaki bütün satırlarına uyardı. <see cref="MinQueryLength"/> bu sayıya
-    /// uygulanır.
+    /// Terimin aranabilir karakter sayısı, kod noktası olarak: Temel Çok Dilli Düzlem'deki (BMP) harf ve rakamlar, <c>_</c> ve
+    /// <c>.</c>. Emoji, sıfır genişlikli birleştirici ve ek düzlemin süslü yazı harfleri (Mathematical Alphanumeric bloğu, ör.
+    /// U+1D4D0; Unicode'da harf ya da rakam sayılsalar da) kolonların varsayılan SQL harmanında ağırlık taşımaz: <c>LIKE</c>
+    /// onları yok sayar; yalnız onlardan oluşan terim lisansın o platformdaki bütün satırlarına, bir harfle gelen terim o harfi
+    /// içeren her satıra uyardı. <see cref="MinQueryLength"/> bu sayıya uygulanır.
     /// </summary>
     private static int SearchableLength(string term) =>
-        term.EnumerateRunes().Count(r => Rune.IsLetterOrDigit(r) || r.Value == '_' || r.Value == '.');
+        term.EnumerateRunes().Count(r => r.IsBmp && (Rune.IsLetterOrDigit(r) || r.Value == '_' || r.Value == '.'));
 
     /// <summary>Kapsam (S1): T'nin lisansı ve platformu (harf duyarsız, kimlik indeksinin harmanı gibi), asıl kayıt, silinmemiş,
     /// uygulamadan açılmamış, T değil.</summary>
@@ -144,7 +149,8 @@ public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixS
     }
 
     /// <summary>
-    /// Adayların sipariş sayısı ve son siparişi, asıl kayıt ve kopyaları üzerinden. Kopyalar zincirle bulunur
+    /// Adayların sipariş sayısı ve son siparişi, asıl kayıt ve kopyaları üzerinden, kartın satış tanımıyla (basılmış, iptal
+    /// edilmemiş, kargo ücreti ve onaysız yedek olmayan; <c>PanelCustomersController.Get</c>'in sayımı). Kopyalar zincirle bulunur
     /// (<see cref="CustomerIdResolver.CopiesOfAsync"/>) ve yine onunla adayına bağlanır
     /// (<see cref="CustomerIdResolver.CanonicalOfAsync(Guid, IEnumerable{Guid}, CancellationToken)"/>): zincir kuralı tek yerde
     /// kalır. Siparişin müşteri anahtarı "N" hex'tir; harf büyüklüğü SQL harmanında olduğu gibi önemsizdir (Guid ayrıştırması).
@@ -170,7 +176,8 @@ public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixS
         {
             var keys = chunk.ToList();
             var rows = await db.Orders.AsNoTracking()
-                .Where(o => o.LicenseId == licenseId && keys.Contains(o.CustomerId))
+                .Where(o => o.LicenseId == licenseId && keys.Contains(o.CustomerId)
+                    && o.PrintedAt != null && o.CancelledAt == null && !o.IsShippingFee && !o.IsTentativeBackup)
                 .GroupBy(o => o.CustomerId)
                 .Select(g => new { CustomerId = g.Key, Count = g.Count(), LastAt = g.Max(o => o.AddedAt) })
                 .ToListAsync(ct);

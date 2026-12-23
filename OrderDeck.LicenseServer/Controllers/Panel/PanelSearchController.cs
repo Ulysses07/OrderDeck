@@ -2,6 +2,7 @@ using System.Security.Claims;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Returns;
 using Microsoft.AspNetCore.Authorization;
@@ -35,8 +36,11 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///
 /// <para><b>Kimlik kuralı (spec 2026-12-22 §7; plan Görev 14).</b> Müşteri isabetinin kimliği isabetin en yeni siparişinden
 /// okunur; o sipariş müşterinin asıl kaydına hedeflenen bir takma adın yazımını taşıyorsa (düzeltmenin R'ye taşıdığı T
-/// siparişi) kimlik asıl kaydınkidir (<see cref="UsernameIdentityRule"/>; istek başına tek takma ad sorgusu). Eski yazımla
-/// arama taşınan siparişten R'yi bulur ve R'yi gösterir (spec §4, yan etki). Sipariş isabeti tarihî adını korur.</para>
+/// siparişi) kimlik asıl kaydınkidir (<see cref="UsernameIdentityRule"/>; istek başına tek takma ad sorgusu). Tanıtıcı o zaman
+/// liste ve kartın kuralıyla hesaplanır (<see cref="CustomerIdentity.HandleOf"/>, girdileri asıl kaydın görünen adı ve ad
+/// soyadı; <see cref="UsernameIdentityMap.CanonicalNamesOf"/>): YouTube kanal kimlikli R üç ekranda aynı <c>@handle</c>'la
+/// görünür. Eski yazımla arama taşınan siparişten R'yi bulur ve R'yi gösterir (spec §4, yan etki). Sipariş isabeti tarihî
+/// adını korur.</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/search")]
@@ -115,7 +119,8 @@ public sealed class PanelSearchController : ControllerBase
         // tarafı translation in-memory'de aynı semantik).
         // Müşteri koşulu iade aramasıyla ortak (ReturnQueries.MatchCustomer); lisans süzgeci burada.
         // Tanıtıcı sorguda hesaplanmaz (GroupBy içinden çıkan satırlar): okunur, kural bellekte uygulanır. Kimlik
-        // kuralı (sınıf özeti) da bellekte, isabetin müşteri kimliğiyle; tanıtıcı kuralın sonucundan.
+        // kuralı (sınıf özeti) da bellekte, isabetin müşteri kimliğiyle; tanıtıcı kuralın sonucundan: kural uygulandıysa
+        // liste ve kartın kuralıyla, asıl kaydın görünen adı ve ad soyadından.
         var customerHits = await _db.Orders
             .Where(o => licenseIds.Contains(o.LicenseId))
             .Where(ReturnQueries.MatchCustomer(term))
@@ -135,12 +140,15 @@ public sealed class PanelSearchController : ControllerBase
             {
                 var (platform, username, displayName) =
                     identityRule.Resolve(c.CustomerId, c.Platform, c.Username, c.DisplayName);
+                var handle = identityRule.CanonicalNamesOf(c.CustomerId, c.Platform, c.Username) is { } canonical
+                    ? CustomerIdentity.HandleOf(platform, username, displayName, canonical.DisplayName, canonical.FullName)
+                    : CustomerHandle.For(platform, username, displayName);
                 return c with
                 {
                     Username = username,
                     DisplayName = displayName,
                     Platform = platform,
-                    Handle = CustomerHandle.For(platform, username, displayName),
+                    Handle = handle,
                 };
             })
             .ToList();

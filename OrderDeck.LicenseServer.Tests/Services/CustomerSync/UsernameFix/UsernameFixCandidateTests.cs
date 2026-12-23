@@ -189,9 +189,10 @@ public sealed class UsernameFixCandidateTests : IClassFixture<UsernameFixCandida
 
     /// <summary>
     /// Sipariş sayısı ve son sipariş adayın asıl kaydı ve kopyaları üzerindendir (spec §16-1): kopyanın ve kopyanın kopyasının
-    /// siparişleri asıl kaydın satırına girer, en son siparişin anı kopyadan gelse de. Sayı bütün sipariş satırlarıdır, iptal
-    /// edilmiş dahil (önizleme sütununun <c>orderCount</c>'u gibi). Kopyalar ayrı satır olmaz; siparişsiz adayda sayı 0, son
-    /// sipariş null.
+    /// siparişleri asıl kaydın satırına girer, en son siparişin anı kopyadan gelse de. İkisi de kartın satış tanımıyla sayılır
+    /// (spec §16-1; bütün dal düzeltmesi madde 43): basılmamış, iptal edilmiş, kargo ücreti ve onaysız yedek satırları ne
+    /// sayıya ne son siparişe girer, daha yeni olsalar da; aynı hesap kartta aynı sayıyla görünür. Kopyalar ayrı satır olmaz;
+    /// siparişsiz adayda ve yalnız satış dışı satırları olan adayda sayı 0, son sipariş null.
     /// </summary>
     [Fact]
     public async Task Siparis_sayisi_kopyalarin_siparislerini_icerir()
@@ -203,18 +204,40 @@ public sealed class UsernameFixCandidateTests : IClassFixture<UsernameFixCandida
         var copy = await kit.RowAsync($"ornek_eski{stem}", shape: r => r.MergedIntoId = real.Id);
         var older = await kit.RowAsync($"ornek_daha_eski{stem}", shape: r => r.MergedIntoId = copy.Id);
         var orderless = await kit.RowAsync($"ornek.hesap{stem}");
+        var unsold = await kit.RowAsync($"ornek.satissiz{stem}");
         var session = await kit.SessionAsync();
         var at = new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero);
         await kit.OrderAsync(real, session, o => o.AddedAt = at);
-        await kit.OrderAsync(real, session, o => (o.AddedAt, o.CancelledAt) = (at.AddDays(1), at.AddDays(2)));
         await kit.OrderAsync(older, session, o => o.AddedAt = at.AddDays(2));
         await kit.OrderAsync(copy, session, o => o.AddedAt = at.AddDays(3));
+        // Kartın satış sayısına girmeyen satırlar, hepsi daha yeni: asıl kayıtta, kopyada ve yalnız bunları taşıyan adayda.
+        Action<Order>[] notSales =
+        [
+            o => o.CancelledAt = at.AddDays(9),
+            o => o.IsShippingFee = true,
+            o => o.IsTentativeBackup = true,
+            o => o.PrintedAt = null,
+        ];
+        foreach (var (notSale, addedAt) in notSales.Select((shape, i) => (shape, at.AddDays(4 + i))))
+            foreach (var row in new[] { real, copy, unsold })
+                await kit.OrderAsync(row, session, o =>
+                {
+                    o.AddedAt = addedAt;
+                    notSale(o);
+                });
 
         var items = (await kit.CandidatesAsync(wrong.Id, stem))!.Items;
 
+        var orderlessOnes = new[] { orderless, unsold }
+            .OrderBy(r => Hex(r), StringComparer.Ordinal)
+            .Select(r => (Hex(r), 0, (DateTimeOffset?)null));
         items.Select(i => (i.CustomerId, i.OrderCount, i.LastOrderAt)).Should().Equal(
-            new[] { (Hex(real), 4, (DateTimeOffset?)at.AddDays(3)), (Hex(orderless), 0, (DateTimeOffset?)null) },
-            "kopyaların siparişleri asıl kayda sayılır; kopyalar ayrı satır değildir");
+            new[] { (Hex(real), 3, (DateTimeOffset?)at.AddDays(3)) }.Concat(orderlessOnes),
+            "kopyaların satışları asıl kayda sayılır, satış dışı satırlar sayılmaz; kopyalar ayrı satır değildir");
+        using var card = await kit.Sales.Client.GetAsync($"/api/panel/customers/{Hex(real)}");
+        var raw = await card.Content.ReadAsStringAsync();
+        card.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        Json(raw).GetProperty("orderCount").GetInt32().Should().Be(3, "aynı hesap kartta aynı sayıyla görünür");
     }
 
     /// <summary>

@@ -20,9 +20,9 @@ public sealed record UsernameFixCandidatesDto(IReadOnlyList<UsernameFixCandidate
 /// <param name="Handle">Gösterilecek tanıtıcı (<see cref="CustomerIdentity.HandleOf"/>); kullanıcı adı boş hesapta null.</param>
 /// <param name="DisplayName">Görünen ad: ad soyad, boşsa platform takma adı (kartın kuralı); kanal kimliği biçimindeki ad
 /// gösterilmez (<see cref="Domain.CustomerHandle.ReadableName"/>); yoksa null.</param>
-/// <param name="OrderCount">Bütün sipariş satırları, iptal edilmişler dahil (önizleme sütununun
-/// <see cref="UsernameFixSideDto.OrderCount"/>'u gibi).</param>
-/// <param name="LastOrderAt">En son siparişin eklenme anı; siparişsiz hesapta null.</param>
+/// <param name="OrderCount">Kartın satış tanımıyla sipariş sayısı (spec §16-1): basılmış, iptal edilmemiş, kargo ücreti ve
+/// onaysız yedek olmayan satırlar; aynı hesap kartta aynı sayıyla görünür.</param>
+/// <param name="LastOrderAt">Bu satırların en yenisinin eklenme anı; böyle satırı olmayan hesapta null.</param>
 /// <param name="PhoneMasked">Telefonun son 2 hanesi (<c>"*** ** 12"</c>); telefonsuz hesapta null.</param>
 /// <param name="SameGroup">Aday T'nin grubunun üyesi (aynı kişinin öbür hesabı): panel bunları hızlı seçim olarak üstte
 /// gösterir.</param>

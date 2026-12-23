@@ -42,9 +42,10 @@ public sealed class UsernameFixCandidateRelationalTests : IAsyncLifetime
     /// <c>ornek%</c> hiçbirini bulmaz, <c>[o]rnek_h</c> de (jokerde <c>[o]</c> bir harf sınıfıdır ve <c>ornek_hesap</c>'a
     /// uyardı). Nokta da harftir. Baştaki <c>@</c> önemsizdir; harf büyüklüğü önemsizdir (kullanıcı adının harmanı ve kimlik
     /// anahtarı); Türkçe büyük <c>İ</c> kimlik anahtarında <c>i</c>'dir. En kısa terim iki aranabilir karakterdir (harf, rakam,
-    /// <c>_</c>, <c>.</c>): dört adın hepsinde geçen <c>o</c> boş listedir, <c>or</c> dördünü bulur. Emoji ve sıfır genişlikli
-    /// birleştirici sayılmaz: harmanda ağırlıkları yoktur, yalnız onlardan oluşan terim her satıra uyardı. T
-    /// (<c>ornekhesap</c>) hiçbir zaman dönmez.
+    /// <c>_</c>, <c>.</c>): dört adın hepsinde geçen <c>o</c> boş listedir, <c>or</c> dördünü bulur. Emoji, sıfır genişlikli
+    /// birleştirici ve ek düzlemin süslü yazı harfleri (U+1D4D0 gibi, Unicode'da harf sayılsalar da) sayılmaz: harmanda
+    /// ağırlıkları yoktur, yalnız onlardan oluşan terim her satıra, bir harfle birlikte gelen terim o harfi içeren her satıra
+    /// uyardı. T (<c>ornekhesap</c>) hiçbir zaman dönmez.
     /// </summary>
     [Theory]
     [InlineData("ornek_h", new[] { "ornek_hesap" })]
@@ -59,6 +60,8 @@ public sealed class UsernameFixCandidateRelationalTests : IAsyncLifetime
     [InlineData("or", new[] { "ornek_hesap", "ornek.hesap2", "ornekhesap2", "ilikornek" })]
     [InlineData("\U0001F338", new string[] { })]
     [InlineData("\u200D\u200D", new string[] { })]
+    [InlineData("\U0001D4D0\U0001D502", new string[] { })]
+    [InlineData("a\U0001D4D0", new string[] { })]
     public async Task Ozel_karakter_joker_degildir_harf_farki_onemsizdir(string q, string[] expected)
     {
         var wrong = await _kit.RowAsync("ornekhesap", NewPhone());
