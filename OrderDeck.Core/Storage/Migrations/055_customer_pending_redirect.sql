@@ -7,14 +7,17 @@
 -- asıl kaydın kimlikle eşleyen KVKK silme kararı ona ulaşmaz. Akış her satırın yalnız son hâlini verdiği için, asıl kaydın son
 -- hâli yönlendirmeden sonraysa sunucunun yazım sırası bunu kapatmaz.
 --
--- Bu tablo yönlendirmeyi saklar. Asıl kayıt sunucu Id'siyle yerelde açılınca (akıştan ekleme, kimlik sahibi taşıma, satış
--- akışının müşteri taslağı, silinmiş asıl kaydın kopyası için açılması) bekleyen yönlendirme AYNI işlemde olağan yolla
--- (RekeyCore) uygulanır ve satır silinir. Asıl kaydın silme kararı bekleyen kopyayı da boşaltır (CustomerRepository.RecordPurge).
+-- Bu tablo yönlendirmeyi kopya taşınana kadar saklar: asıl kayıt yerelde yokken, ya da yerelde ama kopya o an taşınamıyorken
+-- (gönderilmemiş ya da ödeme akışında; taşımayı gönderimin yanıtı yapar). Asıl kayıt sunucu Id'siyle yerelde açılınca (akıştan
+-- ekleme, kimlik sahibi taşıma, silinmiş asıl kaydın kopyası için açılması) bekleyen yönlendirme aynı işlemde olağan yolla
+-- (RekeyCore) uygulanır ve satır silinir; kopya o an da gönderilmemiş ya da ödeme akışındaysa satır kalır, taşımayı gönderimin
+-- yanıtı yapar. Satış akışının müşteri taslağı gönderim filigranını bilmez: silinmemiş kopyayı yeniden gönderime koyar (yanıt
+-- taşır), silinmişi hemen taşır. Asıl kaydın silme kararı bekleyen kopyayı da boşaltır (CustomerRepository.RecordPurge).
 --
 -- Yalnız yerel: sunucuya gitmez, hiçbir tetikleyici okumaz ya da yazmaz; Customer tetikleyicileri (045) değişmez. FromId yerel
 -- bir Customer.Id'dir ama yabancı anahtar YOK: taşıma listesine (CustomerSyncRepository.CustomerReferenceTables) girmez, satırı
--- uygulayan yol siler. ToId yerelde yok (beklenen asıl kayıt). Yalnız yerleşik SQL: önceki sürüme dönüşte tablo okunmaz,
--- zararsızdır.
+-- kopyayı taşıyan yol siler. ToId sunucunun asıl kayıt Id'si: yerelde henüz yok ya da var ama kopya taşınamadı. Yalnız yerleşik
+-- SQL: önceki sürüme dönüşte tablo okunmaz, zararsızdır.
 
 CREATE TABLE CustomerPendingRedirect (
     FromId TEXT    NOT NULL PRIMARY KEY,

@@ -471,16 +471,21 @@ public sealed class CustomerChangesPullService
     /// <para>Göç 055 (yazım düzeltmesi spec 2026-12-22 §9 son paragraf): karar asıl kaydın Id'siyle de verilir, yerelde
     /// onu bekleyen kopyaları (farklı anahtarlı, ad eşlemesinin bulmadığı) aynı kuralla boşaltır. Sonra kopyalar silinmiş
     /// asıl kayda taşınır (<see cref="CustomerSyncRepository.ApplyPurgedCanonical"/>) — yalnız öğenin kendi sırasında
-    /// (<paramref name="pushWatermark"/> dolu); takılan akışın ilerisindeki erken silmede yalnız karar.</para></summary>
+    /// (<paramref name="pushWatermark"/> dolu); takılan akışın ilerisindeki erken silmede yalnız karar. Bir kopya ödeme
+    /// akışındaysa (U13) <see cref="FeedApplyResult.Busy"/>: akış öğede kalır, sonraki turda yeniden — silinmiş kopya
+    /// gönderilmediği için taşımayı başka yol yapmazdı; kararın tekrarı zararsız (T19W inceleme K3).</para></summary>
     private FeedApplyResult ApplyPurge(WpfCustomerChangeItem item, DateTimeOffset purgedAt, long? pushWatermark, long now)
     {
         var id = item.Id.ToString("N");
         var at = purgedAt.ToUnixTimeSeconds();
         _customers.RecordPurge(item.Platform, item.Username, at, out var changed, out var labelTexts, customerId: id);
         _labelTextsScrubbedThisRound += labelTexts;
-        if (pushWatermark is { } watermark
-            && _sync.ApplyPurgedCanonical(id, item.Platform, item.Username, at, watermark, now) > 0)
-            changed = true;
+        if (pushWatermark is { } watermark)
+            switch (_sync.ApplyPurgedCanonical(id, item.Platform, item.Username, at, watermark, now))
+            {
+                case FeedApplyResult.Busy: return FeedApplyResult.Busy;
+                case FeedApplyResult.Rekeyed: changed = true; break;
+            }
         return changed ? FeedApplyResult.Purged : FeedApplyResult.Unchanged;
     }
 

@@ -334,9 +334,11 @@ public sealed class WpfCustomerProjectionSyncService
     /// <summary>
     /// Sunucu bu Id'yi bir asıl kaydın KOPYASI olarak bağladı (S6/S7). Asıl kayıt yerelde
     /// varsa yerel satır ona taşınır; yoksa (TargetMissing) yapılacak şey yok — akış asıl
-    /// kaydı indirdiğinde bu satır kimlik sahibi olarak bulunup taşınır (U4). Ödeme akışındaki
-    /// müşteri taşınmaz (U13): depo kaynağı kararla aynı işlemde yeniden gönderime koyar, sonraki
-    /// turun yanıtı yönlendirmeyi yeniden getirir.
+    /// kaydı indirdiğinde taşınır: aynı anahtarlı kopya kimlik sahibi olarak (U4), farklı
+    /// anahtarlı kopya (yazım düzeltmesi, "@" ikizi) akıştaki kendi yönlendirmesinin bekleyen
+    /// satırıyla (göç 055, <see cref="CustomerSyncRepository.RekeyToLocal"/>). Ödeme akışındaki
+    /// müşteri taşınmaz (U13): depo kaynağı kararla aynı işlemde yeniden gönderime koyar ve
+    /// yönlendirmeyi bekletir, sonraki turun yanıtı yönlendirmeyi yeniden getirir.
     /// <para><b>Taşıma fırlatırsa</b> iki ayrı yol: kilit çekişmesi (SQLITE_BUSY/LOCKED — başka bir
     /// yazım yazma kilidini bütçeden uzun tuttu) geçicidir: kalan yönlendirmeler denenmez,
     /// <c>LockContention</c> döner ve çağıran turu imleci İLERLETMEDEN bitirir — parti sonraki
@@ -361,7 +363,7 @@ public sealed class WpfCustomerProjectionSyncService
                 switch (_sync.RekeyToLocal(r.Id.ToString("N"), r.CanonicalId.ToString("N"), pushedThroughSeq, now))
                 {
                     case RekeyResult.Rekeyed: rekeyed++; break;
-                    case RekeyResult.TargetMissing: waiting++; break;  // U4: asıl kayıt akışla gelince taşınır
+                    case RekeyResult.TargetMissing: waiting++; break;  // asıl kayıt akışla gelince taşınır (U4; farklı anahtarda bekleyen satır, göç 055)
                     case RekeyResult.Busy: waiting++; break;           // U13: ödeme akışı sürüyor; depo aynı işlemde yeniden kuyruğa koydu
                     case RekeyResult.Deferred: waiting++; break;       // kopya partiden sonra değişti; sonraki gönderim götürür
                     case RekeyResult.SourceMissing: break;             // yerelde yok (zaten taşınmış) — yapılacak şey yok

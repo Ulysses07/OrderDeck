@@ -1931,8 +1931,7 @@ public sealed class CustomerRepository
                 new { copies, purgedAtUnix }, tx);
             newlyScrubbed += copyScrubbed;
             scrubbed += copyScrubbed;
-            labels += conn.Execute(ScrubPurgedCopyLabelTextSql, new { copies }, tx);
-            conn.Execute(ScrubPurgedCopyAttemptTextSql, new { copies }, tx);
+            labels += ScrubPurgedCopyLabelText(conn, tx, copies);
         }
 
         scope.Commit();
@@ -1950,7 +1949,7 @@ public sealed class CustomerRepository
     /// (BEGIN IMMEDIATE — okuma ile yazma arasına başka yazıcı giremez). 0 iken (yerel varsayılan) hiçbir satır
     /// eşleşmez: etiketlere dokunulmaz.</para>
     ///
-    /// <para><b>Kilit altında, gönderilmez:</b> <see cref="RecordPurge(string, string, long, out bool, out int)"/>'un
+    /// <para><b>Kilit altında, gönderilmez:</b> <see cref="RecordPurge(string, string, long, out bool, out int, string)"/>'un
     /// <see cref="SyncApplyScope"/>'unda koşar — devredilmiş (<c>Authority = 'server'</c>) oturumun etiketinde
     /// <c>TR_Label_ServerAuthority_U</c> ABORT etmez. <c>DisplayName</c> ve <c>MessageText</c> kuyruğa alma
     /// tetikleyicisinin listesinde değil; <c>SyncedAt</c>, <c>StockSyncedAt</c>, <c>Revision</c> ve
@@ -1992,6 +1991,21 @@ public sealed class CustomerRepository
          WHERE Key IN (SELECT 'push-attempt:' || Id FROM Label WHERE {PurgedCopyLabelFilter})
            AND (json_extract(Value, '$.DisplayName') IS NOT NULL OR json_extract(Value, '$.MessageText') <> '')
         """;
+
+    /// <summary>
+    /// Silinen kişinin Id ile bilinen satırlarının (<paramref name="copies"/>) etiket metni ve belirsiz gönderim metni, silme
+    /// kararının kuralıyla (<see cref="PurgedCopyLabelFilter"/>: yalnız <c>ScrubOrderText = 1</c> iken). Çağıranın kilitli
+    /// (<see cref="SyncApplyScope"/>) işleminde: <see cref="RecordPurge(string, string, long, out bool, out int, string)"/>'ün
+    /// bekleyen kopyaları ve senkron deposunun silinmiş asıl kayda taşıdığı kopya (T19W inceleme K1: kopya kararın inişinde ona
+    /// bağlı değildi — satış akışı var olan etiketin metnini yazmadığı için taşımada boşalmasa hiç boşalmazdı).
+    /// </summary>
+    /// <returns>Metni boşaltılan etiket sayısı.</returns>
+    internal static int ScrubPurgedCopyLabelText(IDbConnection conn, IDbTransaction tx, IReadOnlyCollection<string> copies)
+    {
+        var labels = conn.Execute(ScrubPurgedCopyLabelTextSql, new { copies }, tx);
+        conn.Execute(ScrubPurgedCopyAttemptTextSql, new { copies }, tx);
+        return labels;
+    }
 
     /// <summary>
     /// Göç 055: bekleyen yönlendirmesi <paramref name="canonicalId"/>'ye varan yerel satırlar. Her adım önce

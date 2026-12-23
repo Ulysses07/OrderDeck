@@ -186,7 +186,7 @@ public sealed class CustomerSyncRepository
             if (holders.Count == 0)
             {
                 InsertFromServer(conn, tx, c, firstSeenAt: nowUnix, lastSeenAt: nowUnix);
-                var moved = ApplyPending(conn, tx, c.Id, isBusy, pushWatermark, nowUnix);
+                var moved = ApplyPending(conn, tx, c.Id, isBusy, pushWatermark, nowUnix, out _);
                 scope.Commit();
                 return moved > 0 ? FeedApplyResult.Rekeyed : FeedApplyResult.Inserted;
             }
@@ -214,7 +214,7 @@ public sealed class CustomerSyncRepository
             foreach (var h in holders) RecordRedirect(conn, tx, h.Id, c.Id, nowUnix);
             // Sahipler taşındıktan SONRA: aynı anahtarlı kopyanın bekleyen satırı (kaynağı artık yok) sessizce silinir,
             // farklı anahtarlı kopya taşınır.
-            ApplyPending(conn, tx, c.Id, isBusy, pushWatermark, nowUnix);
+            ApplyPending(conn, tx, c.Id, isBusy, pushWatermark, nowUnix, out _);
             scope.Commit();
             return FeedApplyResult.Rekeyed;
         });
@@ -259,19 +259,25 @@ public sealed class CustomerSyncRepository
 
     /// <summary>
     /// Akıştaki kopya satırı <c>{Id → MergedIntoId}</c>. Hedef yönlendirme tablosundan güncel Id'ye
-    /// çözülür (U12).
+    /// çözülür (U12). Kopya bu işlemde taşınmıyorsa yönlendirme yerelde bekletilir (göç 055) ve satır kopya
+    /// taşınana kadar kalır: asıl kaydın arada inen silme kararı kopyayı ondan bulur
+    /// (<see cref="CustomerRepository.RecordPurge(string, string, long, out bool, out int, string)"/>; ad ve anahtar
+    /// eşlemesi farklı anahtarlı kopyayı bulmaz). Taşıyan yol satırı siler (<see cref="RekeyCore"/>).
     /// <list type="bullet">
-    /// <item>Yerel kopya gönderilmemişse ertelenir (gönderimi yönlendirmeyi zaten döndürür — S7).</item>
-    /// <item>Hedef yerelde yoksa yönlendirme yerelde bekletilir (göç 055) ve akış durmaz: asıl kayıt sunucu
-    /// Id'siyle hangi yoldan açılırsa açılsın (akıştan ekleme, kimlik sahibi taşıma, satış taslağı, silinmiş
-    /// asıl kaydın açılması) aynı işlemde uygulanır (<see cref="ApplyPending"/>). Kopyanın anahtarı asılınkiyle
-    /// aynıysa asıl kayıt yine kimlik sahibi yoluyla taşır (U4) ve bekleyen satır sessizce silinir; farklıysa
-    /// (yazım düzeltmesi, "@" ikizi) tek yol budur. Gönderilmemiş kopyada da bekletilir: gönderimin yanıtı
-    /// hedefi bulamazsa (<see cref="RekeyResult.TargetMissing"/>) karar kaybolmasın.</item>
+    /// <item>Yerel kopya gönderilmemişse ertelenir (gönderimi yönlendirmeyi zaten döndürür — S7); hedef yerelde
+    /// olsun olmasın bekletilir: gönderimin yanıtı hedefi bulamazsa (<see cref="RekeyResult.TargetMissing"/>)
+    /// karar kaybolmasın, bulursa taşır.</item>
+    /// <item>Hedef yerelde yoksa bekletilir ve akış durmaz. Asıl kayıt sunucu Id'siyle yerelde açılınca (akıştan
+    /// ekleme, kimlik sahibi taşıma, silinmiş asıl kaydın açılması) bekleyen yönlendirme aynı işlemde olağan yolla
+    /// uygulanır (<see cref="ApplyPending"/>); kopya o an da gönderilmemiş ya da ödeme akışındaysa satır kalır ve
+    /// taşımayı gönderimin yanıtı yapar. Satış akışının taslağı gönderim filigranını bilmez: silinmemiş kopyayı
+    /// yeniden gönderime koyar (yanıt taşır), silinmişi hemen taşır (<see cref="EnsureSalesDraft"/>). Kopyanın
+    /// anahtarı asılınkiyle aynıysa asıl kayıt yine kimlik sahibi yoluyla taşır (U4) ve bekleyen satır sessizce
+    /// silinir; farklıysa (yazım düzeltmesi, "@" ikizi) tek yol budur.</item>
     /// <item>Kopya yerelde yoksa ama başka bir yerel kopya onu bekliyorsa (zincir T → R, R → S; R hiç inmedi)
     /// bekleyenler yeni hedefe yönelir; o yerelde varsa hemen uygulanır.</item>
     /// <item>Kopya ya da hedef ödeme akışındaysa kopya kararla AYNI işlemde yeniden gönderime konur ve
-    /// ertelenir (U13) — akış durmaz.</item>
+    /// ertelenir (U13) — akış durmaz; yönlendirme bekletilir.</item>
     /// </list>
     /// </summary>
     public FeedApplyResult ApplyFeedRedirect(string aliasId, string targetId, long pushWatermark, long nowUnix)
@@ -287,7 +293,7 @@ public sealed class CustomerSyncRepository
                         new { aliasId, targetId }, tx) == 0)
                     return FeedApplyResult.Ignored;                       // Dispose: yazım yok
                 var moved = ReadResolved(conn, tx, targetId) is { } next
-                    ? ApplyPending(conn, tx, next.Id, isBusy, pushWatermark, nowUnix)
+                    ? ApplyPending(conn, tx, next.Id, isBusy, pushWatermark, nowUnix, out _)
                     : 0;
                 scope.Commit();
                 return moved > 0 ? FeedApplyResult.Rekeyed : FeedApplyResult.Ignored;
@@ -295,7 +301,8 @@ public sealed class CustomerSyncRepository
             var to = ReadResolved(conn, tx, targetId);
             if (from.SyncSeq > pushWatermark)
             {
-                if (to is null)
+                // Hedef yerelde kopyanın KENDİSİNE çözülüyorsa (aşağıda) bekletilecek bir taşıma yok.
+                if (to is null || to.Id != from.Id)
                 {
                     UpsertPending(conn, tx, from.Id, targetId, nowUnix);
                     scope.Commit();
@@ -313,6 +320,7 @@ public sealed class CustomerSyncRepository
             if (to.Id == from.Id) return FeedApplyResult.Ignored;
             if (isBusy(from.Id) || isBusy(to.Id))
             {
+                UpsertPending(conn, tx, from.Id, targetId, nowUnix);
                 RequeueInScope(scope, from.Id);
                 return FeedApplyResult.Deferred;
             }
@@ -330,6 +338,9 @@ public sealed class CustomerSyncRepository
     /// (göç 055, <see cref="ApplyFeedRedirect"/>).
     /// Ödeme akışındaysa <see cref="RekeyResult.Busy"/>: kaynak kararla AYNI işlemde yeniden
     /// gönderime konur, sonraki turun yanıtı yönlendirmeyi yeniden getirir (S7).
+    /// <para>Hedef yerelde ama kopya taşınamıyorsa (<see cref="RekeyResult.Busy"/>, <see cref="RekeyResult.Deferred"/>)
+    /// yönlendirme aynı işlemde bekletilir (göç 055): asıl kaydın sonraki yanıttan önce inen silme kararı kopyayı
+    /// bekleyen satırından bulur. Taşıyan yol satırı siler (<see cref="RekeyCore"/>).</para>
     /// </summary>
     /// <param name="pushedThroughSeq">Yanıtı gelen gönderim partisinin en büyük SyncSeq'i (M-7).
     /// Kaynağın SyncSeq'i bundan büyükse satır parti okunduktan SONRA değişti — yeni hâli sunucuya
@@ -346,11 +357,20 @@ public sealed class CustomerSyncRepository
             var tx = scope.Transaction;
             var from = ReadById(conn, tx, fromId);
             if (from is null) return RekeyResult.SourceMissing;
-            if (from.SyncSeq > pushedThroughSeq) return RekeyResult.Deferred;
             var to = ReadResolved(conn, tx, toId);
+            if (from.SyncSeq > pushedThroughSeq)
+            {
+                if (to is not null && to.Id != from.Id)
+                {
+                    UpsertPending(conn, tx, from.Id, toId, nowUnix);
+                    scope.Commit();
+                }
+                return RekeyResult.Deferred;
+            }
             if (to is null || to.Id == from.Id) return RekeyResult.TargetMissing;
             if (isBusy(from.Id) || isBusy(to.Id))
             {
+                UpsertPending(conn, tx, from.Id, toId, nowUnix);
                 RequeueInScope(scope, from.Id);
                 return RekeyResult.Busy;
             }
@@ -367,13 +387,17 @@ public sealed class CustomerSyncRepository
     /// onu bekleyen bir kopya varsa (farklı anahtarlı kopya, yönlendirmesi asıl kayıttan önce indi) asıl kayıt silinmiş,
     /// boşaltılmış satır olarak açılır (satış taslağının silinmiş taslak deseni, <see cref="EnsureSalesDraft"/>) ve bekleyen
     /// kopyalar aynı işlemde ona taşınır — asıl kayıt silinmeden önce inmiş olsaydı varılacak hâl. Asıl kayıt yerelde
-    /// zaten varsa (ödeme akışı yüzünden bekleyen kopya) yalnız bekleyenler uygulanır. Yerelde asıl kaydın kimlik sahibi
-    /// varsa satır açılmaz (o sahip silme kararıyla zaten boşaldı); hiçbir kopya taşınamıyorsa (meşgul) açılan satır geri
-    /// alınır.
+    /// zaten varsa (kopya yönlendirmesi indiğinde gönderilmemiş ya da ödeme akışındaydı) yalnız bekleyenler uygulanır.
+    /// Yerelde asıl kaydın kimlik sahibi varsa satır açılmaz (o sahip silme kararıyla zaten boşaldı); hiçbir kopya
+    /// taşınamıyorsa açılan satır geri alınır.
+    /// <para>Silinmiş kopya gönderilmez (C6): taşımayı gönderimin yanıtı yapamaz, yalnız bu yol yapar. Bu yüzden ödeme
+    /// akışındaki (U13) bir kopya yüzünden taşınamayan varsa sonuç <see cref="FeedApplyResult.Busy"/>: akış öğede kalır,
+    /// sonraki turda yeniden dener (kimlik sahibi yolunun sözleşmesi; kararın tekrarı zararsız).</para>
     /// </summary>
-    /// <returns>Taşınan kopya sayısı.</returns>
-    public int ApplyPurgedCanonical(string id, string platform, string username, long purgedAtUnix, long pushWatermark,
-        long nowUnix)
+    /// <returns><see cref="FeedApplyResult.Busy"/>: bir kopya ödeme akışında kaldı (taşınabilenler taşındı);
+    /// <see cref="FeedApplyResult.Rekeyed"/>: en az bir kopya taşındı; değilse <see cref="FeedApplyResult.Unchanged"/>.</returns>
+    public FeedApplyResult ApplyPurgedCanonical(string id, string platform, string username, long purgedAtUnix,
+        long pushWatermark, long nowUnix)
         => Locked(isBusy =>
         {
             using var scope = SyncApplyScope.Begin(_factory);
@@ -387,7 +411,7 @@ public sealed class CustomerSyncRepository
                     || !conn.ExecuteScalar<bool>("SELECT EXISTS(SELECT 1 FROM CustomerPendingRedirect WHERE ToId = @id)",
                         new { id }, tx)
                     || ReadHolders(conn, tx, platform, username, excludeId: id).Count > 0)
-                    return 0;                                                 // Dispose: yazım yok
+                    return FeedApplyResult.Unchanged;                         // Dispose: yazım yok
                 InsertFromServer(conn, tx,
                     new ServerCustomer(id, platform, username, CreatedByShopper: false, new CustomerSyncState { Username = username }),
                     firstSeenAt: nowUnix, lastSeenAt: nowUnix);
@@ -395,10 +419,11 @@ public sealed class CustomerSyncRepository
                 target = ReadById(conn, tx, id)!;
                 opened = true;
             }
-            var moved = ApplyPending(conn, tx, target.Id, isBusy, pushWatermark, nowUnix);
-            if (opened && moved == 0) return 0;                               // Dispose: açılan satır geri alınır
+            var moved = ApplyPending(conn, tx, target.Id, isBusy, pushWatermark, nowUnix, out var heldBusy);
+            var result = heldBusy ? FeedApplyResult.Busy : moved > 0 ? FeedApplyResult.Rekeyed : FeedApplyResult.Unchanged;
+            if (opened && moved == 0) return result;                          // Dispose: açılan satır geri alınır
             scope.Commit();
-            return moved;
+            return result;
         });
 
     /// <summary>
@@ -518,7 +543,7 @@ public sealed class CustomerSyncRepository
             firstSeenAt: nowUnix, lastSeenAt: nowUnix);
         if (purgedAt is { } at)
             conn.Execute(CustomerRepository.ScrubAsPurgedSql, new { id, purgedAt = at }, tx);
-        ApplyPending(conn, tx, id, isBusy, pushWatermark: null, nowUnix);
+        ApplyPending(conn, tx, id, isBusy, pushWatermark: null, nowUnix, out _);
         return SalesDraftOutcome.Inserted;
     }
 
@@ -529,11 +554,20 @@ public sealed class CustomerSyncRepository
     private T Locked<T>(Func<Func<string, bool>, T> body)
         => _busy is null ? body(static _ => false) : _busy.RunLocked(body);
 
+    /// <summary>Kopyayı asıl kayda taşır (birim kuralı, başvurular, toplamlar, kalıcı yönlendirme) ve kopyanın bekleyen
+    /// yönlendirmesini kapatır (göç 055).
+    /// <para><b>Silinmiş asıl kayda taşıma (KVKK, T19W inceleme K1):</b> kişisel birimler zaten yazılmaz
+    /// (<see cref="WriteFields"/> <c>PurgedAt IS NULL</c>'a bağlı). Kopyanın etiket metni ve belirsiz gönderim metni aynı işlemde
+    /// silme kararının kuralıyla boşalır (<see cref="CustomerRepository.ScrubPurgedCopyLabelText"/>, yalnız ayar açıkken):
+    /// kopya karar indiğinde asıl kayda bağlı değildiyse (zincir sonradan bağladı, ya da taşıma karardan önce ertelenmişti)
+    /// karar onun etiketine ulaşmadı; satış akışı var olan etiketin metnini yazmadığı için burada boşalmasa hiç boşalmazdı.
+    /// Taşımadan önce: yalnız kopyanın etiketleri.</para></summary>
     private static void RekeyCore(IDbConnection conn, IDbTransaction tx, Row from, Row to, long nowUnix)
     {
         var state = to.ToState();
         // Kopya→asıl: eşit damga yankıdır (incomingWinsTie YOK — sunucunun birleştirmesiyle aynı).
         CustomerUnitMerge.Apply(state, Carried(from));
+        if (to.PurgedAt is not null) CustomerRepository.ScrubPurgedCopyLabelText(conn, tx, [from.Id]);
         MoveReferences(conn, tx, from.Id, to.Id, nowUnix);          // FK: önce çocuklar, sonra silme
         conn.Execute("DELETE FROM Customer WHERE Id = @id", new { id = from.Id }, tx);
         WriteFields(conn, tx, to.Id, state);
@@ -558,14 +592,18 @@ public sealed class CustomerSyncRepository
     /// <item>Kaynak gönderilmemişse (SyncSeq &gt; <paramref name="pushWatermark"/>) bugünkü Deferred kuralı: taşınmaz, satır
     /// kalır, gönderimi yönlendirmeyi getirir. Filigran bilinmiyorsa (null: satış akışının taslağı) kaynak taşınmaz, aynı
     /// işlemde yeniden gönderime konur.</item>
-    /// <item>Silinmiş (PurgedAt) kaynak hiç gönderilmez (C6): filigrana bakılmadan taşınır; meşgulse satır kalır.</item>
+    /// <item>Silinmiş (PurgedAt) kaynak hiç gönderilmez (C6): filigrana bakılmadan taşınır; meşgulse satır kalır ve
+    /// <paramref name="heldBusy"/> bunu söyler — taşımayı gönderimin yanıtı yapamayacağı için çağıran
+    /// (<see cref="ApplyPurgedCanonical"/>) öğeyi sonraki tura bırakır.</item>
     /// </list>
     /// </summary>
+    /// <param name="heldBusy">Bir kaynak ödeme akışı yüzünden (U13) taşınamadı.</param>
     /// <returns>Taşınan kaynak sayısı.</returns>
     private static int ApplyPending(IDbConnection conn, IDbTransaction tx, string targetId, Func<string, bool> isBusy,
-        long? pushWatermark, long nowUnix)
+        long? pushWatermark, long nowUnix, out bool heldBusy)
     {
         var moved = 0;
+        heldBusy = false;
         var held = new HashSet<string>(StringComparer.Ordinal);
         while (true)
         {
@@ -589,6 +627,7 @@ public sealed class CustomerSyncRepository
                 {
                     // Deferred kuralında kaynak zaten filigranın üstünde (gönderilecek): yeniden ilerletilmez.
                     if (!purged && (busy || pushWatermark is null)) CustomerSyncSeq.Bump(conn, tx, from.Id);
+                    heldBusy |= busy;
                     held.Add(from.Id);
                     continue;
                 }
@@ -652,13 +691,21 @@ public sealed class CustomerSyncRepository
     /// bir kopyanın yerel satırı asıl kaydın kimlik sahibi DEĞİLDİR: asıl kayıt inince kimlik yoluyla
     /// taşınmaz, satış taslağını bekletmez; yalnız kendi yönlendirmesiyle (<see cref="ApplyFeedRedirect"/>,
     /// <see cref="RekeyToLocal"/>) Id'den taşınır. U4'ün "asıl kayıt gelince kimlik sahibi olarak taşınır"
-    /// yedeği bu satıra işlemediği için asıl kayıt yerelde yokken gelen yönlendirme yerelde bekletilir
-    /// (göç 055) ve asıl kayıt sunucu Id'siyle hangi yoldan açılırsa açılsın aynı işlemde uygulanır;
-    /// asıl kaydın silme kararı da bekleyen kopyaya ulaşır
+    /// yedeği bu satıra işlemediği için taşınamayan yönlendirme yerelde bekletilir (göç 055) ve asıl kayıt
+    /// sunucu Id'siyle açılınca aynı işlemde uygulanır (kopya o an gönderilmemiş ya da ödeme akışındaysa
+    /// taşımayı gönderimin yanıtı yapar); asıl kaydın silme kararı da bekleyen kopyaya ulaşır
     /// (<see cref="CustomerRepository.RecordPurge(string, string, long, out bool, out int, string)"/>,
     /// <see cref="ApplyPurgedCanonical"/>). Asıl kaydın akıştaki son hâli yönlendirmeden sonra
-    /// gelse de (düzeltmeden sonra yeniden yazıldı ya da silindi) kopya yerelde öksüz kalmaz (kapandı:
-    /// plan Görev 19 ek birimi).</para></summary>
+    /// gelse de (düzeltmeden sonra yeniden yazıldı ya da silindi) kopya yerelde öksüz kalmaz (plan Görev 19
+    /// ek birimi).</para>
+    /// <para><b>Kalan tehlike (açık, sahip kararı; T19W inceleme K2):</b> bekleyen kopya (T → R, R yerelde yok)
+    /// kendi anahtarını taşıdığı için, akışta R'den önce inen ve T'nin yazımını taşıyan BAŞKA bir asıl kaydın
+    /// (ör. düzeltmeden sonra eski yazımla sohbetten açılan gerçek öbür hesap, spec §11) kimlik sahibi sayılır
+    /// ve ona taşınır: R'nin kişisinin damgalı birimleri, etiketi, dosyası ve ödeme işi o kayda geçer, kayıt
+    /// gönderilir (sunucuda da ona yazılır) ve R'nin sonraki silme kararı onları bulmaz — bekleyen satırın
+    /// kaynağı artık yok (KVKK). Bekleyen kaynağı burada sahiplikten dışlamak güvenli değil: iki ad birebir
+    /// aynıysa asıl kaydın eklenmesi <c>UX_Customer_Platform_Username</c>'e çarpar (birebir adın aranma nedeni)
+    /// ve öğe beş turda atlanır.</para></summary>
     private static List<Row> ReadHolders(IDbConnection conn, IDbTransaction tx, string platform, string username, string excludeId)
     {
         var byKey = conn.Query<Row>(

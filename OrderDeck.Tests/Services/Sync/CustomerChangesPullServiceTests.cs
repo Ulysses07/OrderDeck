@@ -637,6 +637,82 @@ public sealed class CustomerChangesPullServiceTests
     }
 
     [Fact]
+    public async Task Bekleyen_kopya_odeme_akisindayken_asil_kaydin_silmesi_ogede_kalir_kira_bitince_kopyayi_tasir()
+    {
+        // T19W inceleme K3: silme anında bekleyen kopya ödeme akışında (U13). Karar kopyayı boşaltır; taşıma olmadığı için öğe
+        // meşgul döner, imleç öğede kalır — silinmiş kopya gönderilmez (C6), taşımayı sonradan başka bir yol yapmazdı. Kira
+        // bitince aynı öğe kopyayı silinmiş asıl kayda taşır.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var busy = new CustomerBusySet();
+        var purge = Item(canonical, "ornek_hesap", 6) with { PurgedAt = T1 };
+        using var fx = Build(after => after switch
+        {
+            0 => Page(6, Alias(copy, "ornekhesap", canonical, 4), purge),
+            4 => Page(6, purge),
+            _ => Page(after),
+        }, busy: busy);
+        var local = copy.ToString("N");
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+        var lease = await busy.EnterAsync(local);
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.Busy);
+
+        fx.FeedCursor.Should().Be(4, "silme öğesinde kalır");
+        Exists(fx, local).Should().BeTrue();
+        fx.Customers.GetById(local)!.Phone.Should().BeNull("karar kopyaya ulaştı");
+        Exists(fx, canonical.ToString("N")).Should().BeFalse("taşıma olmadı: açılan satır geri alındı");
+
+        lease.Dispose();
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, local).Should().BeFalse("kopya silinmiş asıl kayda taşındı");
+        fx.Customers.GetById(local)!.Id.Should().Be(canonical.ToString("N"));
+        fx.Count("SELECT COUNT(*) FROM CustomerPendingRedirect").Should().Be(0);
+        fx.FeedCursor.Should().Be(6);
+    }
+
+    [Fact]
+    public async Task Takilan_akisin_ilerisindeki_silme_bekleyen_kopyayi_bosaltir_tasimaz_imlec_varinca_tasir()
+    {
+        // T19W inceleme K4: bekleyen kopyanın (göç 055) asıl kaydının silmesi takılan öğenin ilerisinde (I-1). Erken uygulanan
+        // karar kopyayı boşaltır ama taşımaz (öğenin kendi sırası değil); imleç öğeye varınca kopya silinmiş asıl kayda taşınır.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var busy = new CustomerBusySet();
+        using var fx = Build(after => after switch
+        {
+            0 => Page(4, Alias(copy, "ornekhesap", canonical, 4)),
+            4 => Page(9, Item(other, "ornek", 5), Item(canonical, "ornek_hesap", 9) with { PurgedAt = T1 }),
+            _ => Page(after),
+        }, busy: busy);
+        var local = copy.ToString("N");
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+        var holder = LocalRow(fx, "Ornek");
+        var lease = await busy.EnterAsync(holder);
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.Busy);
+
+        var early = fx.Customers.GetById(local)!;
+        early.Id.Should().Be(local, "erken silme kopyayı taşımaz");
+        (early.Phone, early.FullName).Should().Be(((string?)null, (string?)null), "erken silme bekleyen kopyayı boşaltır");
+        Exists(fx, canonical.ToString("N")).Should().BeFalse();
+        fx.Count("SELECT COUNT(*) FROM CustomerPendingRedirect").Should().Be(1);
+        fx.FeedCursor.Should().Be(4);
+
+        lease.Dispose();
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, local).Should().BeFalse("imleç öğeye varınca kopya silinmiş asıl kayda taşınır");
+        fx.Customers.GetById(local)!.Id.Should().Be(canonical.ToString("N"));
+        fx.Count("SELECT COUNT(*) FROM CustomerPendingRedirect").Should().Be(0);
+        fx.FeedCursor.Should().Be(9);
+    }
+
+    [Fact]
     public async Task Gecici_asil_kayit_yerelde_acilmaz_yerel_kimlik_sahibine_tasinmaz()
     {
         var squatter = Guid.NewGuid();

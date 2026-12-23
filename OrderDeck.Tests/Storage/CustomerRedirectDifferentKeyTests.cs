@@ -241,7 +241,7 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
         Count("SELECT COUNT(*) FROM CustomerPurgeTombstone WHERE Username = @name", new { name = WrongName })
             .Should().Be(0, "T'nin yazımına mezar taşı yazılmaz");
 
-        _sync.ApplyPurgedCanonical(real, Platform, RealName, purgedAt, Pushed, Now).Should().Be(1);
+        _sync.ApplyPurgedCanonical(real, Platform, RealName, purgedAt, Pushed, Now).Should().Be(FeedApplyResult.Rekeyed);
 
         Exists(wrong).Should().BeFalse("T yerelde silinir");
         Refs(real).Should().Be(4, "T'nin verisi silinmiş asıl kayda taşınır");
@@ -477,6 +477,216 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
         PendingCount().Should().Be(0);
     }
 
+    // ── Silme kararı taşınamayan kopyayı da izler (T19W inceleme K1, K3, K4) ──
+
+    /// <summary>
+    /// R yerelde; T'nin yönlendirmesi (akıştan ya da gönderimin yanıtından) T'yi hemen taşıyamaz: T ödeme akışında (U13) ya da
+    /// gönderilmemiş, partiden sonra değişmiş (S7, M-7). Taşımayı gönderimin yanıtı yapacak; arada R'nin KVKK silmesi inerse karar
+    /// T'yi bekleyen satırından bulur (ad ve anahtar eşlemesi bulmaz): kişisel alanlar ve ayar açıkken etiket metni aynı kuralla
+    /// boşalır. Silinmiş satır gönderilmez (C6): silinmiş T'yi silinmiş R'ye silme öğesi taşır; ödeme akışı sürerken öğe meşgul
+    /// döner, kira bitince taşır.
+    /// </summary>
+    [Theory]
+    [InlineData("akis-odeme-akisinda")]
+    [InlineData("akis-gonderilmemis")]
+    [InlineData("yanit-odeme-akisinda")]
+    [InlineData("yanit-partiden-sonra-degisti")]
+    public async Task Hedefi_yerelde_ertelenen_kopyaya_silme_karari_ulasir_kopya_silinmis_asil_kayda_tasinir(string mode)
+    {
+        var real = NewId();
+        _sync.ApplyServerCustomer(Server(real, RealName), Pushed, Now).Should().Be(FeedApplyResult.Inserted);
+        var wrong = Local(WrongName);
+        Personal(wrong);
+        SeedRefs(wrong);
+        ScrubOrderTextOn();
+        var lease = mode.EndsWith("odeme-akisinda", StringComparison.Ordinal) ? await _busy.EnterAsync(wrong) : null;
+
+        switch (mode)
+        {
+            case "akis-odeme-akisinda":
+                _sync.ApplyFeedRedirect(wrong, real, Pushed, Now).Should().Be(FeedApplyResult.Deferred);
+                break;
+            case "akis-gonderilmemis":
+                _sync.ApplyFeedRedirect(wrong, real, Seq(wrong) - 1, Now).Should().Be(FeedApplyResult.Deferred);
+                break;
+            case "yanit-odeme-akisinda":
+                _sync.RekeyToLocal(wrong, real, Pushed, Now).Should().Be(RekeyResult.Busy);
+                break;
+            default:
+                _sync.RekeyToLocal(wrong, real, Seq(wrong) - 1, Now).Should().Be(RekeyResult.Deferred);
+                break;
+        }
+        Exists(wrong).Should().BeTrue("ön koşul: taşıma ertelendi");
+        PendingOf(wrong).Should().Be(real, "kopya taşınana kadar bekleyen satır kalır: arada inen silme onu bulsun");
+
+        const long purgedAt = Now - 60;
+        _customers.RecordPurge(Platform, RealName, purgedAt, out var changed, out var labelTexts, customerId: real);
+
+        changed.Should().BeTrue();
+        labelTexts.Should().Be(1, "ayar açıkken kopyanın etiket metni de boşalır");
+        Stamp(wrong, "PurgedAt").Should().Be(purgedAt, "silme kararı ertelenen kopyaya ulaşır");
+        foreach (var column in new[] { "FullName", "Phone", "Email", "Tckn", "Address" })
+            Text(wrong, column).Should().BeNull($"{column}: T'nin kişisel alanı silme kuralıyla boşalır");
+
+        if (lease is not null)
+        {
+            _sync.ApplyPurgedCanonical(real, Platform, RealName, purgedAt, Pushed, Now).Should().Be(FeedApplyResult.Busy,
+                "kopya ödeme akışında: silme öğesi sonraki turda yeniden uygulanır");
+            Exists(wrong).Should().BeTrue();
+            lease.Dispose();
+        }
+        _sync.ApplyPurgedCanonical(real, Platform, RealName, purgedAt, Pushed, Now).Should().Be(FeedApplyResult.Rekeyed,
+            "silinmiş kopya gönderilmez (C6): onu silinmiş asıl kayda silme öğesi taşır");
+
+        Exists(wrong).Should().BeFalse();
+        Refs(real).Should().Be(4);
+        Count("SELECT COUNT(*) FROM Label WHERE CustomerId = @real AND MessageText = ''", new { real }).Should().Be(1);
+        Text(real, "Phone").Should().BeNull("silinmiş asıl kayda kişisel veri taşınmaz");
+        RedirectOf(wrong).Should().Be(real);
+        PendingCount().Should().Be(0);
+    }
+
+    /// <summary>
+    /// Kural ihlal edilemez: yönlendirme zinciri bekleyen kopyayı silme kararı ÖNCEDEN inmiş (kopyayı o an tanımayan) bir asıl
+    /// kayda bağlar (T → R bekler, R hiç inmedi, sonra R → S; S yerelde silinmiş). Kopya silinmiş S'ye taşınırken etiketinin ve
+    /// belirsiz gönderiminin metni aynı işlemde silme kararının kuralıyla boşalır (yalnız ayar açıkken, W2-02): satış akışı var
+    /// olan etiketin metnini yazmaz, o an boşalmasa hiç boşalmazdı. Ayar kapalıyken metne dokunulmaz.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Zincirin_bagladigi_silinmis_asil_kayda_tasinan_etiketin_metni_silme_kuraliyla_bosalir(bool scrubOrderText)
+    {
+        var final = NewId();
+        _sync.ApplyServerCustomer(Server(final, ThirdName), Pushed, Now).Should().Be(FeedApplyResult.Inserted);
+        if (scrubOrderText) ScrubOrderTextOn();
+        _customers.RecordPurge(Platform, ThirdName, Now - 60, out _, out _, customerId: final);
+        var wrong = Local(WrongName);
+        Personal(wrong);
+        SeedRefs(wrong);
+        var label = LabelOf(wrong);
+        PushAttempt(label);
+        var middle = NewId();
+        _sync.ApplyFeedRedirect(wrong, middle, Pushed, Now).Should().Be(FeedApplyResult.Ignored);
+
+        _sync.ApplyFeedRedirect(middle, final, Pushed, Now).Should().Be(FeedApplyResult.Rekeyed,
+            "R → S: R'yi bekleyen kopya yerelde silinmiş S'ye taşınır");
+
+        Exists(wrong).Should().BeFalse();
+        Refs(final).Should().Be(4);
+        Text(final, "Phone").Should().BeNull("silinmiş asıl kayda kişisel veri taşınmaz");
+        var expected = scrubOrderText ? "" : "A1";
+        Count("SELECT COUNT(*) FROM Label WHERE Id = @label AND CustomerId = @final AND MessageText = @expected",
+            new { label, final, expected }).Should().Be(1, "taşınan etiketin metni silme kuralıyla");
+        AttemptText(label).Should().Be(expected, "belirsiz gönderimdeki metin de aynı kuralla");
+    }
+
+    /// <summary>
+    /// Silme kararının bekleyen zinciri: T → R bekler, R yerelde ama kendisi de S'yi bekler (S hiç inmedi). S'nin silme kararı R'yi
+    /// ve R üzerinden T'yi bulur.
+    /// </summary>
+    [Fact]
+    public void Silme_karari_bekleyen_ara_kayit_uzerinden_zincirin_ilk_kopyasina_ulasir()
+    {
+        var wrong = Local(WrongName);
+        Personal(wrong);
+        var (real, final) = (NewId(), NewId());
+        var unpushed = Seq(wrong) - 1;
+        _sync.ApplyFeedRedirect(wrong, real, unpushed, Now).Should().Be(FeedApplyResult.Deferred);
+        _sync.ApplyServerCustomer(Server(real, RealName), unpushed, Now).Should().Be(FeedApplyResult.Inserted,
+            "ön koşul: gönderilmemiş kopya R inince taşınmaz, bekler");
+        _sync.ApplyFeedRedirect(real, final, Pushed, Now).Should().Be(FeedApplyResult.Ignored, "S yerelde yok: R de bekler");
+        (PendingOf(wrong), PendingOf(real)).Should().Be((real, final), "ön koşul: zincir bekleyen tabloda");
+
+        _customers.RecordPurge(Platform, ThirdName, Now - 60, out _, out _, customerId: final);
+
+        Stamp(real, "PurgedAt").Should().NotBeNull("R, S'nin bekleyen kopyası");
+        Stamp(wrong, "PurgedAt").Should().NotBeNull("T → R → S: T de S'nin kopyası");
+        Text(wrong, "Phone").Should().BeNull();
+    }
+
+    /// <summary>
+    /// Bekleyen satırın hedefi sonradan yerelde başka bir asıl kayda taşındı (T → X bekler; X yerelde R'ye taşındı, kalıcı
+    /// yönlendirme X → R): silme kararı hedefi yönlendirme tablosundan çözer (U12), R'nin silinmesi T'ye ulaşır.
+    /// </summary>
+    [Fact]
+    public void Silme_karari_bekleyen_hedefi_yonlendirme_tablosundan_cozer()
+    {
+        var wrong = Local(WrongName);
+        Personal(wrong);
+        var (middle, real) = (NewId(), NewId());
+        var unpushed = Seq(wrong) - 1;
+        _sync.ApplyFeedRedirect(wrong, middle, unpushed, Now).Should().Be(FeedApplyResult.Deferred);
+        _sync.ApplyServerCustomer(Server(middle, ThirdName), unpushed, Now).Should().Be(FeedApplyResult.Inserted);
+        _sync.ApplyServerCustomer(Server(real, RealName), Pushed, Now).Should().Be(FeedApplyResult.Inserted);
+        _sync.ApplyFeedRedirect(middle, real, Pushed, Now).Should().Be(FeedApplyResult.Rekeyed, "X yerelde R'ye taşınır");
+        (PendingOf(wrong), RedirectOf(middle)).Should().Be((middle, real), "ön koşul: bekleyen satır hâlâ X'i gösterir");
+
+        _customers.RecordPurge(Platform, RealName, Now - 60, out _, out _, customerId: real);
+
+        Stamp(wrong, "PurgedAt").Should().NotBeNull("X → R: T, R'nin kopyası");
+        Text(wrong, "Phone").Should().BeNull();
+    }
+
+    /// <summary>
+    /// Silinmiş asıl kayıt yerelde açılmaz, yerelde onun kimlik sahibi varsa (aynı anahtarlı ayrı satır; karar onu adla boşalttı):
+    /// bekleyen kopya boşalmış kalır, satırı da kalır.
+    /// </summary>
+    [Fact]
+    public void Silinmis_asil_kaydin_kimlik_sahibi_yerelde_varsa_asil_kayit_acilmaz_kopya_bosalmis_kalir()
+    {
+        const string sameKey = "Ornek_Hesap";
+        CustomerIdentity.KeyOf(sameKey).Should().Be(CustomerIdentity.KeyOf(RealName), "ön koşul: anahtar aynı");
+        var holder = Local(sameKey);
+        Personal(holder);
+        var wrong = Local(WrongName);
+        Personal(wrong);
+        SeedRefs(wrong);
+        var real = NewId();
+        _sync.ApplyFeedRedirect(wrong, real, Pushed, Now).Should().Be(FeedApplyResult.Ignored);
+        const long purgedAt = Now - 60;
+
+        _customers.RecordPurge(Platform, RealName, purgedAt, out _, out _, customerId: real);
+        _sync.ApplyPurgedCanonical(real, Platform, RealName, purgedAt, Pushed, Now).Should().Be(FeedApplyResult.Unchanged);
+
+        Exists(real).Should().BeFalse("kimlik sahibi yerelde: silinmiş asıl kayıt açılmaz");
+        (Stamp(holder, "PurgedAt"), Stamp(wrong, "PurgedAt")).Should().Be((purgedAt, purgedAt), "ikisi de boşaldı");
+        Refs(wrong).Should().Be(4, "kopya yerinde kalır");
+        PendingOf(wrong).Should().Be(real, "bekleyen satır kalır");
+    }
+
+    /// <summary>
+    /// Silme anında tek bekleyen kopya ödeme akışında (U13): karar kopyayı boşaltır ama taşıma olmaz — açılan asıl kayıt geri
+    /// alınır, sonuç meşgul (akış öğede kalır). Kira bitince aynı öğe asıl kaydı silinmiş satır olarak açar ve kopyayı taşır.
+    /// </summary>
+    [Fact]
+    public async Task Silme_aninda_odeme_akisindaki_tek_kopya_asil_kaydi_acmaz_kira_bitince_tasinir()
+    {
+        var wrong = Local(WrongName);
+        Personal(wrong);
+        SeedRefs(wrong);
+        var real = NewId();
+        _sync.ApplyFeedRedirect(wrong, real, Pushed, Now).Should().Be(FeedApplyResult.Ignored);
+        const long purgedAt = Now - 60;
+        var lease = await _busy.EnterAsync(wrong);
+
+        _customers.RecordPurge(Platform, RealName, purgedAt, out _, out _, customerId: real);
+        _sync.ApplyPurgedCanonical(real, Platform, RealName, purgedAt, Pushed, Now).Should().Be(FeedApplyResult.Busy);
+
+        Exists(real).Should().BeFalse("hiçbir kopya taşınamadı: açılan satır geri alındı");
+        Stamp(wrong, "PurgedAt").Should().Be(purgedAt, "karar yine de uygulandı");
+        Refs(wrong).Should().Be(4);
+        PendingOf(wrong).Should().Be(real);
+
+        lease.Dispose();
+        _sync.ApplyPurgedCanonical(real, Platform, RealName, purgedAt, Pushed, Now).Should().Be(FeedApplyResult.Rekeyed);
+
+        Exists(wrong).Should().BeFalse();
+        Stamp(real, "PurgedAt").Should().Be(purgedAt);
+        Refs(real).Should().Be(4);
+        PendingCount().Should().Be(0);
+    }
+
     // ── Kurulum ve okuma ─────────────────────────────────────────────────
 
     private static string NewId() => Guid.NewGuid().ToString("N");
@@ -560,6 +770,34 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
     }
 
     private int PendingCount() => Count("SELECT COUNT(*) FROM CustomerPendingRedirect");
+
+    /// <summary>Sunucunun KVKK etiket metni ayarının yerel kopyası açık (sunucunun varsayılanı, sahip kararı 8).</summary>
+    private void ScrubOrderTextOn()
+    {
+        using var c = _db.Open();
+        c.Execute("UPDATE SalesSyncState SET ScrubOrderText = 1 WHERE Id = 1");
+    }
+
+    private string LabelOf(string customerId)
+    {
+        using var c = _db.Open();
+        return c.QuerySingle<string>("SELECT Id FROM Label WHERE CustomerId = @customerId", new { customerId });
+    }
+
+    /// <summary>Etiketin belirsiz gönderim kaydı (sonucu alınamamış itiş): metni etiketinkiyle aynı.</summary>
+    private void PushAttempt(string labelId)
+    {
+        using var c = _db.Open();
+        c.Execute("INSERT INTO Settings (Key, Value) VALUES ('push-attempt:' || @labelId, json_object('DisplayName', 'takma', 'MessageText', 'A1'))",
+            new { labelId });
+    }
+
+    private string? AttemptText(string labelId)
+    {
+        using var c = _db.Open();
+        return c.ExecuteScalar<string?>("SELECT json_extract(Value, '$.MessageText') FROM Settings WHERE Key = 'push-attempt:' || @labelId",
+            new { labelId });
+    }
 
     private long Seq(string id)
     {
