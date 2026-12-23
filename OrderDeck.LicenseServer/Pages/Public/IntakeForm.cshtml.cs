@@ -478,7 +478,9 @@ public class IntakeFormModel : PageModel
             // Bireysel (ya da anahtar kapalı): Kurumsal taraftan gelen değerler
             // kayda gitmez. Bireysel seçimi "değişiklik yok" demektir, kayıtlı
             // şirket faturasını silmez (vazgeçme masaüstündeki kaldır düğmesiyle).
-            //
+            // Yeniden çizimde de geri basılmazlar (ResetInvoiceInput).
+            ResetInvoiceInput();
+
             // TCKN opsiyonel ama girildiyse resmî kontrol basamağından geçmeli —
             // hatalı numara e-Fatura sayfasında entegratörde reddedilir.
             Input.Tckn = TcknValidator.Normalize(Input.Tckn);
@@ -746,6 +748,43 @@ public class IntakeFormModel : PageModel
                 p.SetValue(Input, false);
             }
         }
+    }
+
+    /// <summary>"Fatura türü" bölümünün dokuz girdisi.</summary>
+    private static readonly string[] InvoiceInputNames =
+    [
+        nameof(IntakeFormInput.InvoiceKind), nameof(IntakeFormInput.InvoiceTitle),
+        nameof(IntakeFormInput.InvoiceTaxNumber), nameof(IntakeFormInput.InvoiceTaxOffice),
+        nameof(IntakeFormInput.InvoiceEInvoiceDeclared), nameof(IntakeFormInput.InvoiceAddressSameAsShipping),
+        nameof(IntakeFormInput.InvoiceCity), nameof(IntakeFormInput.InvoiceDistrict),
+        nameof(IntakeFormInput.InvoiceAddress),
+    ];
+
+    /// <summary>
+    /// Bireysel sayılan gönderimde (tür alanı yok, boş, tanınmayan değer,
+    /// "personal" ya da anahtar kapalı) dokuz fatura girdisini varsayılanına
+    /// döndürür ve ModelState girdilerini siler: değerler kayda gitmediği gibi
+    /// yeniden çizime de dönmez. Tag helper postalanan değeri modeldekine tercih
+    /// ediyor; silinmezse başka bir alan hatasıyla dönen sayfada Bireysel'de
+    /// disabled kalan "kargo adresiyle aynı" kutusunun tag helper'ın formun
+    /// sonuna bastığı gizli "false"u kutuyu söndürür, tanınmayan tür iki radyoyu
+    /// da işaretsiz bırakır, Kurumsal tarafa yazılmış değerler geri basılır.
+    /// Kurumsal gönderimde çağrılmaz: hatalı Kurumsal form seçimi ve değerleriyle
+    /// geri gelir.
+    /// </summary>
+    private void ResetInvoiceInput()
+    {
+        Input.InvoiceKind = InvoiceKindPersonal;
+        Input.InvoiceTitle = null;
+        Input.InvoiceTaxNumber = null;
+        Input.InvoiceTaxOffice = null;
+        Input.InvoiceEInvoiceDeclared = false;
+        Input.InvoiceAddressSameAsShipping = true;
+        Input.InvoiceCity = null;
+        Input.InvoiceDistrict = null;
+        Input.InvoiceAddress = null;
+        foreach (var name in InvoiceInputNames)
+            ModelState.Remove($"{nameof(Input)}.{name}");
     }
 
     /// <summary>

@@ -4,6 +4,19 @@
     Layout = null;
     ViewData["Title"] = Model.Config?.CustomTitle ?? "Bilgi Gönder";
 }
+@functions {
+    // TC Kimlik No alanı tek yerden çizilir: şirket adına fatura anahtarı kapalıyken bugünkü yerinde (WhatsApp
+    // Numarası'nın ardı), açıkken "Fatura türü: Bireysel" tarafında (#personalPart); iki çizim ayrışmasın. Tag
+    // helper'lar yüzünden async (bkz. Pages/Admin/Obifin/Index.cshtml).
+    async Task TcknFieldAsync()
+    {
+        <div class="field">
+            <label class="lbl" asp-for="Input.Tckn">TC Kimlik No <span class="opt">(opsiyonel — fatura için)</span></label>
+            <input class="inp" asp-for="Input.Tckn" type="text" inputmode="numeric" maxlength="11" placeholder="11 haneli" />
+            <span class="err" asp-validation-for="Input.Tckn"></span>
+        </div>
+    }
+}
 <!DOCTYPE html>
 <html lang="tr">
 <head>
@@ -148,6 +161,30 @@
                        border:1px solid #d4e8d9; background:#f2fbf5; border-radius:10px; }
         .linked-chip .unlink { margin-left:auto; background:none; border:none; color:#8c1c1c;
                                font-size:.85rem; cursor:pointer; text-decoration:underline; }
+        </style>
+    }
+    @if (Model.CompanyInvoiceAvailable)
+    {
+        @* "Fatura türü" bölümünün stili yalnız bölüm çizilirken basılır (linked-chip bloğunun deseni): anahtar kapalıyken
+           sayfa bugünkü HTML. Kurallar prototipten birebir. :has'lı iki kuralın JS yedekleri (.is-on, .is-focus;
+           betikteki syncInvoice koyar) AYRI kural: :has'ı tanımayan tarayıcı virgüllü listenin tamamını atardı.
+           [hidden] kuralları .yt-confirm[hidden] emsali: bir yazar kuralının display'i tarayıcının [hidden]
+           kuralını ezmesin; bölümün taraflarını betik gizliyor. *@
+        <style>
+        .legend { display:block; font-size:13.5px; font-weight:600; margin-bottom:6px; }
+        fieldset.seg { border:0; padding:0; margin:0 0 14px; min-width:0; }
+        .seg-row { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+        .seg-row label { position:relative; display:flex; align-items:center; justify-content:center; padding:11px 12px; font-size:15px; font-weight:600;
+                         border:1.5px solid var(--od-line); border-radius:10px; background:var(--od-bg); color:var(--od-ink); cursor:pointer; }
+        .seg-row input { position:absolute; opacity:0; width:1px; height:1px; }
+        .seg-row label.is-on { border-color:var(--od-red); background:#fff; color:var(--od-red); }
+        .seg-row label:has(input:checked) { border-color:var(--od-red); background:#fff; color:var(--od-red); }
+        .seg-row label.is-focus { box-shadow:0 0 0 3px rgba(225,25,0,.18); }
+        .seg-row label:has(input:focus-visible) { box-shadow:0 0 0 3px rgba(225,25,0,.18); }
+        .info { font-size:13px; color:var(--od-ink); background:var(--od-bg); border-radius:10px; padding:9px 12px; margin:0 0 14px; }
+        .chk-cell { display:flex; align-items:flex-start; padding-top:30px; }
+        .chk-cell .check { margin:0; }
+        #personalPart[hidden], #companyPart[hidden], #invAddrPart[hidden] { display:none; }
         </style>
     }
 </head>
@@ -403,11 +440,105 @@ else
                 <span class="err" asp-validation-for="Input.Phone"></span>
             </div>
 
-            <div class="field">
-                <label class="lbl" asp-for="Input.Tckn">TC Kimlik No <span class="opt">(opsiyonel — fatura için)</span></label>
-                <input class="inp" asp-for="Input.Tckn" type="text" inputmode="numeric" maxlength="11" placeholder="11 haneli" />
-                <span class="err" asp-validation-for="Input.Tckn"></span>
-            </div>
+            @if (Model.CompanyInvoiceAvailable)
+            {
+                @* Şirket adına fatura (spec 2026-12-23 §6; anahtar IntakeForm:CompanyInvoiceEnabled). Yer: WhatsApp
+                   Numarası'ndan sonra, izinlerden önce. Sunucu bölümü required/disabled/hidden'sız çizer: JS kapalıyken
+                   iki taraf da görünür ve doldurulur, karar sunucunun (seçili türün alanları geçerli, öbürü düşer).
+                   Seçilmeyen tarafı betik gizler ve disabled yapar (syncInvoice). HTML required YOK: tarayıcı gizli
+                   zorunlu alanla gönderimi sessizce durdururdu (03.09 kesintisinin belirtisi); zorunluluğu istemci
+                   aynası ve sunucu denetler. Metin ve seçim girdileri .field > .lbl + girdi + span.err yapısında
+                   (showError/labelOf). Bölüme düğme eklenmez. *@
+                <fieldset class="seg">
+                    <legend class="legend">Fatura türü</legend>
+                    <div class="seg-row">
+                        <label><input type="radio" asp-for="Input.InvoiceKind" value="@IntakeFormModel.InvoiceKindPersonal" id="kindPersonal" />Bireysel</label>
+                        <label><input type="radio" asp-for="Input.InvoiceKind" value="@IntakeFormModel.InvoiceKindCompany" id="kindCompany" />Kurumsal</label>
+                    </div>
+                </fieldset>
+
+                <div id="personalPart">
+                    @{ await TcknFieldAsync(); }
+                </div>
+
+                <div id="companyPart">
+                    <p class="info">ⓘ Şahıs şirketiyseniz vergi no yerine TC kimlik numaranızı yazın.</p>
+                    <div class="row2">
+                        <div class="field">
+                            <label class="lbl" asp-for="Input.InvoiceTaxNumber">VKN/TCKN <span class="req">*</span></label>
+                            <input class="inp" asp-for="Input.InvoiceTaxNumber" type="text" inputmode="numeric" maxlength="11"
+                                   placeholder="10 ya da 11 hane" />
+                            <span class="err" asp-validation-for="Input.InvoiceTaxNumber"></span>
+                        </div>
+                        <div class="field">
+                            <label class="lbl" asp-for="Input.InvoiceTaxOffice">Vergi Dairesi <span class="req">*</span></label>
+                            <input class="inp" asp-for="Input.InvoiceTaxOffice" type="text" maxlength="100" placeholder="Örn. Kadıköy" />
+                            <span class="err" asp-validation-for="Input.InvoiceTaxOffice"></span>
+                        </div>
+                    </div>
+                    <div class="row2">
+                        <div class="field">
+                            <label class="lbl" asp-for="Input.InvoiceTitle">Firma Adı <span class="req">*</span></label>
+                            <input class="inp" asp-for="Input.InvoiceTitle" type="text" maxlength="200"
+                                   placeholder="Vergi levhasındaki unvan" />
+                            <span class="err" asp-validation-for="Input.InvoiceTitle"></span>
+                        </div>
+                        <div class="chk-cell">
+                            <label class="check">
+                                <input asp-for="Input.InvoiceEInvoiceDeclared" type="checkbox" />
+                                <span>E-fatura mükellefiyim</span>
+                            </label>
+                        </div>
+                    </div>
+                    <label class="check">
+                        <input asp-for="Input.InvoiceAddressSameAsShipping" type="checkbox" />
+                        <span>Fatura adresi kargo adresiyle aynı</span>
+                    </label>
+                    <div id="invAddrPart">
+                        <div class="row2">
+                            <div class="field">
+                                <label class="lbl" for="invCitySel">Fatura ili <span class="req">*</span></label>
+                                <select class="inp" asp-for="Input.InvoiceCity" id="invCitySel">
+                                    <option value="">Seçin</option>
+                                    @foreach (var c in TurkeyRegions.Cities)
+                                    {
+                                        <option value="@c">@c</option>
+                                    }
+                                </select>
+                                <span class="err" asp-validation-for="Input.InvoiceCity"></span>
+                            </div>
+                            <div class="field">
+                                <label class="lbl" for="invDistrictSel">Fatura ilçesi <span class="req">*</span></label>
+                                @* Kargo ilçesi gibi bütün ilçeler optgroup'lu: JS kapalıyken de seçilebilsin, betik
+                                   seçilen ile göre daraltır (fillDistrictsOf). *@
+                                <select class="inp" asp-for="Input.InvoiceDistrict" id="invDistrictSel">
+                                    <option value="">Seçin</option>
+                                    @foreach (var c in TurkeyRegions.Cities)
+                                    {
+                                        <optgroup label="@c">
+                                            @foreach (var d in TurkeyRegions.Districts[c])
+                                            {
+                                                <option value="@d">@d</option>
+                                            }
+                                        </optgroup>
+                                    }
+                                </select>
+                                <span class="err" asp-validation-for="Input.InvoiceDistrict"></span>
+                            </div>
+                        </div>
+                        <div class="field">
+                            <label class="lbl" asp-for="Input.InvoiceAddress">Fatura adresi <span class="req">*</span></label>
+                            <textarea class="inp" asp-for="Input.InvoiceAddress" rows="2" maxlength="500"
+                                      placeholder="Mahalle, cadde, sokak, bina/daire no"></textarea>
+                            <span class="err" asp-validation-for="Input.InvoiceAddress"></span>
+                        </div>
+                    </div>
+                </div>
+            }
+            else
+            {
+                await TcknFieldAsync();
+            }
 
             <label class="check">
                 <input asp-for="Input.WhatsAppConsent" type="checkbox" />
@@ -1039,6 +1170,67 @@ else
         tckn.addEventListener('input', function () { showError(tckn, ''); });
     }
 
+    // (d2) Şirket adına fatura — "Fatura türü: Bireysel | Kurumsal" (spec 2026-12-23 §6).
+    // Bölüm yalnız anahtar açıkken çiziliyor; öğeleri yoksa aşağıdaki fatura
+    // kodunun tamamı atlanır (invoiceOn). Yetkili kaynak SUNUCU (VknValidator,
+    // CompanyInvoiceRules); bu ayna aynı kuralları ve aynı iletileri BİREBİR
+    // gösteriyor — hız sınırı hatalı denemeleri de saydığı için şart.
+    var kindPersonal = document.getElementById('kindPersonal');
+    var kindCompany = document.getElementById('kindCompany');
+    var personalPart = document.getElementById('personalPart');
+    var companyPart = document.getElementById('companyPart');
+    var invAddrPart = document.getElementById('invAddrPart');
+    var invoiceOn = !!(kindPersonal && kindCompany && personalPart && companyPart && invAddrPart);
+    var taxNo = document.getElementById('Input_InvoiceTaxNumber');
+    var taxOffice = document.getElementById('Input_InvoiceTaxOffice');
+    var invTitle = document.getElementById('Input_InvoiceTitle');
+    var sameAddr = document.getElementById('Input_InvoiceAddressSameAsShipping');
+    var invCitySel = document.getElementById('invCitySel');
+    var invDistrictSel = document.getElementById('invDistrictSel');
+    var invAddress = document.getElementById('Input_InvoiceAddress');
+
+    // VKN kontrol hanesi — VknValidator.HasValidCheckDigit ile birebir.
+    // v: 10 ASCII rakam; soldan i = 0..8.
+    function vknValid(v) {
+        var sum = 0;
+        for (var i = 0; i < 9; i++) {
+            var t = (v.charCodeAt(i) - 48 + 9 - i) % 10;
+            var x = t * (1 << (9 - i)) % 9;
+            if (t !== 0 && x === 0) x = 9;
+            sum += x;
+        }
+        return (10 - sum % 10) % 10 === v.charCodeAt(9) - 48;
+    }
+
+    // VknValidator.Validate'in aynası, aynı sırayla: boş → rakam dışı karakter →
+    // uzunluk. İşletme türü sorulmuyor, uzunluktan okunuyor: 10 hane şirket
+    // (VKN), 11 hane şahıs şirketi (sahibinin TC kimlik nosu, TCKN kuralı).
+    // İletiler parça birleştirmeyle kurulmaz: sunucunun sabitleriyle birebir
+    // kalsın (IntakeFormCompanyInvoicePageTests betikte tam metni arıyor).
+    function taxNoError(v) {
+        if (v.length === 0) return 'VKN/TCKN gerekli.';
+        if (!/^[0-9]+$/.test(v)) return 'VKN/TCKN yalnız rakam olmalı.';
+        if (v.length === 10)
+            return vknValid(v) ? ''
+                : 'Vergi numarası geçersiz görünüyor. Vergi levhanızdaki numarayı kontrol edin.';
+        if (v.length === 11) {
+            if (v.charAt(0) === '0') return 'TC kimlik no 0 ile başlayamaz.';
+            return tcknError(v) ? 'TC kimlik no geçersiz. Kimliğindeki numarayı kontrol et.' : '';
+        }
+        return 'VKN/TCKN şirkette 10 hane, şahıs şirketinde 11 haneli TC kimlik no olmalı.';
+    }
+
+    if (invoiceOn) {
+        // E-posta gibi: boş alan zorunluluk iletisini gönderimde alır, dolaşırken değil.
+        taxNo.addEventListener('blur', function () {
+            taxNo.value = (taxNo.value || '').trim();
+            if (taxNo.value.length > 0) showError(taxNo, taxNoError(taxNo.value));
+        });
+        [taxNo, taxOffice, invTitle, invAddress].forEach(function (el) {
+            el.addEventListener('input', function () { showError(el, ''); });
+        });
+    }
+
     // (e) Il/ilce bagimli liste. Ilce select'i sunucudan TUM ilcelerle
     // optgroup'lanmis geliyor; burada onu il -> ilce haritasina cevirip
     // secilen ile gore daraltiyoruz. JS kapaliysa liste uzun kalir ama
@@ -1052,30 +1244,35 @@ else
         });
     });
 
-    function fillDistricts(city, keep) {
+    // Kargo ilçesi ve fatura ilçesi (sel) için ortak: harita kargo listesinden
+    // bir kez kuruldu, fatura ilçesi de sunucudan aynı optgroup'larla geliyor.
+    function fillDistrictsOf(sel, city, keep) {
         var list = ILCE[city] || [];
-        districtSel.innerHTML = '';
+        sel.innerHTML = '';
         var ph = document.createElement('option');
         ph.value = '';
         ph.textContent = list.length ? 'Se\u00e7in' : '\u00d6nce il se\u00e7in';
-        districtSel.appendChild(ph);
+        sel.appendChild(ph);
         list.forEach(function (d) {
             var o = document.createElement('option');
             o.value = d;
             o.textContent = d;
             if (d === keep) o.selected = true;
-            districtSel.appendChild(o);
+            sel.appendChild(o);
         });
-        districtSel.disabled = list.length === 0;
+        sel.disabled = list.length === 0;
     }
 
     // Ilk yuklemede: sunucu dogrulamasi formu geri dondurduyse secimler korunur.
-    fillDistricts(citySel.value, districtSel.value);
+    fillDistrictsOf(districtSel, citySel.value, districtSel.value);
+    if (invoiceOn) fillDistrictsOf(invDistrictSel, invCitySel.value, invDistrictSel.value);
 
     // Bağlanmaya giden müşteri sayfadan ayrılır; yazdıkları kaybolursa formu
     // yarıda bırakır. sessionStorage: sekme kapanınca ölür, PII diske inmez.
     // TCKN kasıtlı olarak DIŞLANDI: OAuth gidiş-dönüşünden sonra kullanıcı
     // tekrar girer; en hassas alanı DevTools/XSS yüzeyine açmak değmez.
+    // Fatura bölümünün VKN/TCKN'si de aynı gerekçeyle dışarıda (spec
+    // 2026-12-23 §6); firma adı, vergi dairesi ve fatura adresi girer.
     // Anahtar SLUG bazlı, pathname değil: form iki route'tan açılıyor
     // (/musteri-kayit/{slug} ve /r/{slug}) ama dönüş hep /musteri-kayit'a —
     // pathname anahtarı taslağı dönüşte bulamazdı.
@@ -1083,9 +1280,36 @@ else
     var DRAFT_KEY = 'odIntakeDraft:' + (slugEl ? slugEl.value : '');
     var DRAFT_FIELDS = ['Input.FullName', 'Input.Email', 'Input.City', 'Input.District',
                         'Input.Address', 'Input.Phone',
-                        'Input.InstagramUsername', 'Input.TikTokUsername'];
+                        'Input.InstagramUsername', 'Input.TikTokUsername',
+                        'Input.InvoiceTitle', 'Input.InvoiceTaxOffice', 'Input.InvoiceCity',
+                        'Input.InvoiceDistrict', 'Input.InvoiceAddress'];
+    // Değer değil seçim taşıyan alanlar: radyo grubunun işaretli değeri, kutunun
+    // checked'i. Sayfada yoksa (anahtar kapalı) atlanır.
+    var DRAFT_CHOICES = ['Input.InvoiceKind', 'Input.InvoiceEInvoiceDeclared',
+                         'Input.InvoiceAddressSameAsShipping'];
 
     function fieldByName(n) { return document.getElementsByName(n)[0]; }
+
+    // Seçim alanının durumu; alan yoksa ya da işaretli radyo yoksa null. Kutunun
+    // adını tag helper'ın formun sonundaki gizli "false"u da taşıyor, tipe bakılır.
+    function choiceOf(n) {
+        var els = document.getElementsByName(n);
+        for (var i = 0; i < els.length; i++) {
+            if (els[i].type === 'checkbox') return els[i].checked;
+            if (els[i].type === 'radio' && els[i].checked) return els[i].value;
+        }
+        return null;
+    }
+
+    // Taslaktaki seçimi geri koyar. Radyoda yalnız değeri tutan işaretlenir
+    // (gruptaki öbürü kendiliğinden kalkar); tutan yoksa varsayılan kalır.
+    function restoreChoice(n, v) {
+        var els = document.getElementsByName(n);
+        for (var i = 0; i < els.length; i++) {
+            if (els[i].type === 'checkbox' && typeof v === 'boolean') els[i].checked = v;
+            if (els[i].type === 'radio' && els[i].value === v) els[i].checked = true;
+        }
+    }
 
     // .keep-draft: politika kutusunun İÇİNDEKİ bağlantılar (Veri Silme,
     // Google izinleri…). Kutunun kendisi sayfadan ayrılmıyor, taslağa gerek
@@ -1099,6 +1323,10 @@ else
             DRAFT_FIELDS.forEach(function (n) {
                 var el = fieldByName(n);
                 if (el && el.value) d[n] = el.value;
+            });
+            DRAFT_CHOICES.forEach(function (n) {
+                var c = choiceOf(n);
+                if (c !== null) d[n] = c;
             });
             try { sessionStorage.setItem(DRAFT_KEY, JSON.stringify(d)); } catch (_) { }
         });
@@ -1114,19 +1342,62 @@ else
                 // postalanan değer taslaktan daha taze.
                 if (el && !el.value && draft[n]) el.value = draft[n];
             });
+            DRAFT_CHOICES.forEach(function (n) {
+                if (n in draft) restoreChoice(n, draft[n]);
+            });
             // İlçe listesi ile bağlı — il taslaktan geldiyse yeniden daralt.
             if (draft['Input.City'] && citySel.value === draft['Input.City'])
-                fillDistricts(citySel.value, draft['Input.District'] || '');
+                fillDistrictsOf(districtSel, citySel.value, draft['Input.District'] || '');
+            if (invoiceOn && draft['Input.InvoiceCity'] && invCitySel.value === draft['Input.InvoiceCity'])
+                fillDistrictsOf(invDistrictSel, invCitySel.value, draft['Input.InvoiceDistrict'] || '');
             sessionStorage.removeItem(DRAFT_KEY); // tek kullanımlık
         }
     } catch (_) { }
 
     citySel.addEventListener('change', function () {
-        fillDistricts(citySel.value, '');
+        fillDistrictsOf(districtSel, citySel.value, '');
         showError(citySel, '');
         showError(districtSel, '');
     });
     districtSel.addEventListener('change', function () { showError(districtSel, ''); });
+
+    // Fatura türüne göre görünürlük (prototipin sync()'i). Seçilmeyen tarafın
+    // girdileri disabled: gönderilmez, gönderim kapısına girmez. İşaretli radyo
+    // yoksa Bireysel sayılır (sunucu da öyle sayıyor). Ayrı fatura adresi yalnız
+    // Kurumsal + "aynı" işaretsizken görünür ve etkin; fatura ilçesi, kargo ilçesi
+    // gibi, il seçilene dek kapalı. Seçili segmentin etiketi is-on (:has yedeği).
+    function syncInvoice() {
+        var company = kindCompany.checked;
+        var separate = company && !sameAddr.checked;
+        personalPart.hidden = company;
+        if (tckn) tckn.disabled = company;
+        companyPart.hidden = !company;
+        invAddrPart.hidden = !separate;
+        Array.prototype.forEach.call(companyPart.querySelectorAll('input, select, textarea'), function (el) {
+            el.disabled = invAddrPart.contains(el) ? !separate : !company;
+        });
+        if (separate && !(ILCE[invCitySel.value] || []).length) invDistrictSel.disabled = true;
+        kindPersonal.parentNode.classList.toggle('is-on', kindPersonal.checked);
+        kindCompany.parentNode.classList.toggle('is-on', kindCompany.checked);
+    }
+
+    if (invoiceOn) {
+        invCitySel.addEventListener('change', function () {
+            fillDistrictsOf(invDistrictSel, invCitySel.value, '');
+            showError(invCitySel, '');
+            showError(invDistrictSel, '');
+        });
+        invDistrictSel.addEventListener('change', function () { showError(invDistrictSel, ''); });
+        [kindPersonal, kindCompany].forEach(function (r) {
+            r.addEventListener('change', syncInvoice);
+            // :focus-visible yedeği (.is-focus).
+            r.addEventListener('focus', function () { r.parentNode.classList.add('is-focus'); });
+            r.addEventListener('blur', function () { r.parentNode.classList.remove('is-focus'); });
+        });
+        sameAddr.addEventListener('change', syncInvoice);
+        // Taslak geri yüklendikten sonra: geri gelen seçim görünürlüğü belirlesin.
+        syncInvoice();
+    }
 
     // (f) KVKK aydınlatma onayı — zorunlu. Kutudaki `required` tarayıcıda
     // zaten durduruyor; aşağıdaki kapı yalnız tarayıcı doğrulaması devre
@@ -1190,12 +1461,34 @@ else
             if (!firstBad) firstBad = districtSel;
         }
 
-        // TCKN bos birakilabilir; doluysa gecerli olmali.
-        if (tckn) {
+        // TCKN bos birakilabilir; doluysa gecerli olmali. Kurumsal seçiliyken
+        // alan disabled: gönderilmez, denetlenmez (sunucu da denetlemiyor).
+        if (tckn && !tckn.disabled) {
             tckn.value = (tckn.value || '').trim();
             var tMsg = tcknError(tckn.value);
             showError(tckn, tMsg);
             if (tMsg) { bad.push('TC Kimlik No'); if (!firstBad) firstBad = tckn; }
+        }
+
+        // Kurumsal: VKN/TCKN, vergi dairesi ve firma adı zorunlu; "aynı" işaretsizse
+        // fatura ili, il seçiliyse fatura ilçesi ve fatura adresi (CompanyInvoiceRules).
+        if (invoiceOn && kindCompany.checked) {
+            taxNo.value = (taxNo.value || '').trim();
+            var invoiceChecks = [
+                [taxNo, taxNoError(taxNo.value)],
+                [taxOffice, taxOffice.value.trim() ? '' : 'Vergi dairesi gerekli.'],
+                [invTitle, invTitle.value.trim() ? '' : 'Firma adı gerekli.']
+            ];
+            if (!sameAddr.checked) {
+                invoiceChecks.push([invCitySel, invCitySel.value ? '' : 'Fatura ili seçin.']);
+                if (invCitySel.value)
+                    invoiceChecks.push([invDistrictSel, invDistrictSel.value ? '' : 'Fatura ilçesi seçin.']);
+                invoiceChecks.push([invAddress, invAddress.value.trim() ? '' : 'Fatura adresi gerekli.']);
+            }
+            invoiceChecks.forEach(function (c) {
+                showError(c[0], c[1]);
+                if (c[1]) { bad.push(labelOf(c[0])); if (!firstBad) firstBad = c[0]; }
+            });
         }
 
         // Bağlı kimlik çipi var mı? Sınıf adı yalnız birleştirilmiş biçimde bırakılır;
