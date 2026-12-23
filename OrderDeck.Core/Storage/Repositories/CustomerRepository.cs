@@ -2042,30 +2042,33 @@ public sealed class CustomerRepository
     /// <summary>
     /// Göç 055: bekleyen yönlendirmesi <paramref name="canonicalId"/>'ye varan yerel satırlar. Her adım önce
     /// <c>CustomerRedirect</c>'ten (U12) çözülür; çözülen Id yerelde kendisi de bekleyen bir kaynaksa onun hedefinden sürer
-    /// (T → R beklerken R de S'yi bekliyorsa T, S'nin kopyasıdır). Döngüye karşı adım sınırı bekleyen satır sayısıdır.
+    /// (T → R beklerken R de S'yi bekliyorsa T, S'nin kopyasıdır).
+    /// <para><b>Tablo taranmaz (W7I inceleme K1):</b> asıl kayıttan geriye yürünür. Bir satır, hedefi ileri çözümle asıl kayda ya da
+    /// bulunmuş bir kopyaya çözülüyorsa kopyadır; yürüyüş yeni kopya kalmayınca biter (döngü ve sonu asıl kayda varmayan zincir
+    /// kendiliğinden dışarıda kalır). Her adımın adayları dizinle okunur (<see cref="CustomerIdSql.PendingResolvingTo"/>), kesin
+    /// eşleşmeyi ileri çözüm süzer: küme eski tam taramayla (her satırdan ileri yürüyüş) aynıdır, iş yalnız kopyalar ve adaylar
+    /// kadardır. Silme öğesi başına koşar; bekleyen tablo lisansa katılan bilgisayarın ilk tam gönderiminde binlerce satıra
+    /// büyüyebilir.</para>
     /// </summary>
     private static List<string> PendingCopiesOf(IDbConnection conn, IDbTransaction tx, string canonicalId)
     {
-        var next = conn.Query<(string FromId, string ToId)>("SELECT FromId, ToId FROM CustomerPendingRedirect", transaction: tx)
-            .ToDictionary(p => p.FromId, p => p.ToId, StringComparer.Ordinal);
-        if (next.Count == 0) return [];
         string Resolve(string id)
             => conn.ExecuteScalar<string>($"SELECT {CustomerIdSql.Resolve("@id")}", new { id }, tx) ?? id;
         var canonical = Resolve(canonicalId);
         var copies = new List<string>();
-        foreach (var (fromId, toId) in next)
+        var found = new HashSet<string>(StringComparer.Ordinal);
+        var walked = new HashSet<string>(StringComparer.Ordinal) { canonical };
+        var frontier = new Queue<string>();
+        frontier.Enqueue(canonical);
+        while (frontier.TryDequeue(out var at))
         {
-            var at = toId;
-            for (var hop = 0; hop <= next.Count; hop++)
+            foreach (var (fromId, toId) in conn.Query<(string FromId, string ToId)>(
+                         CustomerIdSql.PendingResolvingTo("@id"), new { id = at }, tx).ToList())
             {
-                at = Resolve(at);
-                if (string.Equals(at, canonical, StringComparison.Ordinal))
-                {
-                    copies.Add(fromId);
-                    break;
-                }
-                if (!next.TryGetValue(at, out var after)) break;
-                at = after;
+                if (found.Contains(fromId) || !string.Equals(Resolve(toId), at, StringComparison.Ordinal)) continue;
+                found.Add(fromId);
+                copies.Add(fromId);
+                if (walked.Add(fromId)) frontier.Enqueue(fromId);
             }
         }
         return copies;

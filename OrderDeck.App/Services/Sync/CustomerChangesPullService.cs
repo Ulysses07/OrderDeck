@@ -134,11 +134,12 @@ public sealed class CustomerChangesPullService
     private int _pagesThisRound;
     private bool _feedAdvancedThisRound;
     /// <summary>Bu turda silmelerle metni boşaltılan etiket sayısı (§9, W2-02; ayar kapalıyken hep 0). Geç bağlanan kopyanınki
-    /// dahil (<see cref="_lateCopiesScrubbedThisRound"/>).</summary>
+    /// (<see cref="_lateCopiesScrubbedThisRound"/>) ve yerelde silinmiş asıl kayda taşınan kopyanınki (W7I inceleme S2) dahil.</summary>
     private int _labelTextsScrubbedThisRound;
     /// <summary>Bu turda yönlendirmesi, silme kararı ondan ÖNCE inmiş (yerelde açılmamış) asıl kayda bağlanan ve bağlandığı işlemde
-    /// silme kuralıyla boşalan kopya sayısı (göç 055, bütün dal düzeltmesi madde 31, 72). O silme kararının bu kopyaya uygulanışıdır:
-    /// turun KVKK silme sayımına girer (<see cref="LogTally"/>).</summary>
+    /// silme kuralıyla boşalan kopya sayısı (göç 055, bütün dal düzeltmesi madde 31, 72). O silme kararının bu kopyaya uygulanışıdır,
+    /// yeni bir karar değil: günlükte kendi satırında sayılır (<see cref="LogTally"/>). Karar sayısına eklenseydi aynı son hâl öğe
+    /// sırasına göre farklı sayılırdı (silme öğesi yönlendirmeden önce gelirse iki, sonra gelirse bir; W7I inceleme K3).</summary>
     private int _lateCopiesScrubbedThisRound;
     private bool _offlineLogged;
     private bool _environmentErrorLogged;
@@ -450,7 +451,8 @@ public sealed class CustomerChangesPullService
         var id = item.Id.ToString("N");
 
         // 1) Kopya satırı YALNIZ yönlendirmedir (S12): PurgedAt'e de alanlara da bakılmaz. Kopyayı silme kararı önceden inmiş
-        //    asıl kayda bağlarsa kopya aynı işlemde boşalır (madde 31); sayıları turun KVKK sayımına (madde 72).
+        //    asıl kayda bağlarsa kopya aynı işlemde boşalır (madde 31); yerelde silinmiş asıl kayda taşırsa etiket metni boşalır
+        //    (W7I inceleme S2). Sayılar turun günlüğüne (madde 72; geç bağlanan kopya kendi satırında, K3).
         if (item.MergedIntoId is { } target)
         {
             var redirect = _sync.ApplyFeedRedirect(id, target.ToString("N"), pushWatermark, now,
@@ -761,8 +763,9 @@ public sealed class CustomerChangesPullService
 
     /// <summary>Tek satır, yalnız sayılar — kişisel veri yok. Silme satırı ayrı: silmenin
     /// sahaya indiğinin tek kanıtı bu günlük (eski ingest'le aynı). Takılma (durma/meşgul) burada
-    /// değil: eşiğe kadar Debug, eşikte bir uyarı (I-1). Geç bağlanan kopyanın boşaltılması (madde 72) silme sayımına girer:
-    /// önceden inmiş bir silme kararının o kopyaya uygulanışıdır.</summary>
+    /// değil: eşiğe kadar Debug, eşikte bir uyarı (I-1). Geç bağlanan kopyanın boşaltılması (madde 72) kendi satırında: önceden
+    /// inmiş bir silme kararının o kopyaya uygulanışıdır, karar sayısına eklenmez (sayı öğe sırasına bağlı olurdu, W7I inceleme
+    /// K3).</summary>
     private void LogTally(Dictionary<FeedApplyResult, int> t)
     {
         int N(FeedApplyResult r) => t.GetValueOrDefault(r);
@@ -774,9 +777,12 @@ public sealed class CustomerChangesPullService
                 N(FeedApplyResult.Inserted), N(FeedApplyResult.Updated), N(FeedApplyResult.Rekeyed),
                 N(FeedApplyResult.Converted), N(FeedApplyResult.SkippedProvisional), N(FeedApplyResult.Deferred),
                 N(FeedApplyResult.Skipped));
-        var purges = N(FeedApplyResult.Purged) + _lateCopiesScrubbedThisRound;
-        if (purges > 0)
-            _log.LogInformation("KVKK silme: {Count} silme kararı uygulandı", purges);
+        if (N(FeedApplyResult.Purged) > 0)
+            _log.LogInformation("KVKK silme: {Count} silme kararı uygulandı", N(FeedApplyResult.Purged));
+        if (_lateCopiesScrubbedThisRound > 0)
+            _log.LogInformation(
+                "KVKK silme: {Count} geç bağlanan kopya, silme kararı önceden inmiş asıl kayda bağlanınca silme kuralıyla boşaltıldı",
+                _lateCopiesScrubbedThisRound);
         if (_labelTextsScrubbedThisRound > 0)
             _log.LogInformation("KVKK metin boşaltma: {Count} etiketin takma adı ve yorumu boşaltıldı (ScrubOrderTextOnPurge)",
                 _labelTextsScrubbedThisRound);

@@ -176,13 +176,25 @@ public sealed class WpfCustomerProjectionSyncServiceTests
     private sealed class FaultyFactory(IDbConnectionFactory inner) : IDbConnectionFactory
     {
         private Exception? _next;
+        private int _skip;
 
-        public void FailNextOpen(Exception ex) => _next = ex;
+        public void FailNextOpen(Exception ex) => FailOpenAfter(0, ex);
+
+        /// <summary>Hata, <paramref name="skip"/> başarılı <c>Open</c>'dan sonraki ilk <c>Open</c>'da bir kez fırlatılır (ör. bir
+        /// yanıtın ilk taşıması geçer, ikincisi düşer).</summary>
+        public void FailOpenAfter(int skip, Exception ex)
+        {
+            Volatile.Write(ref _skip, skip);
+            Volatile.Write(ref _next, ex);
+        }
 
         public System.Data.IDbConnection Open()
         {
-            var ex = Interlocked.Exchange(ref _next, null);
-            if (ex is not null) throw ex;
+            if (Volatile.Read(ref _next) is not null && Interlocked.Decrement(ref _skip) < 0)
+            {
+                var ex = Interlocked.Exchange(ref _next, null);
+                if (ex is not null) throw ex;
+            }
             return inner.Open();
         }
     }
@@ -1137,6 +1149,57 @@ public sealed class WpfCustomerProjectionSyncServiceTests
         (c.Phone, c.FullName).Should().Be(((string?)null, (string?)null));
         var kvkk = log.Entries.Where(e => e.Message.Contains("KVKK")).ToList();
         kvkk.Should().ContainSingle("boşaltma tek bir satırla görünür");
+        kvkk[0].Level.Should().Be(LogLevel.Information);
+        kvkk[0].Message.Should().Contain("1 kopya");
+        kvkk[0].Full.Should().NotContain(local).And.NotContain(real, "günlük yalnız sayı taşır");
+    }
+
+    /// <summary>
+    /// W7I inceleme K6 (madde 72): yanıtın ilk yönlendirmesi kopyayı silme kararı önceden inmiş asıl kayda bağlar, kopya aynı
+    /// işlemde boşalır ve işlem commit edilir; ikinci yönlendirmenin taşıması kilit çekişmesine takılır. Tur imleci ilerletmeden
+    /// biter, ama commit edilmiş boşaltma görünür kalır: tek Information satırı, yalnız sayılar.
+    /// </summary>
+    [Fact]
+    public async Task SyncOnce_kilit_cekismesiyle_erken_biten_partide_commit_edilmis_bosaltma_gunlukte_gorunur()
+    {
+        var copy = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var log = new CapturingLogger<WpfCustomerProjectionSyncService>();
+        FaultyFactory? faults = null;
+        var fx = Build(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/me/licenses") return FakeHttpMessageHandler.Json(200, LicensesJson());
+            if (path.Contains("/wpf-customers/sync"))
+            {
+                // İlk taşıma geçer (boşaltma commit edilir), ikincisi kilide takılır.
+                faults!.FailOpenAfter(1, new SqliteException("database is locked", 5));
+                return FakeHttpMessageHandler.Json(200, RedirectsRespJson((copy, canonical), (other, Guid.NewGuid())));
+            }
+            return FakeHttpMessageHandler.Empty(404);
+        }, syncFactory: db => faults = new FaultyFactory(db), log: log);
+        using var _d = fx.Db;
+        var local = copy.ToString("N");
+        var real = canonical.ToString("N");
+        fx.Customers.Insert(MakeCustomer(1000, id: local, username: "ornekhesap") with
+        {
+            Phone = TestPhone.NewE164(), FullName = $"ad-{Guid.NewGuid():N}",
+        });
+        fx.Customers.Insert(MakeCustomer(1001, id: other.ToString("N"), username: "baskahesap"));
+        const long purgedAt = 1_790_000_000;
+        fx.Customers.RecordPurge("instagram", "ornek_hesap", purgedAt, out _, out _, customerId: real);
+        fx.Sync.ApplyPurgedCanonical(real, "instagram", "ornek_hesap", purgedAt, pushWatermark: long.MaxValue,
+                nowUnix: 1_791_000_000)
+            .Should().Be(FeedApplyResult.Unchanged, "ön koşul: asıl kayıt yerelde açılmadı, silinmiş asıl kayıt olarak hatırlandı");
+
+        await fx.Svc.SyncOnceAsync(CancellationToken.None);
+
+        fx.Cursors.Get(WpfCustomerProjectionSyncService.CursorName, TestLicenseKey).Should().BeNull(
+            "kilit çekişmesinde imleç ilerlemez");
+        PurgedAt(fx, local).Should().Be(purgedAt, "ilk yönlendirmenin boşaltması commit edildi");
+        var kvkk = log.Entries.Where(e => e.Message.Contains("KVKK")).ToList();
+        kvkk.Should().ContainSingle("erken biten partide de commit edilmiş boşaltma görünür");
         kvkk[0].Level.Should().Be(LogLevel.Information);
         kvkk[0].Message.Should().Contain("1 kopya");
         kvkk[0].Full.Should().NotContain(local).And.NotContain(real, "günlük yalnız sayı taşır");
