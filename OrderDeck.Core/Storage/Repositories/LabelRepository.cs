@@ -946,6 +946,32 @@ public sealed class LabelRepository
     public IReadOnlyList<PeriodAccountRow> GetPeriodAccountRows(long fromUnix, long toUnix)
     {
         using var conn = _factory.Open();
+        return ReadPeriodAccountRows(conn, null, fromUnix, toUnix);
+    }
+
+    /// <summary>
+    /// Dönem raporunun iki okuması, dönem satırları (<see cref="GetPeriodAccountRows"/>) ve şirket adına fatura adayları
+    /// (<see cref="GetPeriodInvoiceCandidates"/>), AYNI SQLite görüntüsünden: tek ertelenmiş okuma işlemi (yazma kilidi
+    /// almaz; WAL'da yazarı bekletmez). Ayrı bağlantılarla okunsalardı araya giren bir yazım (senkronla gelen grup
+    /// değişikliği, başka bilgisayarın iptal ettiği etiket) satırlardaki kişiyi adaylarda bulunmaz kılar; kişi bloksuz
+    /// sayılır, şirket müşterisine varsayılan TCKN'li bireysel e-Fatura satırı yazılırdı. Ekran bunu okur.
+    /// </summary>
+    public (IReadOnlyList<PeriodAccountRow> Rows, IReadOnlyList<InvoiceBlockCandidate> Candidates)
+        GetPeriodReportSource(long fromUnix, long toUnix)
+    {
+        using var conn = _factory.Open();
+        using var tx = conn is Microsoft.Data.Sqlite.SqliteConnection sqlite
+            ? sqlite.BeginTransaction(deferred: true)
+            : conn.BeginTransaction();
+        var rows = ReadPeriodAccountRows(conn, tx, fromUnix, toUnix);
+        var candidates = ReadPeriodInvoiceCandidates(conn, tx, fromUnix, toUnix);
+        tx.Commit();
+        return (rows, candidates);
+    }
+
+    private static IReadOnlyList<PeriodAccountRow> ReadPeriodAccountRows(
+        IDbConnection conn, IDbTransaction? tx, long fromUnix, long toUnix)
+    {
         // Pozitif-parametreli record yerine DTO: SQLite aggregate kolonlarının
         // (COUNT/SUM) bildirilen tipi yok, Dapper ctor eşleştirmesinde byte[]'e
         // düşüyor. Property set'i tip dönüşümünü yapar — repo'nun diğer
@@ -973,7 +999,7 @@ public sealed class LabelRepository
               WHERE {PeriodLabelFilter}
               GROUP BY l.CustomerId, l.Platform, date(l.PrintedAt, 'unixepoch', 'localtime')
               ORDER BY SUM(l.Price) DESC",
-            new { fromUnix, toUnix }).ToList();
+            new { fromUnix, toUnix }, tx).ToList();
 
         return rows.Select(r => new PeriodAccountRow(
             r.CustomerId, r.GroupId, r.Platform, r.Username, r.DisplayName,
@@ -996,8 +1022,10 @@ public sealed class LabelRepository
     /// alışverişi olan satırların (<see cref="GetPeriodAccountRows"/>'un süzgeci, <see cref="PeriodLabelFilter"/>)
     /// kişilerinin silinmemiş BÜTÜN satırları, dönemde etiketi olmayanlar dahil. Formu Instagram'la doldurup telefonla
     /// aynı gruba düşmüş TikTok hesabından alışveriş yapan müşterinin bloğu Instagram satırındadır. Her aday bloğu (vergi
-    /// nosu boşsa null), damgası ve Ad Soyad'ıyla (şahıs şirketinin faturadaki adı). Kişiye indirgeme ve blok seçimi
-    /// <see cref="PeriodReportBuilder.InvoicesByPerson"/>'ın işi. Tek sorgu.
+    /// nosu boşsa null), damgası, Ad Soyad'ı (şahıs şirketinin faturadaki adı), kargo adresinin üç parçası ve e-postasıyla
+    /// (dönem satırlarında yokken kişinin adresi ve e-postası; formu hiç görmemiş TikTok satırında üçü de yoktur). Kişiye
+    /// indirgeme ve blok seçimi <see cref="PeriodReportBuilder.InvoicesByPerson"/>'ın işi. Tek sorgu; ekran satırlarla
+    /// aynı görüntüden okur (<see cref="GetPeriodReportSource"/>).
     /// <list type="bullet">
     /// <item>Kişi: dönem satırının kendisi ve dönem satırlarının boş olmayan <c>GroupId</c>'leriyle HAM eşitlikteki
     ///   satırlar (<see cref="CustomerGroup"/>; SQL'de <c>TRIM</c> eşlemesi yok, gerekçe <see cref="PaymentPersonSql"/>'de).
@@ -1011,6 +1039,12 @@ public sealed class LabelRepository
     public IReadOnlyList<InvoiceBlockCandidate> GetPeriodInvoiceCandidates(long fromUnix, long toUnix)
     {
         using var conn = _factory.Open();
+        return ReadPeriodInvoiceCandidates(conn, null, fromUnix, toUnix);
+    }
+
+    private static IReadOnlyList<InvoiceBlockCandidate> ReadPeriodInvoiceCandidates(
+        IDbConnection conn, IDbTransaction? tx, long fromUnix, long toUnix)
+    {
         var rows = conn.Query<PeriodInvoiceCandidateDto>(
             $@"WITH PeriodCustomer AS (
                   SELECT DISTINCT c.Id, c.GroupId
@@ -1018,6 +1052,7 @@ public sealed class LabelRepository
                   JOIN Customer c ON c.Id = l.CustomerId
                   WHERE {PeriodLabelFilter})
               SELECT c.Id AS CustomerId, c.GroupId, c.FullName,
+                     c.Address, c.City, c.District, c.Email,
                      c.InvoiceTitle, c.InvoiceTaxNumber, c.InvoiceTaxOffice, c.InvoiceEInvoiceDeclared,
                      c.InvoiceAddressSameAsShipping, c.InvoiceCity, c.InvoiceDistrict, c.InvoiceAddress,
                      c.InvoiceChangedAt
@@ -1025,7 +1060,7 @@ public sealed class LabelRepository
               WHERE c.PurgedAt IS NULL
                 AND (c.Id IN (SELECT Id FROM PeriodCustomer)
                      OR c.GroupId IN (SELECT GroupId FROM PeriodCustomer WHERE GroupId <> ''))",
-            new { fromUnix, toUnix });
+            new { fromUnix, toUnix }, tx);
 
         return rows.Select(r => new InvoiceBlockCandidate(
                 r.CustomerId,
@@ -1036,7 +1071,11 @@ public sealed class LabelRepository
                     CustomerRepository.Flag(r.InvoiceAddressSameAsShipping),
                     r.InvoiceCity, r.InvoiceDistrict, r.InvoiceAddress),
                 r.InvoiceChangedAt,
-                r.FullName))
+                FullName: r.FullName,
+                Address: r.Address,
+                City: r.City,
+                District: r.District,
+                Email: r.Email))
             .ToList();
     }
 
@@ -1421,6 +1460,10 @@ public sealed class LabelRepository
         public string CustomerId { get; init; } = "";
         public string? GroupId { get; init; }
         public string? FullName { get; init; }
+        public string? Address { get; init; }
+        public string? City { get; init; }
+        public string? District { get; init; }
+        public string? Email { get; init; }
         public string? InvoiceTitle { get; init; }
         public string? InvoiceTaxNumber { get; init; }
         public string? InvoiceTaxOffice { get; init; }

@@ -42,7 +42,7 @@
                     Margin="{StaticResource OD.Pad.X5}"
                     Command="{Binding LoadCommand}"/>
 
-            <CheckBox Content="Yalnızca adı bilinenler"
+            <CheckBox Content="Yalnızca fatura bilgisi tam olanlar"
                       Style="{StaticResource OD.CheckBox}"
                       IsChecked="{Binding OnlyInvoiceReady}"
                       VerticalAlignment="Center"/>
@@ -92,10 +92,10 @@
                 <Run Text=" kişi · "/>
                 <Run Text="{Binding CompleteCount, Mode=OneWay}" FontWeight="Bold"
                      Foreground="{StaticResource OD.Brush.Success}"/>
-                <Run Text=" adı var / "/>
+                <Run Text=" fatura bilgisi tam / "/>
                 <Run Text="{Binding MissingCount, Mode=OneWay}" FontWeight="Bold"
                      Foreground="{StaticResource OD.Brush.AccentHot}"/>
-                <Run Text=" adı yok · "/>
+                <Run Text=" eksik · "/>
                 <Run Text="{Binding OrderCount, Mode=OneWay}" FontWeight="Bold"
                      Foreground="{StaticResource OD.Brush.Text}"/>
                 <Run Text=" sipariş · "/>

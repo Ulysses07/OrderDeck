@@ -82,7 +82,7 @@ public sealed class PeriodReportSheetsTests
         ws.Cell(3, 28).GetString().Should().Be("İstanbul");
         ws.Cell(3, 29).GetString().Should().Be("Kadıköy");
         ws.Cell(3, 30).GetString().Should().Be("Moda Cad. 5");
-        ws.Cell(3, 35).GetString().Should().BeEmpty();
+        ws.Cell(3, 35).DataType.Should().Be(XLDataType.Blank, "bloğu olmayan satırda 35 bugünkü gibi hiç yazılmaz");
     }
 
     [Fact]

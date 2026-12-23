@@ -171,11 +171,20 @@ public sealed record PeriodInvoiceRow(
 
 /// <summary>
 /// Dönem raporunda bir kişinin şirket adına fatura bloğu (<see cref="PeriodReportBuilder.InvoicesByPerson"/>): kişinin
-/// satırları arasında <see cref="InvoiceBlockRule"/>'un kazananının bloğu. <see cref="OwnerFullName"/> kazanan adayın
-/// kırpılmış Ad Soyad'ı, yani bloğu yazan formun satırınınki (spec 2026-12-23 §6: faturadaki ad formun Ad Soyad'ı);
-/// dönem satırlarında ad yoksa kişinin adı odur.
+/// satırları arasında <see cref="InvoiceBlockRule"/>'un kazananının bloğu. <c>Owner*</c> kazanan adayın satırının
+/// kırpılmış değerleri, yani bloğu yazan formun satırınınki (form Ad Soyad'ı, kargo adresini ve e-postayı aynı satırlara
+/// yazar): <see cref="OwnerFullName"/> Ad Soyad (spec 2026-12-23 §6: faturadaki ad formun Ad Soyad'ı); kargo adresinin üç
+/// parçası ve <see cref="OwnerEmail"/> (spec §6: e-Arşiv formdaki e-postayla iletilir). Dönem satırlarında ad, adres ya da
+/// e-posta yoksa kişinin değeri bunlardır (spec §8 örneği: alışveriş formu hiç görmemiş, gruba telefonla ya da elle
+/// bağlanmış TikTok hesabından).
 /// </summary>
-public sealed record PersonInvoice(InvoiceBlock Block, string? OwnerFullName);
+public sealed record PersonInvoice(
+    InvoiceBlock Block,
+    string? OwnerFullName,
+    string? OwnerAddress = null,
+    string? OwnerCity = null,
+    string? OwnerDistrict = null,
+    string? OwnerEmail = null);
 
 /// <summary>
 /// Hesap+gün bazlı ham satırları iki görünüme indirger. Veritabanından ayrı
@@ -224,7 +233,7 @@ public static class PeriodReportBuilder
     /// (<c>LabelRepository.GetPeriodInvoiceCandidates</c>) raporun kişi anahtarıyla (<see cref="PersonKeyOf"/>)
     /// gruplanır, kişinin bloğu kartla aynı kuralla seçilir (<see cref="InvoiceBlockRule.PickCandidate"/>: en yeni
     /// damgalı aday, BÜTÜN). Kazananın bloğu boşsa (kaldırılmış) kişi sözlükte yoktur.
-    /// <see cref="PersonInvoice.OwnerFullName"/> kazanan adayın kırpılmış Ad Soyad'ı.
+    /// <see cref="PersonInvoice"/>'ın <c>Owner*</c> değerleri kazanan adayın satırından, kırpılmış.
     /// <para>Bilinçli sınır: kart kişiyi <see cref="CustomerGroup"/> ile (ham GroupId), rapor bugünkü
     /// <see cref="PersonKeyOf"/> ile (kırpılmış) belirler; #603 bu farka bilerek dokunmadı. Kenarında boşluk olan bir
     /// GroupId'de ikisi ayrışabilir; hiçbir yazım yolu böyle değer üretmez (<c>Guid.ToString("N")</c>).</para>
@@ -235,7 +244,8 @@ public static class PeriodReportBuilder
         foreach (var person in candidates.GroupBy(c => PersonKeyOf(c.CustomerId, c.GroupId), StringComparer.Ordinal))
         {
             if (InvoiceBlockRule.PickCandidate(person) is { Block: { } block } winner)
-                byPerson.Add(person.Key, new PersonInvoice(block, Clean(winner.FullName)));
+                byPerson.Add(person.Key, new PersonInvoice(block, Clean(winner.FullName),
+                    Clean(winner.Address), Clean(winner.City), Clean(winner.District), Clean(winner.Email)));
         }
         return byPerson;
     }
@@ -278,17 +288,21 @@ public static class PeriodReportBuilder
     /// <summary>Kargo adresinin üç parçası (sokak, il, ilçe). Bugünkü kural alan alan (<paramref name="pick"/>). Bloğu
     /// "kargo adresiyle aynı" olan kişide fatura adresi budur ve BÜTÜN alınır: üç parçadan en az birini taşıyan en son
     /// görülen (<see cref="PeriodAccountRow.LastSeenAt"/>) satırın üç parçası. Alan alan seçim farklı hesapların
-    /// parçalarını şirket faturasında karıştırırdı.</summary>
+    /// parçalarını şirket faturasında karıştırırdı. Hiçbir dönem satırı adres parçası taşımıyorsa (alışveriş formu hiç
+    /// görmemiş, gruba telefonla ya da elle bağlanmış hesaptan) bloğu yazan formun satırının üç parçası, yine BÜTÜN
+    /// (<see cref="PersonInvoice.OwnerAddress"/>): yoksa şirket faturası adressiz çıkardı.</summary>
     private static (string? Address, string? City, string? District) ShippingAddressOf(
-        IEnumerable<PeriodAccountRow> rows, Func<Func<PeriodAccountRow, string?>, string?> pick, InvoiceBlock? invoice)
+        IEnumerable<PeriodAccountRow> rows, Func<Func<PeriodAccountRow, string?>, string?> pick, PersonInvoice? invoice)
     {
-        if (invoice is not { AddressSameAsShipping: true })
+        if (invoice is not { Block.AddressSameAsShipping: true })
             return (pick(r => r.Address), pick(r => r.City), pick(r => r.District));
 
         var latest = rows
             .OrderByDescending(r => r.LastSeenAt)
             .FirstOrDefault(r => Clean(r.Address) is not null || Clean(r.City) is not null || Clean(r.District) is not null);
-        return latest is null ? (null, null, null) : (Clean(latest.Address), Clean(latest.City), Clean(latest.District));
+        return latest is null
+            ? (invoice.OwnerAddress, invoice.OwnerCity, invoice.OwnerDistrict)
+            : (Clean(latest.Address), Clean(latest.City), Clean(latest.District));
     }
 
     /// <summary>Ad: bugünkü kural (dönem satırlarından en son görülen dolu ad); boşsa ve kişinin bloğu varsa bloğu yazan
@@ -297,11 +311,16 @@ public static class PeriodReportBuilder
     private static string? FullNameOf(Func<Func<PeriodAccountRow, string?>, string?> pick, PersonInvoice? invoice)
         => pick(r => r.FullName) ?? invoice?.OwnerFullName;
 
+    /// <summary>E-posta: <see cref="FullNameOf"/> gibi, bugünkü kural; boşsa ve kişinin bloğu varsa bloğu yazan formun
+    /// satırınınki (<see cref="PersonInvoice.OwnerEmail"/>; spec 2026-12-23 §6: e-Arşiv formdaki e-postayla iletilir).</summary>
+    private static string? EmailOf(Func<Func<PeriodAccountRow, string?>, string?> pick, PersonInvoice? invoice)
+        => pick(r => r.Email) ?? invoice?.OwnerEmail;
+
     private static PeriodCustomerRow BuildPerson(IGrouping<string, PeriodAccountRow> g, PersonInvoice? invoice)
     {
         var pick = PickerFor(g);
         var fullName = FullNameOf(pick, invoice);
-        var shipping = ShippingAddressOf(g, pick, invoice?.Block);
+        var shipping = ShippingAddressOf(g, pick, invoice);
 
         // "Platform/handle": hesap sütunu yalnız gösterimdir (kişi anahtarı GroupId/CustomerId'dir).
         // YouTube kanal kimliği yerine handle yazılır (CustomerIdentity.HandleOf).
@@ -318,7 +337,7 @@ public static class PeriodReportBuilder
             Address:      shipping.Address,
             City:         shipping.City,
             District:     shipping.District,
-            Email:        pick(r => r.Email),
+            Email:        EmailOf(pick, invoice),
             Accounts:     string.Join(", ", accounts),
             DisplayLabel: fullName
                           // Kanal kimliği biçimindeki görünen ad boş sayılır (kimlik bu yoldan da basılmaz).
@@ -350,7 +369,7 @@ public static class PeriodReportBuilder
         // Fatura saati: o gün basılan son etiketin anı — satış o an tamamlanmış
         // sayılır. Yerel saate çevrilir, şablon yerel tarih/saat bekliyor.
         var lastPrinted = g.Max(r => r.LastPrintedAt);
-        var shipping = ShippingAddressOf(g, pick, invoice?.Block);
+        var shipping = ShippingAddressOf(g, pick, invoice);
 
         return new PeriodInvoiceRow(
             PersonKey:   g.Key.Person,
@@ -363,7 +382,7 @@ public static class PeriodReportBuilder
             Address:     shipping.Address,
             City:        shipping.City,
             District:    shipping.District,
-            Email:       pick(r => r.Email),
+            Email:       EmailOf(pick, invoice),
             Invoice:     invoice?.Block);
     }
 }

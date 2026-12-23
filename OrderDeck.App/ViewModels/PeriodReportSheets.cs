@@ -83,7 +83,9 @@ internal static class PeriodReportSheets
             ws.Cell(row, EInvoiceTemplate.BuyerDistrict).Value = inv.BuyerDistrict;
             ws.Cell(row, EInvoiceTemplate.BuyerStreet).Value = inv.BuyerStreet;
             ws.Cell(row, EInvoiceTemplate.BuyerEmail).Value = inv.Email ?? "";
-            ws.Cell(row, EInvoiceTemplate.BuyerTaxOffice).Value = inv.BuyerTaxOffice;
+            // Bloğu olmayan satırda 35 bugünkü gibi hiç yazılmaz (boş metin hücre de değil).
+            if (inv.Invoice is not null)
+                ws.Cell(row, EInvoiceTemplate.BuyerTaxOffice).Value = inv.BuyerTaxOffice;
             ws.Cell(row, EInvoiceTemplate.DeliveryType).Value = "ELEKTRONİK";
 
             ws.Cell(row, EInvoiceTemplate.ItemName).Value = o.ItemName;

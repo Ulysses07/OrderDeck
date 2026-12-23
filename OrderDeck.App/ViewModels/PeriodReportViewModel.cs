@@ -80,11 +80,11 @@ public sealed partial class PeriodReportViewModel : ViewModelBase
     {
         // Aralık kullanıcıya gün bazında sorulur; sorgu [from, to) çalışır,
         // o yüzden bitiş gününün SONU = ertesi günün başlangıcı.
-        var from = ToUnix(FromDate.Date);
-        var to = ToUnix(ToDate.Date.AddDays(1));
-        _rawRows = _labels.GetPeriodAccountRows(from, to);
         // Şirket adına fatura (spec 2026-12-23 §8): blok kişi düzeyinde, kişinin dönemde etiketi olmayan satırlarından da.
-        var invoiceBlocks = PeriodReportBuilder.InvoicesByPerson(_labels.GetPeriodInvoiceCandidates(from, to));
+        // Satırlar ve adaylar aynı görüntüden: arada senkronla değişen grup kişiyi bloksuz bırakmasın.
+        var (rows, candidates) = _labels.GetPeriodReportSource(ToUnix(FromDate.Date), ToUnix(ToDate.Date.AddDays(1)));
+        _rawRows = rows;
+        var invoiceBlocks = PeriodReportBuilder.InvoicesByPerson(candidates);
 
         _allPeople = PeriodReportBuilder.Build(_rawRows, invoiceBlocks);
         _invoices = PeriodReportBuilder.BuildInvoices(_rawRows, invoiceBlocks);

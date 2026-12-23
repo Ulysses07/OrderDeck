@@ -110,15 +110,21 @@ public readonly record struct InvoiceColumns(
 
 /// <summary>
 /// <see cref="InvoiceBlockRule"/>'un tek adayı: kişinin bir müşteri satırının bloğu (<see cref="Block"/>, vergi nosu
-/// boşsa null) ve damgası (<see cref="ChangedAt"/>). <see cref="FullName"/> yalnız Dönem Raporu'nun şahıs şirketi adı
-/// için: kazanan adayın satırının Ad Soyad'ı.
+/// boşsa null) ve damgası (<see cref="ChangedAt"/>). Kalan alanlar yalnız Dönem Raporu için, kazanan adayın satırından
+/// (bloğu yazan formun satırı; kart vermez): <see cref="FullName"/> şahıs şirketinin faturadaki adı; kargo adresinin üç
+/// parçası (<see cref="Address"/>, <see cref="City"/>, <see cref="District"/>) ve <see cref="Email"/>, dönem satırlarında
+/// yokken kişinin adresi ve e-postası (form Instagram'dan, alışveriş formu hiç görmemiş gruptaki TikTok hesabından).
 /// </summary>
 public sealed record InvoiceBlockCandidate(
     string CustomerId,
     string? GroupId,
     InvoiceBlock? Block,
     long? ChangedAt,
-    string? FullName = null);
+    string? FullName = null,
+    string? Address = null,
+    string? City = null,
+    string? District = null,
+    string? Email = null);
 
 /// <summary>
 /// Kişinin fatura bloğu: müşteri kartının ve Dönem Raporu'nun TEK kuralı (spec 2026-12-23 §8; "grup her yerde tek

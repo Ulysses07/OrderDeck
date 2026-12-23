@@ -313,8 +313,14 @@ public class PeriodReportBuilderTests
         title, taxNumber ?? Vkn(), taxOffice, EInvoiceDeclared: false, AddressSameAsShipping: true,
         City: null, District: null, Address: null);
 
+    private const string Email = "ornek@example.com";
+
+    /// <summary>Aday; <paramref name="fullName"/>, adres parçaları ve <paramref name="email"/> adayın satırının (bloğu yazan
+    /// formun satırı) değerleri.</summary>
     private static InvoiceBlockCandidate Candidate(string customerId, string? groupId, InvoiceBlock? block,
-        long? changedAt = 1_000, string? fullName = null) => new(customerId, groupId, block, changedAt, fullName);
+        long? changedAt = 1_000, string? fullName = null, string? address = null, string? city = null,
+        string? district = null, string? email = null)
+        => new(customerId, groupId, block, changedAt, fullName, address, city, district, email);
 
     private static IReadOnlyDictionary<string, PersonInvoice> Invoices(params InvoiceBlockCandidate[] candidates)
         => PeriodReportBuilder.InvoicesByPerson(candidates);
@@ -509,18 +515,26 @@ public class PeriodReportBuilderTests
     [Fact]
     public void Sirket_satiri_donem_satirinda_ad_yokken_de_uretilir()
     {
-        // Spec §8 örneği: form Instagram'dan (blok o satırda), alışveriş telefonla aynı gruba düşmüş adsız TikTok hesabından.
+        // Spec §8 örneği: form Instagram'dan (blok, kargo adresi ve e-posta o satırda), alışveriş telefonla aynı gruba
+        // düşmüş, formu hiç görmemiş TikTok hesabından: dönem satırında ad, adres ve e-posta yok.
         var rows = new[] { Row("tt", "tiktok", "ornekhesap", groupId: "g1") };
-        var invoices = Invoices(Candidate("ig", "g1", Company()), Candidate("tt", "g1", null, changedAt: null));
+        var invoices = Invoices(
+            Candidate("ig", "g1", Company(), address: "Moda Cad. 5", city: "İstanbul", district: "Kadıköy", email: Email),
+            Candidate("tt", "g1", null, changedAt: null));
 
         var person = PeriodReportBuilder.Build(rows, invoices).Should().ContainSingle().Subject;
         person.HasInvoiceInfo.Should().BeTrue("şirkette ad aranmaz");
         person.InvoiceStatusLabel.Should().Be("Tam");
+        (person.Address, person.City, person.District, person.Email)
+            .Should().Be(("Moda Cad. 5", "İstanbul", "Kadıköy", Email), "dönem satırında yok: bloğu yazan formun satırından");
 
         var invoice = PeriodReportBuilder.BuildInvoices(rows, invoices).Should().ContainSingle().Subject;
         invoice.BuyerFirstName.Should().Be(Title);
         invoice.BuyerLastName.Should().BeEmpty();
         invoice.FullName.Should().BeEmpty();
+        // 28–30 ve 33: şirket faturası adressiz ve e-postasız çıkmaz; adres BÜTÜN, tek satırdan.
+        (invoice.BuyerCity, invoice.BuyerDistrict, invoice.BuyerStreet).Should().Be(("İstanbul", "Kadıköy", "Moda Cad. 5"));
+        invoice.Email.Should().Be(Email);
     }
 
     [Fact]
@@ -529,19 +543,31 @@ public class PeriodReportBuilderTests
         var block = Company(TestTckn.NewValid());
         var rows = new[] { Row("tt", "tiktok", "ornekhesap", groupId: "g1") };
 
-        // Bloğu yazan formun satırının Ad Soyad'ı, kırpılmış.
+        // Bloğu yazan formun satırının Ad Soyad'ı, kargo adresi ve e-postası, kırpılmış.
         var named = Invoices(
-            Candidate("ig", "g1", block, fullName: " Örnek Sahip "), Candidate("tt", "g1", null, changedAt: null));
+            Candidate("ig", "g1", block, fullName: " Örnek Sahip ", address: " Moda Cad. 5 ", city: "İstanbul",
+                district: "Kadıköy", email: $" {Email} "),
+            Candidate("tt", "g1", null, changedAt: null));
         var person = PeriodReportBuilder.Build(rows, named).Single();
         person.FullName.Should().Be("Örnek Sahip");
         person.InvoiceStatusLabel.Should().Be("Tam");
+        (person.Address, person.City, person.District, person.Email)
+            .Should().Be(("Moda Cad. 5", "İstanbul", "Kadıköy", Email));
         var invoice = PeriodReportBuilder.BuildInvoices(rows, named).Should().ContainSingle().Subject;
         (invoice.BuyerFirstName, invoice.BuyerLastName).Should().Be(("Örnek", "Sahip"));
+        (invoice.BuyerCity, invoice.BuyerDistrict, invoice.BuyerStreet).Should().Be(("İstanbul", "Kadıköy", "Moda Cad. 5"));
+        invoice.Email.Should().Be(Email);
 
-        // Dönem satırında ad varsa o kazanır (bugünkü kural).
-        var withName = new[] { Row("tt", "tiktok", "ornekhesap", groupId: "g1", fullName: "Deneme Kişi") };
+        // Dönem satırında ad, adres ve e-posta varsa onlar kazanır (bugünkü kural; adres yine tek satırdan BÜTÜN).
+        var withName = new[]
+        {
+            Row("tt", "tiktok", "ornekhesap", groupId: "g1", fullName: "Deneme Kişi", address: "Bağdat Cad. 9",
+                email: "deneme@example.com"),
+        };
         var own = PeriodReportBuilder.BuildInvoices(withName, named).Should().ContainSingle().Subject;
         (own.BuyerFirstName, own.BuyerLastName).Should().Be(("Deneme", "Kişi"));
+        (own.BuyerCity, own.BuyerDistrict, own.BuyerStreet).Should().Be(("", "", "Bağdat Cad. 9"));
+        own.Email.Should().Be("deneme@example.com");
 
         // Adayda da ad yoksa Eksik, satır yok.
         var nameless = Invoices(Candidate("ig", "g1", block));
@@ -560,7 +586,8 @@ public class PeriodReportBuilderTests
             // En yeni hesap ama adresin hiçbir parçası yok: atlanır.
             Row("yt", "youtube", "ornekkanal", groupId: "g1", address: " ", lastSeenAt: 2_000),
         };
-        var invoices = Invoices(Candidate("ig", "g1", Company()));
+        // Bloğu yazan satırın (ig) kendi adresi yalnız hiçbir dönem satırı adres taşımıyorken alınır.
+        var invoices = Invoices(Candidate("ig", "g1", Company(), address: "Eski Adres", city: "İzmir", district: "Bornova"));
 
         var person = PeriodReportBuilder.Build(rows, invoices).Single();
         (person.Address, person.City, person.District).Should().Be(("Moda Cad. 5", (string?)null, (string?)null));

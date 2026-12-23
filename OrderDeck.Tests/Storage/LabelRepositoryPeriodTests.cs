@@ -244,15 +244,16 @@ public class LabelRepositoryPeriodTests
     [Fact]
     public void Fatura_adaylari_donemde_alisverisi_olmayan_grup_uyesini_okur()
     {
-        // Form Instagram'dan (blok ve Ad Soyad o satırda, Görev 7'nin yazarı); alışveriş aynı gruptaki adsız TikTok
-        // hesabından. Instagram satırının dönemde etiketi yok.
+        // Form Instagram'dan (blok, Ad Soyad, kargo adresi ve e-posta o satırda, Görev 7'nin yazarı); alışveriş aynı
+        // gruptaki adsız, adressiz ve e-postasız TikTok hesabından. Instagram satırının dönemde etiketi yok.
+        const string email = "ornek@example.com";
         var (db, labels, customers) = Fx();
         using var _ = db;
         var block = Company();
         var group = customers.UpsertPersonFromIntake(
             new[] { ("instagram", "ornek_hesap", (string?)null) }, "Örnek Müşteri", "Moda Cad. 5", phone: null,
-            email: null, tckn: null, whatsAppConsent: false, smsConsent: false, nowUnix: 1_000, formId: Guid.NewGuid(),
-            submittedAtMs: T1, invoice: block);
+            email: email, tckn: null, whatsAppConsent: false, smsConsent: false, nowUnix: 1_000, formId: Guid.NewGuid(),
+            submittedAtMs: T1, city: "İstanbul", district: "Kadıköy", invoice: block);
         var ig = customers.FindByPlatformAndUsername("instagram", "ornek_hesap")!.Id;
         customers.Insert(Cust("tt", platform: "tiktok", username: "ornekhesap", groupId: group));
         labels.Insert(Lbl("l1", "tt", 100m, printedAt: 1_500, platform: "tiktok"));
@@ -261,10 +262,16 @@ public class LabelRepositoryPeriodTests
 
         candidates.Should().BeEquivalentTo(new[]
         {
-            new InvoiceBlockCandidate(ig, group, block, T1, "Örnek Müşteri"),
-            new InvoiceBlockCandidate("tt", group, Block: null, ChangedAt: null, FullName: null),
+            new InvoiceBlockCandidate(ig, group, block, T1, "Örnek Müşteri", "Moda Cad. 5", "İstanbul", "Kadıköy", email),
+            new InvoiceBlockCandidate("tt", group, Block: null, ChangedAt: null),
         });
-        PeriodReportBuilder.InvoicesByPerson(candidates)[group].Should().Be(new PersonInvoice(block, "Örnek Müşteri"));
+        PeriodReportBuilder.InvoicesByPerson(candidates)[group]
+            .Should().Be(new PersonInvoice(block, "Örnek Müşteri", "Moda Cad. 5", "İstanbul", "Kadıköy", email));
+
+        // Ekranın okuması aynı iki sonucu tek görüntüden verir.
+        var source = labels.GetPeriodReportSource(From, To);
+        source.Candidates.Should().BeEquivalentTo(candidates);
+        source.Rows.Should().BeEquivalentTo(labels.GetPeriodAccountRows(From, To)).And.ContainSingle();
     }
 
     [Fact]
