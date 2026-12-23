@@ -25,23 +25,24 @@ public class CompanyInvoiceRulesTests
     private const string AddressKey = nameof(IntakeFormModel.IntakeFormInput.InvoiceAddress);
 
     // Vergi no VknValidator'dan geçer, iletisi olduğu gibi InvoiceTaxNumber anahtarına düşer (iletilerin metni
-    // VknValidatorTests'te bağlı). 9 rakam, "0" + 10 rakam ve bozuk 11 hane her koşuda üretilir.
+    // VknValidatorTests'te bağlı). 9 rakam, "0" + 10 rakam, kontrol hanesi tutmayan VKN ve TCKN gövdede üretilir; satır
+    // etiketini taşır (InputOf).
     public static TheoryData<string, string> TaxNumberCases => new()
     {
         { "", VknValidator.RequiredMessage },
         { "12a4567890", VknValidator.DigitsMessage },
-        { TestPhone.Digits(9), VknValidator.LengthMessage },
-        { TestVkn.WithWrongCheckDigit(), VknValidator.VknInvalidMessage },
-        { "0" + TestPhone.Digits(10), VknValidator.SoleLeadingZeroMessage },
-        { WithLastDigitPlusOne(TestTckn.NewValid()), VknValidator.SoleInvalidMessage },
+        { "dokuz-hane", VknValidator.LengthMessage },
+        { "vkn-kontrol-hanesi-bozuk", VknValidator.VknInvalidMessage },
+        { "sifirla-baslayan-on-bir-hane", VknValidator.SoleLeadingZeroMessage },
+        { "tckn-kontrol-hanesi-bozuk", VknValidator.SoleInvalidMessage },
     };
 
     [Theory]
     [MemberData(nameof(TaxNumberCases))]
-    public void Vergi_no_iletileri(string taxNumber, string message)
+    public void Vergi_no_iletileri(string label, string message)
     {
         var result = CompanyInvoiceRules.Evaluate(
-            taxNumber, TaxOffice, Title, eInvoiceDeclared: false, sameAsShipping: true, null, null, null);
+            InputOf(label), TaxOffice, Title, eInvoiceDeclared: false, sameAsShipping: true, null, null, null);
 
         result.Invoice.Should().BeNull();
         Errors(result).Should().Equal(Error(TaxNumberKey, message));
@@ -173,6 +174,19 @@ public class CompanyInvoiceRulesTests
         => result.Errors.Select(e => Error(e.Key, e.Value));
 
     private static string Error(string key, string message) => $"{key} → {message}";
+
+    /// <summary>Teori satırının vergi nosu. Satırlar üretilen numarayı değil etiketini taşır: xUnit satırın değerini testin
+    /// görünen adına koyar, CI bu adları her koşuda herkese açık günlüğe basardı (her seferinde kontrol haneli yeni bir
+    /// numara) ve ad keşiften keşfe değişirdi. Sabit satırlar olduğu gibi geçer; bilinmeyen etiket atar.</summary>
+    private static string InputOf(string label) => label switch
+    {
+        "dokuz-hane" => TestPhone.Digits(9),
+        "vkn-kontrol-hanesi-bozuk" => TestVkn.WithWrongCheckDigit(),
+        "sifirla-baslayan-on-bir-hane" => "0" + TestPhone.Digits(10),
+        "tckn-kontrol-hanesi-bozuk" => WithLastDigitPlusOne(TestTckn.NewValid()),
+        "" or "12a4567890" => label,
+        _ => throw new ArgumentOutOfRangeException(nameof(label), label, "bilinmeyen satır etiketi"),
+    };
 
     /// <summary>Son hanesi bir artırılmış (mod 10) kopya: kontrol hanesi artık tutmaz.</summary>
     private static string WithLastDigitPlusOne(string number)

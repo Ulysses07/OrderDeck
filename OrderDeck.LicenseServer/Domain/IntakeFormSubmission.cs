@@ -75,10 +75,11 @@ public sealed class IntakeFormSubmission
     /// yayıncıda yok.</summary>
     public int? DataControllerVersion { get; set; }
 
-    // Şirket adına fatura (spec 2026-12-23 §7): "Fatura türü: Kurumsal" gönderiminin fatura bloğu. Sekizi birlikte dolu ya
-    // da birlikte boş: vergi no boşsa (Bireysel seçim, anahtar kapalı ya da bu özellikten önceki form) gönderimde şirket
-    // bilgisi yoktur. Tür ayrı kolon değildir: vergi no 10 hane şirket, 11 hane şahıs şirketi. "Kargo adresiyle aynı"
-    // seçiliyken fatura il, ilçe ve adresi boştur. Kolonlar yalnız genişletme (nullable); eski imaj onları yok sayar.
+    // Şirket adına fatura (spec 2026-12-23 §7): "Fatura türü: Kurumsal" gönderiminin fatura bloğu. Blok vergi nosu doluysa
+    // vardır: unvan, vergi no, daire ve iki bayrak doludur; il, ilçe ve adres yalnız "aynı" işaretsizken doludur. Vergi no
+    // boşsa sekizi de boştur (Bireysel seçim, anahtar kapalı ya da bu özellikten önceki form: gönderimde şirket bilgisi
+    // yoktur). Tür ayrı kolon değildir: vergi no 10 hane şirket, 11 hane şahıs şirketi. Kolonlar yalnız genişletme
+    // (nullable); eski imaj onları yok sayar.
 
     /// <summary>Firma adı (vergi levhasındaki unvan), en çok 200.</summary>
     public string? InvoiceTitle { get; set; }

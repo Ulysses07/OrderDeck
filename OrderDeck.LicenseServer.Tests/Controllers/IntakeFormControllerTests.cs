@@ -299,6 +299,58 @@ public sealed class IntakeFormControllerTests : IClassFixture<ApiFactory>
         }
     }
 
+    /// <summary>Vergi no çözülemezse (anahtar kaybı ya da bozuk yük: <see cref="TcknProtector.Unprotect"/> null döner)
+    /// blok hiç gitmez: sekiz fatura alanının hepsi null, öbür yedisi dolu olsa da (karışık blok yok, plan Global
+    /// Constraints). Gönderimin kendi alanları aynen gelir.</summary>
+    [Fact]
+    public async Task Get_form_submissions_vergi_nosu_cozulemezse_fatura_blogu_hic_gitmez()
+    {
+        var (client, customerId) = await CreateAuthedClientAsync();
+        await client.PutAsJsonAsync("/api/v1/me/intake-form",
+            new { slug = $"s-{Guid.NewGuid():N}"[..10], whatsAppPhone = TestPhone.NewE164() });
+        var id = Guid.NewGuid();
+        var phone = TestPhone.NewE164();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.IntakeFormSubmissions.Add(new IntakeFormSubmission
+            {
+                Id = id,
+                IntakeFormConfigId = (await db.IntakeFormConfigs.FirstAsync(c => c.CustomerId == customerId)).Id,
+                Username = "ornek_hesap",
+                FullName = "Örnek Müşteri",
+                Address = "Atatürk Cad. No:12",
+                Phone = phone,
+                City = "İstanbul",
+                District = "Kadıköy",
+                SubmittedAt = DateTimeOffset.UtcNow.AddMinutes(-1),
+                InvoiceTitle = "Örnek Tekstil Ltd. Şti.",
+                // Data Protection önekli ama çözülemeyen yük (anahtar halkasında karşılığı yok).
+                InvoiceTaxNumberProtected = "CfDJ8" + Guid.NewGuid().ToString("N"),
+                InvoiceTaxOffice = "Kozyatağı",
+                InvoiceEInvoiceDeclared = true,
+                InvoiceAddressSameAsShipping = false,
+                InvoiceCity = "Ankara",
+                InvoiceDistrict = "Çankaya",
+                InvoiceAddress = "Fatura Sk. No:3",
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var doc = JsonDocument.Parse(await client.GetStringAsync("/api/v1/me/form-submissions"));
+
+        var row = doc.RootElement.EnumerateArray().Should().ContainSingle().Subject;
+        foreach (var field in InvoiceFields)
+            row.GetProperty(field).ValueKind.Should().Be(JsonValueKind.Null, $"çözülemeyen vergi nolu blokta {field} gitmez");
+        row.GetProperty("id").GetGuid().Should().Be(id);
+        row.GetProperty("username").GetString().Should().Be("ornek_hesap");
+        row.GetProperty("fullName").GetString().Should().Be("Örnek Müşteri");
+        row.GetProperty("address").GetString().Should().Be("Atatürk Cad. No:12");
+        row.GetProperty("phone").GetString().Should().Be(phone);
+        row.GetProperty("city").GetString().Should().Be("İstanbul");
+        row.GetProperty("district").GetString().Should().Be("Kadıköy");
+    }
+
     /// <summary>Akışın fatura alanları, tel adlarıyla (masaüstünün <c>IntakeFormSubmissionDto</c>'su aynı adları okur).</summary>
     private static readonly string[] InvoiceFields =
     {

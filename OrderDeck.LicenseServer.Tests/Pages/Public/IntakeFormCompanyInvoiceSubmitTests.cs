@@ -133,6 +133,7 @@ public sealed class IntakeFormCompanyInvoiceSubmitTests : IClassFixture<CompanyI
 
         resp.StatusCode.Should().Be(HttpStatusCode.Redirect, "Bireysel'de Kurumsal alanlar denetlenmez");
         var row = (await RowsAsync(_factory, customerId)).Should().ContainSingle().Subject;
+        row.TcknProtected.Should().StartWith("CfDJ8", "TCKN düz metin saklanmaz").And.NotContain(tckn);
         Protector(_factory).Unprotect(row.TcknProtected).Should().Be(tckn);
         ShouldHaveNoInvoice(row);
 
@@ -163,6 +164,7 @@ public sealed class IntakeFormCompanyInvoiceSubmitTests : IClassFixture<CompanyI
 
         resp.StatusCode.Should().Be(HttpStatusCode.Redirect, "Bireysel sayılan gönderim bugünkü gibi kayıt açar");
         var row = (await RowsAsync(_factory, customerId)).Should().ContainSingle().Subject;
+        row.TcknProtected.Should().StartWith("CfDJ8", "TCKN düz metin saklanmaz").And.NotContain(tckn);
         Protector(_factory).Unprotect(row.TcknProtected).Should().Be(tckn, "TCKN bugünkü kuralla şifreli kayda geçer");
         ShouldHaveNoInvoice(row);
     }
@@ -241,6 +243,7 @@ public sealed class IntakeFormCompanyInvoiceSubmitTests : IClassFixture<CompanyI
 
         resp.StatusCode.Should().Be(HttpStatusCode.Redirect, "anahtar kapalıyken Kurumsal alanlar denetlenmez");
         var row = (await RowsAsync(_keyOff, customerId)).Should().ContainSingle().Subject;
+        row.TcknProtected.Should().StartWith("CfDJ8", "TCKN düz metin saklanmaz").And.NotContain(tckn);
         Protector(_keyOff).Unprotect(row.TcknProtected).Should().Be(tckn, "gönderim Bireysel işlenir");
         ShouldHaveNoInvoice(row);
     }

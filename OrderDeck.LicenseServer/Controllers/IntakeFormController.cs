@@ -44,7 +44,8 @@ public sealed class IntakeFormController : ControllerBase
     /// <summary>Akışın satırı; istemci tipi <c>OrderDeck.Licensing.Api.Models.IntakeFormSubmissionDto</c> aynı alanları
     /// aynı sırayla taşır (eşlik testi <c>IntakeFormSubmissionDtoParityTests</c>). Yeni alan sona eklenir: eski masaüstü
     /// bilmediği alanı atar. Son sekiz alan şirket adına fatura bloğu (spec 2026-12-23 §7); vergi no TCKN gibi çözülmüş
-    /// gider, vergi no boşsa gönderimde şirket bilgisi yoktur.</summary>
+    /// gider. Blok bütün gider ya da hiç gitmez: vergi no boşsa (gönderimde şirket bilgisi yok) ya da çözülemezse (anahtar
+    /// kaybı, bozuk yük) sekiz alanın hepsi null; karışık blok yoktur.</summary>
     public sealed record SubmissionBody(
         Guid Id, string Username, string FullName, string Address, string? Phone, DateTimeOffset SubmittedAt,
         string? YouTubeUsername, string? InstagramUsername, string? FacebookUsername, string? TikTokUsername,
@@ -119,13 +120,18 @@ public sealed class IntakeFormController : ControllerBase
         return Ok(rows.Select(s =>
         {
             var names = UsernameFixForms.NamesOf(s, rewrites[s.Id]);
+            // Fatura bloğu bütün gider ya da hiç gitmez (karışık blok yok): vergi no bir kez çözülür; boşsa ya da
+            // çözülemezse (anahtar kaybı, bozuk yük: Unprotect null döner) sekiz alanın hepsi null.
+            var invoiceTaxNumber = _tckn.Unprotect(s.InvoiceTaxNumberProtected);
+            var invoiceRow = invoiceTaxNumber is null ? null : s;
             return new SubmissionBody(
                 s.Id, names.Username, s.FullName, s.Address, s.Phone, s.SubmittedAt,
                 names.YouTubeUsername, names.InstagramUsername, names.FacebookUsername, names.TikTokUsername,
                 s.Email, _tckn.Unprotect(s.TcknProtected), s.WhatsAppConsent, s.SmsConsent, names.YouTubeChannelId,
                 s.City, s.District,
-                s.InvoiceTitle, _tckn.Unprotect(s.InvoiceTaxNumberProtected), s.InvoiceTaxOffice, s.InvoiceEInvoiceDeclared,
-                s.InvoiceAddressSameAsShipping, s.InvoiceCity, s.InvoiceDistrict, s.InvoiceAddress);
+                invoiceRow?.InvoiceTitle, invoiceTaxNumber, invoiceRow?.InvoiceTaxOffice, invoiceRow?.InvoiceEInvoiceDeclared,
+                invoiceRow?.InvoiceAddressSameAsShipping, invoiceRow?.InvoiceCity, invoiceRow?.InvoiceDistrict,
+                invoiceRow?.InvoiceAddress);
         }));
     }
 

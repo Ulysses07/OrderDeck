@@ -462,8 +462,9 @@ public class IntakeFormModel : PageModel
         {
             // Kurumsal'da TC Kimlik No gönderilmez ve denetlenmez; kişinin
             // kayıtlı TCKN'sine dokunulmaz (boş alan dokunmaz kuralı).
+            // Vergi nosunu Evaluate kendisi normalleştirir; Input'a geri
+            // yazılmaz (yeniden çizimde alan öbürleri gibi yazıldığı hâliyle).
             Input.Tckn = null;
-            Input.InvoiceTaxNumber = VknValidator.Normalize(Input.InvoiceTaxNumber);
             var evaluated = CompanyInvoiceRules.Evaluate(
                 Input.InvoiceTaxNumber, Input.InvoiceTaxOffice, Input.InvoiceTitle,
                 Input.InvoiceEInvoiceDeclared, Input.InvoiceAddressSameAsShipping,

@@ -271,9 +271,9 @@ services:
       # yazar; kapalıyken bölüm çizilmez, TC Kimlik No alanı bugünkü gibi
       # kalır, gelen fatura değerleri düşer. Fatura bloğunu tanıyan masaüstü
       # sürümü bütün bilgisayarlara yayılmadan açılmaz: eski masaüstü bloğu
-      # bilmez. Varsayılan "false" ZORUNLU, boş string DEĞİL: bool binder'ı
-      # boşu çeviremez (IntakeLogin dersi). `:-` boş .env satırını da "false"
-      # yapar.
+      # bilmez. Yalnız true/false okunur (bool binder'ı kullanılmaz); başka
+      # değer kapalı sayılır, form düşmez, açılışta tek uyarı yazılır. `:-`
+      # boş .env satırını da "false" yapar.
       IntakeForm__CompanyInvoiceEnabled: "${IntakeForm__CompanyInvoiceEnabled:-false}"
       # Eleman başına bölüm yetkisi (spec 2026-12-17). MinClientVersion = ilk
       # kutucuklu web ve Android panel paketinin ortak sürümü (masaüstü değil).
