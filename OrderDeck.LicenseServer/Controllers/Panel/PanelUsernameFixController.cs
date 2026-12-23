@@ -90,8 +90,10 @@ public sealed class PanelUsernameFixController : ControllerBase
     /// istekteki <c>requestId</c>, düzeltmeden sonra açılacak kart (<c>canonicalId</c>) ve <c>aliasId</c>; aynı istek ya da
     /// zaten yapılmış düzeltme ilk sonucu alır. Hatalar: 404 (anahtar kapalı, T ya da R GUID değil, bilinmiyor ya da başka
     /// kiracının); 400 <c>invalid-request</c> (<c>requestId</c> boş, sürüm belirteci bozuk, çakışan birimin seçimi eksik ya da
-    /// geçersiz); 409 <c>busy</c>, <c>stale</c>, <c>not-eligible</c> (+ <see cref="ReasonsExtension"/>),
-    /// <c>different-license</c>, <c>already-merged-elsewhere</c> (+ <see cref="CanonicalIdExtension"/>).
+    /// geçersiz); 409 <c>busy</c> (müşteri ya da kargo kilidi zaman aşımı), <c>stale</c> (önizlemeden sonra değişen satır ya
+    /// da üye kümesi; sipariş ya da kargo dosyası jetonunun çakışması, kilitlenme kurbanı), <c>not-eligible</c>
+    /// (+ <see cref="ReasonsExtension"/>; takma ad indeksinin ihlali <c>alias-exists</c>), <c>different-license</c>,
+    /// <c>already-merged-elsewhere</c> (+ <see cref="CanonicalIdExtension"/>). 409'larda hiçbir şey yazılmaz.
     /// </summary>
     /// <param name="wrongId">T: kartın hesabı ya da gruplu kartta "Bağlı hesaplar"da seçilen hesap.</param>
     /// <param name="request">Gövde: önizlemenin sürüm belirteçleri ve çakışma seçimleri.</param>

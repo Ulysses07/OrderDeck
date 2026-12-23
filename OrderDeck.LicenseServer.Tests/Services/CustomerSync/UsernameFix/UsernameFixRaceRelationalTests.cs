@@ -1,0 +1,749 @@
+using System.Data.Common;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using FluentAssertions;
+using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Audit;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
+using OrderDeck.LicenseServer.Tests.TestHelpers;
+using Xunit;
+using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.UsernameFixTestKit;
+
+namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
+
+/// <summary>
+/// Yazım düzeltmenin yarışları ve hata eşlemesi gerçek SQL Server'da (spec 2026-12-22 §9, §10, §16, §18; plan Görev 7 dilim
+/// D). Rakip istek düzeltmenin bir kaydının hemen önünde başlar (<see cref="RaceSaveHook"/>): <b>K1</b> R'yi yazan ilk
+/// kayıttan önce, <b>K2</b> kanca ilk kayıtta kendini yeniden kurar ve T'yi ve izleri yazan ikinci kayıttan önce koşar.
+/// "Bekler": kanca rakibi arka planda başlatır ve onu bir uygulama kilidinde görünce döner (<see cref="AppLockWaiterProbe"/>;
+/// sabit süre yok). Eş ve rakip düzeltmeler, R'yi ya da kilit kümesindeki bir üyeyi güncelleyen itiş ve kişi kapsamlı
+/// komutlar düzeltmenin özel müşteri ve kargo kilitlerinde bekler. Kilit almayan push yollarının (<c>orders/sync</c>,
+/// <c>shipments/sync</c>) jeton çakışması, kilitlenme kurbanı ve arada yazılan takma ad 500 değil 409'dur ve hiçbir şey
+/// yazılmaz. Kapatma anahtarı açıktır. Testcontainers kullandığı için canlı yayın sırasında ÇALIŞTIRILMAZ. Kimlikler ve
+/// metinler üretilir, telefonlar <see cref="TestPhone"/>'dan.
+/// </summary>
+[Collection(SqlServerCollection.Name)]
+[Trait("Category", "Testcontainers")]
+public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
+{
+    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
+
+    private const string AttachShipment = "attach-shipment";
+    private const string CancelUnshipped = "cancel-unshipped";
+    private const string ReturnRecord = "iade-kaydi";
+
+    private const string MovedMember = "tasinan";
+    private const string PhoneReadMember = "telefonu-okunan";
+
+    private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
+
+    private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
+
+    private readonly SqlServerContainerFixture _sql;
+    private string _cs = null!;
+    private RaceFactory _factory = null!;
+    private UsernameFixTestKit _kit = null!;
+
+    public UsernameFixRaceRelationalTests(SqlServerContainerFixture sql) => _sql = sql;
+
+    public async Task InitializeAsync()
+    {
+        _cs = await _sql.CreateDatabaseAsync();
+        _factory = new RaceFactory(_cs);
+        _kit = await CreateAsync(_factory);
+    }
+
+    public Task DisposeAsync()
+    {
+        _factory.Hook.Disarm();
+        _kit.Sales.Client.Dispose();
+        _factory.Dispose();
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Kapatma anahtarı açık <see cref="RelationalApiFactory"/>. Satış senkronunun sürüm kapısı kitin WPF başlığını kabul eder
+    /// (<c>attach-shipment</c> masaüstü komutudur). Yarış kancası ve kilitlenme enjektörü yalnız kurulunca tetiklenir.
+    /// </summary>
+    private sealed class RaceFactory(string connectionString) : RelationalApiFactory(connectionString)
+    {
+        public RaceSaveHook Hook { get; } = new();
+
+        public DeadlockInjector Deadlock { get; } = new();
+
+        protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
+        {
+            [EnabledKey] = "true",
+            ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
+        };
+
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook, Deadlock);
+    }
+
+    // ── Eş ve rakip düzeltmeler ───────────────────────────────────────────────
+
+    /// <summary>
+    /// Review Focus 4: çift dokunma ya da aynı anda iki eş <c>POST</c> (aynı gövde), kanca K1. İkinci istek T'nin özel müşteri
+    /// kilidinde bekler; ilki commit edince kilit altındaki yeniden okumada T'yi R'nin kopyası bulur ve ilk sonucu alır. İki
+    /// gövde birebir aynıdır; tek takma ad, tek düzeltme kaydı, tek denetim satırı, bakiye bir kez eklenir.
+    /// </summary>
+    [Fact]
+    public async Task Iki_es_POST_ikisi_de_200_tek_kayit()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        await kit.BalanceAsync(wrong, 30m);
+        await kit.BalanceAsync(real, 20m);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var (firstWritesRealOnly, twinWaited) = (false, false);
+        Task<HttpResponseMessage>? twin = null;
+        _factory.Hook.Once(async first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            twin = Task.Run(() => kit.PostFixAsync(wrong.Id, body));
+            twinWaited = await WaitsOnLockAsync(twin);
+        });
+
+        var firstBody = await RawOkAsync(await kit.PostFixAsync(wrong.Id, body));
+
+        twin.Should().NotBeNull("kanca eş isteği ilk kayıttan önce başlatmalı");
+        var twinBody = await RawOkAsync(await twin!.WaitAsync(WaitLimit));
+        (firstWritesRealOnly, twinWaited).Should().Be((true, true),
+            "kanca R'yi yazan ilk kayıtta kuruldu; eş istek T'nin müşteri kilidinde bekledi");
+        twinBody.Should().Be(firstBody, "eş istek ilk sonucu alır: requestId, canonicalId ve aliasId aynı");
+        Parse(firstBody).GetProperty("canonicalId").GetString().Should().Be(Hex(real));
+        (await BalancesAsync(wrong, real)).Should().Be((0m, 50m), "bakiye bir kez eklenir");
+        var traces = await TracesAsync(wrong);
+        traces.Aliases.Should().ContainSingle("tek takma ad").Which.TargetCustomerId.Should().Be(real.Id);
+        traces.Records.Should().ContainSingle("tek düzeltme kaydı").Which.RealCustomerId.Should().Be(real.Id);
+        traces.Audits.Should().Be(1, "tek denetim satırı");
+    }
+
+    /// <summary>
+    /// Aynı T için iki farklı hedefe eşzamanlı istek (spec §10 "Takma ad tekilliği", §18), kanca K1: T → R kaydını yazmak
+    /// üzereyken T → S başlar ve T'nin özel müşteri kilidinde bekler. İlki kazanır; ikincisi kilit altında T'yi R'nin kopyası
+    /// bulur: 409 <c>already-merged-elsewhere</c>, <c>canonicalId</c> R. Takma ad ve düzeltme kaydı tektir, S'ye dokunulmaz.
+    /// </summary>
+    [Fact]
+    public async Task Ayni_T_iki_farkli_hedef_oburu_already_merged_elsewhere()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var elsewhere = await kit.RowAsync();
+        var toReal = await kit.FixBodyAsync(wrong, real);
+        var toElsewhere = await kit.FixBodyAsync(wrong, elsewhere);
+        var elsewhereBefore = await kit.ReloadAsync(elsewhere);
+        var (firstWritesRealOnly, rivalWaited) = (false, false);
+        Task<HttpResponseMessage>? rival = null;
+        _factory.Hook.Once(async first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            rival = Task.Run(() => kit.PostFixAsync(wrong.Id, toElsewhere));
+            rivalWaited = await WaitsOnLockAsync(rival);
+        });
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, toReal));
+
+        rival.Should().NotBeNull("kanca rakip isteği ilk kayıttan önce başlatmalı");
+        var problem = await ExpectConflictAsync(await rival!.WaitAsync(WaitLimit), "already-merged-elsewhere");
+        (firstWritesRealOnly, rivalWaited).Should().Be((true, true),
+            "kanca R'yi yazan ilk kayıtta kuruldu; rakip istek T'nin müşteri kilidinde bekledi");
+        problem.GetProperty("canonicalId").GetString().Should().Be(Hex(real), "T'nin güncel asıl kaydı");
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().Be(real.Id);
+        var traces = await TracesAsync(wrong);
+        traces.Aliases.Should().ContainSingle("takma ad tekil").Which.TargetCustomerId.Should().Be(real.Id);
+        traces.Records.Should().ContainSingle().Which.RealCustomerId.Should().Be(real.Id);
+        (await kit.ReloadAsync(elsewhere)).Should().BeEquivalentTo(elsewhereBefore, "kaybeden hedefe hiçbir şey yazılmaz");
+    }
+
+    /// <summary>
+    /// Takma ad indeksi son güvencedir (spec §9, §18), kanca K1: ön koşullar kilit altında geçtikten sonra, R'yi yazan ilk
+    /// kayıttan hemen önce ayrı bir bağlam T'nin anahtarına etkin bir takma ad yazar (aynı yazımın, artık başka bir hesabın
+    /// kopyası olan eski kaydından o hesaba). Düzeltmenin ikinci kaydı süzgeçli tekil indekse çarpar: 500 değil 409
+    /// <c>not-eligible</c>, <c>reasons</c> yalnız <c>alias-exists</c>. İşlem geri alınır: T ve R ilk hâlinde, kalıcı kayıt ve
+    /// denetim yok, anahtarda yalnız araya giren takma ad.
+    /// </summary>
+    [Fact]
+    public async Task Arada_yazilan_takma_ad_not_eligible_alias_exists_500_degil()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r => r.FullName = $"ad-{Guid.NewGuid():N}");
+        var real = await kit.RowAsync(realName);
+        var other = await kit.RowAsync();
+        var formerSpelling = await kit.RowAsync(wrongName, shape: r => r.MergedIntoId = other.Id);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var (wrongBefore, realBefore) = (await kit.ReloadAsync(wrong), await kit.ReloadAsync(real));
+        var firstWritesRealOnly = false;
+        CustomerUsernameAlias? arrived = null;
+        _factory.Hook.Once(async first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            arrived = await kit.AliasAsync(formerSpelling, other.Id);
+        });
+
+        var problem = await ExpectConflictAsync(await kit.PostFixAsync(wrong.Id, body), "not-eligible");
+
+        firstWritesRealOnly.Should().BeTrue("kanca R'yi yazan ilk kayıttan önce koştu");
+        problem.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()).Should().Equal("alias-exists");
+        (await kit.ReloadAsync(wrong)).Should().BeEquivalentTo(wrongBefore, "T ilk hâlinde");
+        (await kit.ReloadAsync(real)).Should().BeEquivalentTo(realBefore, "R'nin ilk kaydı geri alınır");
+        var traces = await TracesAsync(wrong);
+        traces.Aliases.Select(a => a.Id).Should().Equal(new[] { arrived!.Id }, "anahtarda yalnız araya giren takma ad");
+        (traces.Records.Count, traces.Audits).Should().Be((0, 0), "kalıcı kayıt ve denetim yazılmaz");
+    }
+
+    // ── Senkron itişi ─────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// R'yi güncelleyen itiş düzeltmeyle yarışır (spec §10 "Senkron itişi", §18), kanca K1: itişin ilk geçişi R'yi kilitsiz,
+    /// düzeltmenin yazımından önceki hâliyle okur; eski damgalı adı R'nin damgasından yeni olduğu için yazacaktı. Paylaşımlı
+    /// kilidi düzeltmenin özel kilidinde bekler. Düzeltme 200, R'nin adı operatörün seçtiği değer (taze damgalı). Kilit
+    /// bırakılınca itiş taze okumayla yeniden uygulanır: adı yazamaz (R'de kayıp güncelleme yok), kendi yeni birimini (not)
+    /// yazar, yazımı düzeltmenin commit'inden sonradır.
+    /// </summary>
+    [Fact]
+    public async Task R_yi_onceden_okuyan_itis_secilen_birimi_ezmez()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var now = DateTimeOffset.UtcNow;
+        var (wrongFullName, realFullName) = ($"ad-{Guid.NewGuid():N}", $"ad-{Guid.NewGuid():N}");
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r =>
+            (r.FullName, r.FullNameChangedAt) = (wrongFullName, now.AddMinutes(-30)));
+        var real = await kit.RowAsync(realName, shape: r =>
+            (r.FullName, r.FullNameChangedAt) = (realFullName, now.AddHours(-2)));
+        var body = await kit.FixBodyAsync(wrong, real, new { fullName = UsernameFixFieldRules.WrongChoice });
+        var pushedNotes = $"not-{Guid.NewGuid():N}";
+        var item = new
+        {
+            id = real.Id, platform = real.Platform, username = real.Username,
+            fullName = $"itis-{Guid.NewGuid():N}", fullNameChangedAt = now.AddHours(-1),
+            notes = pushedNotes, notesChangedAt = DateTimeOffset.UtcNow, updatedAt = DateTimeOffset.UtcNow, format = 2,
+        };
+        var (firstWritesRealOnly, pushWaited) = (false, false);
+        Task<HttpResponseMessage>? push = null;
+        _factory.Hook.Once(async first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            push = Task.Run(() => PushCustomerAsync(item));
+            pushWaited = await WaitsOnLockAsync(push);
+        });
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+
+        push.Should().NotBeNull("kanca itişi ilk kayıttan önce başlatmalı");
+        await PushOkAsync(await push!.WaitAsync(WaitLimit));
+        (firstWritesRealOnly, pushWaited).Should().Be((true, true),
+            "kanca R'yi yazan ilk kayıtta kuruldu; itiş R'nin müşteri kilidinde bekledi");
+        var after = await kit.ReloadAsync(real);
+        after.FullName.Should().Be(wrongFullName, "operatörün seçtiği ad: itişin eski damgalı adı taze damgayı geçemez");
+        after.FullNameChangedAt.Should().BeAfter(item.fullNameChangedAt);
+        after.Notes.Should().Be(pushedNotes, "itiş kilit altında taze okudu ve kendi yeni birimini yazdı");
+        after.ChangeSeq.Should().BeGreaterThan((await kit.ReloadAsync(wrong)).ChangeSeq,
+            "itişin yazımı düzeltmenin commit'inden sonradır");
+    }
+
+    /// <summary>
+    /// Düzeltmenin kilit kümesindeki bir üyeyi güncelleyen itiş (spec §10 adım 1, §18), kanca K1: itiş üyenin paylaşımlı
+    /// kilidini düzeltmenin özel kilidinde bekler ve düzeltmenin commit'inden sonra taze okumayla yazar.
+    /// <list type="bullet">
+    ///   <item><b>Taşınan üye</b> (T'nin grubunda; R'nin grubuna taşınır): itiş, bilgisayarda düzeltmeden önce yapılmış eski
+    ///   damgalı bir grup değişikliğini taşır. Bayat okumayla taşımayı ezerdi (grupta eşzamanlılık belirteci yok); düzeltmenin
+    ///   taze damgası kalır.</item>
+    ///   <item><b>Yalnız telefonu okunan üye</b> (R'nin grubunda, telefonu T'ninki; S3'ün kişi düzeyi denetimi onu okur): itiş
+    ///   telefonunu değiştirir. Paylaşımlı kipte beklemeseydi telefon denetimle commit arasında değişebilirdi; düzeltmeden
+    ///   sonra yazılır.</item>
+    /// </list>
+    /// İki durumda da üye R'nin grubunda kalır ve itişin yeni adı yazılır.
+    /// </summary>
+    [Theory]
+    [InlineData(MovedMember)]
+    [InlineData(PhoneReadMember)]
+    public async Task Uyeyi_guncelleyen_itis_bekler_grubu_ezmez(string member)
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var now = DateTimeOffset.UtcNow;
+        var moved = member == MovedMember;
+        var phone = NewPhone();
+        var realGroup = NewGroup();
+        var wrongGroup = moved ? NewGroup() : null;
+        var wrong = await kit.RowAsync(wrongName, phone, wrongGroup);
+        var real = await kit.RowAsync(realName, group: realGroup);
+        var row = await kit.RowAsync(phone: moved ? null : phone, group: moved ? wrongGroup : realGroup,
+            platform: "youtube", shape: r => r.GroupIdChangedAt = now.AddHours(-2));
+        var preview = await kit.PreviewAsync(wrong, real);
+        preview.Eligible.Should().BeTrue("ön koşul: düzeltme uygun");
+        string[] movedIds = moved ? [Hex(row)] : [];
+        preview.GroupChanges.Select(c => c.CustomerId).Should().Equal(movedIds, "ön koşul: üye yalnız ilk durumda taşınır");
+        var body = await kit.FixBodyAsync(wrong, real);
+        var (pushedName, pushedPhone, pushedAt) = ($"ad-{Guid.NewGuid():N}", NewPhone(phone), DateTimeOffset.UtcNow);
+        object item = moved
+            ? new
+            {
+                id = row.Id, platform = row.Platform, username = row.Username, groupId = NewGroup(),
+                groupIdChangedAt = now.AddHours(-1), fullName = pushedName, fullNameChangedAt = pushedAt,
+                updatedAt = pushedAt, format = 2,
+            }
+            : new
+            {
+                id = row.Id, platform = row.Platform, username = row.Username, phone = pushedPhone,
+                phoneChangedAt = pushedAt, fullName = pushedName, fullNameChangedAt = pushedAt, updatedAt = pushedAt,
+                format = 2,
+            };
+        var pushWaited = false;
+        Task<HttpResponseMessage>? push = null;
+        _factory.Hook.Once(async _ =>
+        {
+            push = Task.Run(() => PushCustomerAsync(item));
+            pushWaited = await WaitsOnLockAsync(push);
+        });
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+
+        push.Should().NotBeNull("kanca itişi ilk kayıttan önce başlatmalı");
+        await PushOkAsync(await push!.WaitAsync(WaitLimit));
+        pushWaited.Should().BeTrue("itiş üyenin müşteri kilidinde bekledi");
+        var after = await kit.ReloadAsync(row);
+        after.GroupId.Should().Be(realGroup, "üye R'nin grubunda kalır");
+        after.FullName.Should().Be(pushedName, "itiş kilit altında taze okudu ve kendi yeni birimini yazdı");
+        after.ChangeSeq.Should().BeGreaterThan((await kit.ReloadAsync(wrong)).ChangeSeq,
+            "itişin yazımı düzeltmenin commit'inden sonradır");
+        if (moved)
+            after.GroupIdChangedAt.Should().BeAfter(now.AddHours(-1), "taşımanın taze damgası itişin eski damgasını geçer");
+        else
+            after.Phone.Should().Be(pushedPhone, "telefon düzeltmenin commit'inden sonra yazıldı");
+    }
+
+    // ── Kilit almayan push yolları ve kişi kapsamlı komutlar (S6) ──────────────
+
+    /// <summary>
+    /// T'nin siparişine aynı anda yazan <c>orders/sync</c> (S6, spec §10 adım 6), kanca K2: düzeltme R'yi yazdı, T'nin siparişini
+    /// izleyicide R'ye çevirdi; ikinci kaydından hemen önce masaüstü siparişin fiyatını iter (kilit almaz, 200). Siparişin
+    /// <c>SyncVersion</c> jetonu ikinci kaydı düşürür: 500 değil 409 <c>stale</c>; işlem geri alınır, yarım yazım yok (R ve T ilk
+    /// hâlinde, sipariş T'de ve itişin fiyatıyla, iz yok). Yenilenen önizlemeyle düzeltme 200 alır ve siparişi taşır. Lisans
+    /// Mod Off'tadır: masaüstünün push'u sipariş birimlerini yazar.
+    /// </summary>
+    [Fact]
+    public async Task T_nin_siparisine_yazan_orders_sync_ile_stale_yarim_yazim_yok()
+    {
+        var kit = _kit;
+        await ModeOffAsync();
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r => r.FullName = $"ad-{Guid.NewGuid():N}");
+        var real = await kit.RowAsync(realName);
+        var order = await kit.OrderAsync(wrong);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var (wrongBefore, realBefore) = (await kit.ReloadAsync(wrong), await kit.ReloadAsync(real));
+        const decimal pushedPrice = 150m;
+        var (firstWritesRealOnly, secondMovesOrder) = (false, false);
+        HttpStatusCode? pushed = null;
+        _factory.Hook.Once(first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            _factory.Hook.Once(async second =>
+            {
+                secondMovesOrder = Writes(second, wrong.Id) && Moves<Order>(second, order.Id);
+                using var resp = await PushOrderAsync(order, pushedPrice);
+                pushed = resp.StatusCode;
+            });
+            return Task.CompletedTask;
+        });
+
+        await ExpectConflictAsync(await kit.PostFixAsync(wrong.Id, body), "stale");
+
+        (firstWritesRealOnly, secondMovesOrder).Should().Be((true, true),
+            "kanca R'yi yazan ilk kayıtta kuruldu, T'yi ve siparişi yazan ikinci kayıttan hemen önce koştu");
+        pushed.Should().Be(HttpStatusCode.OK, "orders/sync kilit almaz, araya girer");
+        _factory.Hook.ConcurrencyFailures.Should().Be(1, "siparişin SyncVersion jetonu ikinci kaydı düşürdü");
+        (await kit.ReloadAsync(wrong)).Should().BeEquivalentTo(wrongBefore, "T ilk hâlinde");
+        (await kit.ReloadAsync(real)).Should().BeEquivalentTo(realBefore, "R'nin ilk kaydı da geri alınır");
+        var stored = await kit.Sales.OrderAsync(order.Id);
+        (stored.CustomerId, stored.Price, stored.SyncVersion).Should().Be((Hex(wrong), pushedPrice, order.SyncVersion + 1),
+            "sipariş T'de; itişin yazımı tam, düzeltmeninki hiç yok");
+        await NoTracesAsync(wrong);
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
+        (await kit.Sales.OrderAsync(order.Id)).CustomerId.Should().Be(Hex(real), "yeniden denemek güvenlidir");
+    }
+
+    /// <summary>
+    /// T'nin kargo dosyasına aynı anda yazan <c>shipments/sync</c> (S6, spec §10 adım 6), kanca K2: ikinci kayıttan hemen önce
+    /// masaüstü dosyanın tutarını iter (Mod Off: dosyanın yazıcısı masaüstüdür; kilit almaz, 200). Dosyanın <c>Version</c>
+    /// jetonu ikinci kaydı düşürür: 409 <c>stale</c>; R ve T ilk hâlinde, dosya T'de ve itişin tutarıyla, iz yok. Yenilenen
+    /// önizlemeyle düzeltme 200 alır ve dosyayı taşır.
+    /// </summary>
+    [Fact]
+    public async Task T_nin_dosyasina_yazan_shipments_sync_ile_stale()
+    {
+        var kit = _kit;
+        await ModeOffAsync();
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r => r.FullName = $"ad-{Guid.NewGuid():N}");
+        var real = await kit.RowAsync(realName);
+        var file = await kit.FileAsync(wrong, ShipmentStatus.Pending);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var (wrongBefore, realBefore) = (await kit.ReloadAsync(wrong), await kit.ReloadAsync(real));
+        const decimal pushedAmount = 250m;
+        var (firstWritesRealOnly, secondMovesFile) = (false, false);
+        HttpStatusCode? pushed = null;
+        _factory.Hook.Once(first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            _factory.Hook.Once(async second =>
+            {
+                secondMovesFile = Writes(second, wrong.Id) && Moves<Shipment>(second, file.Id);
+                using var resp = await PushShipmentAsync(file, pushedAmount);
+                pushed = resp.StatusCode;
+            });
+            return Task.CompletedTask;
+        });
+
+        await ExpectConflictAsync(await kit.PostFixAsync(wrong.Id, body), "stale");
+
+        (firstWritesRealOnly, secondMovesFile).Should().Be((true, true),
+            "kanca R'yi yazan ilk kayıtta kuruldu, T'yi ve dosyayı yazan ikinci kayıttan hemen önce koştu");
+        pushed.Should().Be(HttpStatusCode.OK, "shipments/sync kilit almaz, araya girer");
+        _factory.Hook.ConcurrencyFailures.Should().Be(1, "dosyanın Version jetonu ikinci kaydı düşürdü");
+        (await kit.ReloadAsync(wrong)).Should().BeEquivalentTo(wrongBefore, "T ilk hâlinde");
+        (await kit.ReloadAsync(real)).Should().BeEquivalentTo(realBefore, "R'nin ilk kaydı da geri alınır");
+        var stored = await kit.Sales.ShipmentAsync(file.Id);
+        (stored.CustomerId, stored.CumulativeAmount, stored.Version).Should().Be((Hex(wrong), pushedAmount, file.Version + 1),
+            "dosya T'de; itişin yazımı tam, düzeltmeninki hiç yok");
+        await NoTracesAsync(wrong);
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
+        (await kit.Sales.ShipmentAsync(file.Id)).CustomerId.Should().Be(Hex(real), "yeniden denemek güvenlidir");
+    }
+
+    /// <summary>
+    /// Kişi kapsamlı komut düzeltmeyle yarışır (spec §10 adım 2, §18), kanca K2: komut T'nin kişisini kilitsiz okur (T henüz
+    /// asıl kayıt) ve T'nin kargo kilidinde bekler. Düzeltme 200. Kilit bırakılınca komut kilit altında yeniden okur: T artık
+    /// R'nin kopyası, kişinin hesapları değişti; 409 <c>stale</c>, hiçbir şey yazmaz. <c>attach-shipment</c> (masaüstü) ve
+    /// <c>cancel-unshipped</c> (panel) kişi kapsamının kilitli okumasında, iade kaydı kargo kilidinin kilit altındaki anahtar
+    /// denetiminde reddedilir; kaydı geçen iade için son güvence <c>VerifyAsync</c>'tir. Para ve sipariş kopyada kalmaz:
+    /// sipariş R'de, bağsız, iptalsiz ve iadesiz; kargo dosyası, iade paketi ve alacak hareketi yok.
+    /// </summary>
+    [Theory]
+    [InlineData(AttachShipment)]
+    [InlineData(CancelUnshipped)]
+    [InlineData(ReturnRecord)]
+    public async Task Kisi_komutu_yarisinda_para_ve_siparis_kopyada_kalmaz(string command)
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var order = await kit.OrderAsync(wrong);
+        if (command == ReturnRecord) await ReturnsOnAsync();
+        var body = await kit.FixBodyAsync(wrong, real);
+        var (firstWritesRealOnly, secondWritesWrong, commandWaited) = (false, false, false);
+        Task<HttpResponseMessage>? competing = null;
+        _factory.Hook.Once(first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            _factory.Hook.Once(async second =>
+            {
+                secondWritesWrong = Writes(second, wrong.Id);
+                competing = Task.Run(() => PersonCommandAsync(command, wrong, order));
+                commandWaited = await WaitsOnLockAsync(competing);
+            });
+            return Task.CompletedTask;
+        });
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+
+        competing.Should().NotBeNull("kanca komutu ikinci kayıttan önce başlatmalı");
+        await ExpectConflictAsync(await competing!.WaitAsync(WaitLimit), "stale");
+        (firstWritesRealOnly, secondWritesWrong, commandWaited).Should().Be((true, true, true),
+            "kanca ikinci kayıttan hemen önce koştu; komut T'nin kargo kilidinde bekledi");
+        var stored = await kit.Sales.OrderAsync(order.Id);
+        (stored.CustomerId, stored.ShipmentId, stored.CancelledAt, stored.ReturnBatchId).Should().Be(
+            (Hex(real), (Guid?)null, (DateTimeOffset?)null, (Guid?)null),
+            "sipariş R'de; komut onu bağlamadı, iptal etmedi, iade almadı");
+        var written = await kit.Sales.ReadDbAsync(async db => new
+        {
+            Files = await db.Shipments.CountAsync(s => s.LicenseId == kit.LicenseId),
+            Batches = await db.ReturnBatches.CountAsync(b => b.LicenseId == kit.LicenseId),
+            Credits = await db.CustomerBalanceTransactions.CountAsync(t => t.LicenseId == kit.LicenseId),
+        });
+        written.Should().BeEquivalentTo(new { Files = 0, Batches = 0, Credits = 0 },
+            "kopyaya ya da asıl kayda kargo dosyası, iade paketi ve alacak yazılmadı");
+    }
+
+    // ── Kilitlenme kurbanı ────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Kilitlenme kurbanı (1205; spec §10, plan Görev 7 adım 7): düzeltmenin ikinci kaydının komutu kurban olur. Komut kancası
+    /// <c>SqlException(1205)</c> fırlatır, komut sunucuya gitmez; kayıt hattının içinden fırlatıldığı için varsayılan yürütme
+    /// stratejisi onu gerçeğindeki gibi sarar. 500 değil 409 <c>stale</c>; işlem geri alınır: R, T ve T'nin siparişi ilk
+    /// hâlinde, iz yok. Yeniden denemek güvenlidir: aynı istek 200 alır.
+    /// </summary>
+    [Fact]
+    public async Task Kilitlenme_kurbani_stale_ve_yazim_yok()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r => r.FullName = $"ad-{Guid.NewGuid():N}");
+        var real = await kit.RowAsync(realName);
+        var order = await kit.OrderAsync(wrong);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var (wrongBefore, realBefore) = (await kit.ReloadAsync(wrong), await kit.ReloadAsync(real));
+        _factory.Deadlock.Once("INSERT INTO [CustomerUsernameAliases]");
+
+        await ExpectConflictAsync(await kit.PostFixAsync(wrong.Id, body), "stale");
+
+        _factory.Deadlock.Injected.Should().Be(1, "ikinci kaydın takma ad eklemesi kurban oldu");
+        (await kit.ReloadAsync(wrong)).Should().BeEquivalentTo(wrongBefore, "T ilk hâlinde");
+        (await kit.ReloadAsync(real)).Should().BeEquivalentTo(realBefore, "R'nin ilk kaydı da geri alınır");
+        (await kit.Sales.OrderAsync(order.Id)).CustomerId.Should().Be(Hex(wrong), "T'nin siparişi taşınmaz");
+        await NoTracesAsync(wrong);
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().Be(real.Id, "yeniden denemek güvenlidir");
+    }
+
+    // ── Yardımcılar ───────────────────────────────────────────────────────────
+
+    private static string NewGroup() => $"g-{Guid.NewGuid():N}";
+
+    /// <summary>Kaydedilmekte olan bağlam bu satırı yazıyor mu (izlenen değişiklik; <c>Entries</c> değişiklikleri algılar).</summary>
+    private static bool Writes(DbContext saving, Guid customerId) =>
+        saving.ChangeTracker.Entries<WpfCustomerProjection>()
+            .Any(e => e.State == EntityState.Modified && e.Entity.Id == customerId);
+
+    /// <summary>Kaydedilmekte olan bağlam bu siparişi ya da dosyayı yazıyor mu (taşıma: müşterisi değişiyor).</summary>
+    private static bool Moves<TEntity>(DbContext saving, Guid id) where TEntity : class =>
+        saving.ChangeTracker.Entries<TEntity>()
+            .Any(e => e.State == EntityState.Modified && Equals(e.Property("Id").CurrentValue, id)
+                      && e.Property("CustomerId").IsModified);
+
+    private static JsonElement Parse(string raw) => JsonSerializer.Deserialize<JsonElement>(raw, Web);
+
+    private static async Task<string> RawOkAsync(HttpResponseMessage resp)
+    {
+        using (resp)
+        {
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+            return raw;
+        }
+    }
+
+    private static async Task<JsonElement> OkAsync(HttpResponseMessage resp) => Parse(await RawOkAsync(resp));
+
+    /// <summary>409 ve ProblemDetails başlığı <paramref name="title"/>; gövde döner.</summary>
+    private static async Task<JsonElement> ExpectConflictAsync(HttpResponseMessage resp, string title)
+    {
+        using (resp)
+        {
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.Conflict, raw);
+            var problem = Parse(raw);
+            problem.GetProperty("title").GetString().Should().Be(title, raw);
+            return problem;
+        }
+    }
+
+    /// <summary>
+    /// İsteğin bir uygulama kilidinde beklediğini SQL Server'dan okur (<see cref="AppLockWaiterProbe"/>); istek beklemeden
+    /// biterse false. Sabit süre varsayılmaz.
+    /// </summary>
+    private async Task<bool> WaitsOnLockAsync(Task request)
+    {
+        using var stop = new CancellationTokenSource();
+        var probe = AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, stop.Token);
+        if (await Task.WhenAny(probe, request) == probe) return await probe;
+        stop.Cancel();
+        try
+        {
+            await probe;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
+        {
+            // Yoklama durduruldu; sonuç zaten belli.
+        }
+        return false;
+    }
+
+    /// <summary>Lisansı Mod Off'a geçirir (yalnız kip alanları): masaüstünün push'u siparişin ve dosyanın birimlerini yazar.</summary>
+    private Task ModeOffAsync() =>
+        _kit.Sales.WithDbAsync(async db =>
+        {
+            var license = await db.Licenses.SingleAsync(l => l.Id == _kit.LicenseId);
+            (license.SalesSyncMode, license.SalesSyncModeChangedAt) = (SalesSyncMode.Off, DateTimeOffset.UtcNow);
+        });
+
+    /// <summary>Lisansın iade kuralını açar (<see cref="License.StockCancellationEnabledAt"/>): iade kaydı yalnız açık lisansta
+    /// yazılır.</summary>
+    private Task ReturnsOnAsync() =>
+        _kit.Sales.WithDbAsync(async db =>
+            (await db.Licenses.SingleAsync(l => l.Id == _kit.LicenseId)).StockCancellationEnabledAt =
+                DateTimeOffset.UtcNow.AddHours(-1));
+
+    /// <summary>Yayıncı bilgisayarının tek satırlık müşteri itişi (format 2, birim damgalı).</summary>
+    private Task<HttpResponseMessage> PushCustomerAsync(object item) =>
+        _kit.Sales.Client.PostAsJsonAsync($"/api/v1/licenses/{_kit.LicenseId}/wpf-customers/sync",
+            new { customers = new[] { item } });
+
+    private static async Task PushOkAsync(HttpResponseMessage resp)
+    {
+        using (resp)
+            resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+    }
+
+    /// <summary>Masaüstünün siparişi protokolsüz (v1) itişi, fiyatı <paramref name="price"/>; öbür alanlar sunucudaki gibi.</summary>
+    private Task<HttpResponseMessage> PushOrderAsync(Order order, decimal price) =>
+        _kit.Sales.Client.PostAsJsonAsync($"/api/v1/licenses/{_kit.LicenseId}/orders/sync", new
+        {
+            orders = new[]
+            {
+                new
+                {
+                    id = order.Id, sessionId = order.SessionId, customerId = order.CustomerId, platform = order.Platform,
+                    username = order.Username, displayName = order.DisplayName, messageText = order.MessageText,
+                    code = order.Code, price, addedAt = order.AddedAt, printedAt = order.PrintedAt,
+                    cancelledAt = (DateTimeOffset?)null, cancelReason = (string?)null, isShippingFee = false,
+                    isBackupPromoted = false, isTentativeBackup = false,
+                },
+            },
+        });
+
+    /// <summary>Masaüstünün dosyayı protokolsüz (v1) itişi, tutarı <paramref name="amount"/>; durum ve tarihler aynı.</summary>
+    private Task<HttpResponseMessage> PushShipmentAsync(Shipment file, decimal amount) =>
+        _kit.Sales.Client.PostAsJsonAsync($"/api/v1/licenses/{_kit.LicenseId}/shipments/sync", new
+        {
+            shipments = new[]
+            {
+                new
+                {
+                    id = file.Id, customerId = file.CustomerId, status = file.Status.ToString(), cumulativeAmount = amount,
+                    createdAt = file.CreatedAt, heldAt = file.HeldAt, shippedAt = file.ShippedAt,
+                },
+            },
+        });
+
+    /// <summary>
+    /// T'nin siparişi için kişi kapsamlı komut: masaüstünün <c>attach-shipment</c>'ı (aday kümesi o sipariş), panelin toplu
+    /// iptali (<c>cancel-unshipped</c>) ya da panelin iade kaydı.
+    /// </summary>
+    private Task<HttpResponseMessage> PersonCommandAsync(string command, WpfCustomerProjection wrong, Order order) =>
+        command switch
+        {
+            AttachShipment => _kit.Sales.SendAsync(
+                _kit.Sales.AttachShipment(Guid.NewGuid(), Hex(wrong), Guid.NewGuid(), [order])),
+            CancelUnshipped => _kit.Sales.Client.PostAsJsonAsync($"/api/panel/customers/{wrong.Id:N}/order-cancellations", new
+            {
+                requestId = Guid.NewGuid(),
+                lines = new[] { new { orderId = order.Id, version = order.SyncVersion } },
+                reason = "musteri-istegi",
+            }),
+            ReturnRecord => _kit.Sales.Client.PostAsJsonAsync("/api/panel/returns", new
+            {
+                batchId = Guid.NewGuid(),
+                customerId = wrong.Id,
+                lines = new[]
+                {
+                    new
+                    {
+                        orderId = order.Id, version = order.SyncVersion, kind = "Refund", refundDamaged = (bool?)null,
+                        newVariantId = (Guid?)null,
+                    },
+                },
+                ourFault = false,
+                shippingFee = (decimal?)null,
+                settingsVersion = 0,
+            }),
+            _ => throw new ArgumentOutOfRangeException(nameof(command), command, "Bilinmeyen komut."),
+        };
+
+    /// <summary>T'nin ve R'nin bakiye tutarları.</summary>
+    private Task<(decimal Wrong, decimal Real)> BalancesAsync(WpfCustomerProjection wrong, WpfCustomerProjection real) =>
+        _kit.Sales.ReadDbAsync(async db =>
+        {
+            var balances = await db.CustomerBalances.AsNoTracking()
+                .Where(b => b.LicenseId == _kit.LicenseId && (b.WpfCustomerId == wrong.Id || b.WpfCustomerId == real.Id))
+                .ToDictionaryAsync(b => b.WpfCustomerId, b => b.Balance);
+            return (balances.GetValueOrDefault(wrong.Id), balances.GetValueOrDefault(real.Id));
+        });
+
+    /// <summary>T'nin düzeltmesinin kalıcı izleri (<see cref="TracesAsync"/>).</summary>
+    private sealed record Traces(
+        IReadOnlyList<CustomerUsernameAlias> Aliases, IReadOnlyList<CustomerUsernameFixRecord> Records, int Audits);
+
+    /// <summary>
+    /// T'nin yazımının anahtarındaki takma adlar (kaldırılmışlar dahil), T'nin düzeltme kayıtları ve kiracının
+    /// <c>customer.username-fix</c> denetim satırı sayısı (her test kendi kiracısını açar).
+    /// </summary>
+    private Task<Traces> TracesAsync(WpfCustomerProjection wrong) =>
+        _kit.Sales.ReadDbAsync(async db =>
+        {
+            var key = WpfCustomerProjection.IdentityKeyOf(wrong.Username);
+            return new Traces(
+                await db.CustomerUsernameAliases.AsNoTracking()
+                    .Where(a => a.LicenseId == _kit.LicenseId && a.Platform == wrong.Platform && a.IdentityKey == key)
+                    .ToListAsync(),
+                await db.CustomerUsernameFixRecords.AsNoTracking()
+                    .Where(r => r.LicenseId == _kit.LicenseId && r.WrongCustomerId == wrong.Id)
+                    .ToListAsync(),
+                await db.AuditLogs.CountAsync(a => a.AdminId == _kit.TenantId && a.EventType == AuditEvents.CustomerUsernameFix));
+        });
+
+    /// <summary>Düzeltmenin hiçbir izi yok: takma ad, kalıcı kayıt, gönderim listesi ve denetim satırı.</summary>
+    private async Task NoTracesAsync(WpfCustomerProjection wrong)
+    {
+        var traces = await TracesAsync(wrong);
+        var listed = await _kit.Sales.ReadDbAsync(db => db.CustomerUsernameFixSubmissions.CountAsync());
+        (traces.Aliases.Count, traces.Records.Count, listed, traces.Audits).Should().Be((0, 0, 0, 0),
+            "takma ad, kayıt, liste ve denetim yazılmaz");
+    }
+
+    /// <summary>
+    /// Komut kancası: kurulunca, metni verilen parçayı içeren ilk komutta sunucuya gitmeden <c>SqlException(1205)</c> fırlatır
+    /// (kurban seçilmiş gibi) ve kendini kapatır. Kayıt hattının içinden fırlatıldığı için varsayılan yürütme stratejisi onu
+    /// gerçeğindeki gibi sarar (emsal <c>BankDecisionDeadlockRelationalTests</c>). Kurulmamışken şeffaf.
+    /// </summary>
+    private sealed class DeadlockInjector : DbCommandInterceptor
+    {
+        private string? _fragment;
+        private int _injected;
+
+        public int Injected => Volatile.Read(ref _injected);
+
+        public void Once(string fragment) => Volatile.Write(ref _fragment, fragment);
+
+        private void ThrowIfArmed(DbCommand command)
+        {
+            if (Volatile.Read(ref _fragment) is not { } fragment
+                || !command.CommandText.Contains(fragment, StringComparison.Ordinal)
+                || !ReferenceEquals(Interlocked.CompareExchange(ref _fragment, null, fragment), fragment))
+                return;
+            Interlocked.Increment(ref _injected);
+            throw SqlExceptionFactory.Create(1205, "Transaction was deadlocked and has been chosen as the deadlock victim.");
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            ThrowIfArmed(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            ThrowIfArmed(command);
+            return ValueTask.FromResult(result);
+        }
+    }
+}

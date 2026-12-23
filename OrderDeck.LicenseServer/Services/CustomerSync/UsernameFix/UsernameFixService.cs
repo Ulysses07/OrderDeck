@@ -71,11 +71,19 @@ public sealed record UsernameFixOutcome(
 ///   kesilen bağların küme UPDATE'i (<see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/>): okumadan sonra commit
 ///   olmuş dekontu da boşaltır. Commit. Commit'ten sonra bağlanan Shopper'ların dekontları türetme kuralıyla yeniden yazılır
 ///   (<see cref="ShopperCustomerResolver.TryRederivePaymentsAsync"/>; yazım koşulludur, düşerse yanıt değişmez).</item>
+///   <item>3–6'nın yazımı commit'ten önce düşerse 409. Jeton çakışması (<see cref="DbUpdateConcurrencyException"/>) <c>stale</c>:
+///   T'nin siparişine (<c>SyncVersion</c>) ya da kargo dosyasına (<c>Version</c>) aynı anda yazan, kilit almayan
+///   <c>orders/sync</c>, <c>shipments/sync</c> ya da satış komutu; satırların kendi jetonları da. Kilitlenme kurbanı (1205,
+///   <see cref="PersonBalance.IsDeadlock"/>; kesilen bağların küme UPDATE'i dekont gönderimiyle kilitlenebilir) <c>stale</c>.
+///   Takma ad indeksinin ihlali (<see cref="CustomerUsernameAliasIndex.IsViolation(DbUpdateException)"/>: ön koşulun okumasından
+///   sonra aynı anahtara yazılmış etkin takma ad) <c>not-eligible</c> + <c>alias-exists</c>. Üçünde de işlem geri alınır ve
+///   hiçbir şey yazılmaz (R'nin ilk kaydı da); yeniden denemek güvenlidir. Kişi kapsamlı satış komutları 2. adımın kargo
+///   kilidinde bekler, bu yarışa girmez.</item>
 /// </list>
 /// Gövde denetimi her şeyden önce gelir: <c>into</c> GUID değilse 404 (önizlemeyle aynı), <c>requestId</c> yok ya da boşsa ya
 /// da sürüm belirteçleri 8 baytlık base64 değilse 400. Kapatma anahtarını ve T'nin Id'sini denetleyici denetler. Hiçbir ret bir
-/// şey yazmaz: kilitli bölümdeki ret kayıttan önce, commit etmeden döner ve işlem geri alınır. Günlükte ve denetimde yalnız Id
-/// ve sayı.
+/// şey yazmaz: kilitli bölümdeki ret kayıttan önce, düşen yazım commit'ten önce döner ve işlem geri alınır. Günlükte ve
+/// denetimde yalnız Id ve sayı.
 /// </summary>
 public sealed class UsernameFixService(
     LicenseDbContext db,
@@ -135,41 +143,69 @@ public sealed class UsernameFixService(
             return Failed(UsernameFixReasons.Busy);
         }
 
-        // 3. Kilit altında taze okuma: izlenen bayat örnek kimlik çözümüyle geri dönmesin.
-        db.ChangeTracker.Clear();
-        var heldRead = await subjects.ReadAsync(tenant, wrongId, realId, hold: true, ct);
-        if (heldRead is UsernameFixSubjectResult.DifferentLicense) return Failed(UsernameFixReasons.DifferentLicense);
-        if (heldRead is not UsernameFixSubjectResult.Found { Subject: var held }) return Failed(UsernameFixReasons.NotFound);
-        if (held.Wrong.MergedIntoId is not null) return await CopiedAsync(tenant, held, requestId, ct);
-        if (!LockSetOf(held).SetEquals(locked) || held.Wrong.ChangeSeq != wrongVersion || held.Real.ChangeSeq != realVersion)
-            return Failed(UsernameFixReasons.Stale);
-        var now = DateTimeOffset.UtcNow;
-        var reasons = await subjects.ReasonsAsync(held, now, ct);
-        if (reasons.Count > 0) return new UsernameFixOutcome(null, UsernameFixReasons.NotEligible, reasons);
+        // 3–6 kilit altında, tek işlemde. 7: commit'ten önce düşen yazım 409'dur (WriteRejected): jeton çakışması ve kilitlenme
+        //    kurbanı stale, takma ad indeksinin ihlali not-eligible + alias-exists. İşlem geri alınır, hiçbir şey yazılmaz.
+        UsernameFixSubject held;
+        CustomerIdentityMerger.RepointCounts counts;
+        UsernameFixLinkResult linked;
+        (CustomerUsernameAlias Alias, int Listed, int Conflicting) fix;
+        try
+        {
+            // 3. Kilit altında taze okuma: izlenen bayat örnek kimlik çözümüyle geri dönmesin.
+            db.ChangeTracker.Clear();
+            var heldRead = await subjects.ReadAsync(tenant, wrongId, realId, hold: true, ct);
+            if (heldRead is UsernameFixSubjectResult.DifferentLicense) return Failed(UsernameFixReasons.DifferentLicense);
+            if (heldRead is not UsernameFixSubjectResult.Found { Subject: var fresh }) return Failed(UsernameFixReasons.NotFound);
+            held = fresh;
+            if (held.Wrong.MergedIntoId is not null) return await CopiedAsync(tenant, held, requestId, ct);
+            if (!LockSetOf(held).SetEquals(locked) || held.Wrong.ChangeSeq != wrongVersion
+                || held.Real.ChangeSeq != realVersion)
+                return Failed(UsernameFixReasons.Stale);
+            var now = DateTimeOffset.UtcNow;
+            var reasons = await subjects.ReasonsAsync(held, now, ct);
+            if (reasons.Count > 0) return new UsernameFixOutcome(null, UsernameFixReasons.NotEligible, reasons);
 
-        // 4. Seçimler.
-        var choices = request.Choices ?? NoChoices;
-        if (UsernameFixFieldRules.MissingChoices(held.Wrong, held.Real, choices, tckn).Count > 0)
-            return Failed(UsernameFixReasons.InvalidRequest);
+            // 4. Seçimler.
+            var choices = request.Choices ?? NoChoices;
+            if (UsernameFixFieldRules.MissingChoices(held.Wrong, held.Real, choices, tckn).Count > 0)
+                return Failed(UsernameFixReasons.InvalidRequest);
 
-        // 5. Telefonlar saklanır (gönderim listesi); R'ye alanlar, sonra grup; çekirdek R'yi ilk kayıtla yazar, T'nin yazımları
-        //    izleyicide bekler.
-        var (wrongPhone, realPhone) = (held.Wrong.Phone, held.Real.Phone);
-        UsernameFixFieldRules.Write(held.Wrong, held.Real, choices, tckn, now);
-        await UsernameFixGroupRule.WriteAsync(db, held, now, ct);
-        var counts = await mergeCore.ApplyMergeAsync(held.LicenseId, held.Real, [held.Wrong],
-            new CustomerMergeOptions(Exclude: UsernameFixFieldRules.ExcludedUnits, SaveCanonicalFirst: true), ct);
+            // 5. Telefonlar saklanır (gönderim listesi); R'ye alanlar, sonra grup; çekirdek R'yi ilk kayıtla yazar, T'nin
+            //    yazımları izleyicide bekler.
+            var (wrongPhone, realPhone) = (held.Wrong.Phone, held.Real.Phone);
+            UsernameFixFieldRules.Write(held.Wrong, held.Real, choices, tckn, now);
+            await UsernameFixGroupRule.WriteAsync(db, held, now, ct);
+            counts = await mergeCore.ApplyMergeAsync(held.LicenseId, held.Real, [held.Wrong],
+                new CustomerMergeOptions(Exclude: UsernameFixFieldRules.ExcludedUnits, SaveCanonicalFirst: true), ct);
 
-        // 6. Bağlar, veritabanında hâlâ T'deyken; takma ad, kayıt ve liste; denetim satırı ikinci kaydı yapar; kayıttan sonra
-        //    kesilen bağların küme UPDATE'i; commit; bağlanan Shopper'ların dekontları.
-        var aliasKey = WpfCustomerProjection.IdentityKeyOf(held.Wrong.Username);
-        var linked = await links.ReproveAsync(held.LicenseId, wrongId, held.Real, aliasKey, ct);
-        var fix = await AddFixRecordAsync(actor, held, aliasKey, counts, wrongPhone, realPhone, now, ct);
-        await audit.LogCustomerEventAsync(
-            actor.CustomerId, actor.Email, AuditEvents.CustomerUsernameFix, AuditTargets.Customer,
-            actor.CustomerId.ToString(), AuditDetails(actor, held, counts, fix.Listed), actor.Ip, ct);
-        await merger.ClearUnboundPaymentsAsync(linked.UnboundLinks, ct);
-        if (transaction is not null) await transaction.CommitAsync(ct);
+            // 6. Bağlar, veritabanında hâlâ T'deyken; takma ad, kayıt ve liste; denetim satırı ikinci kaydı yapar; kayıttan
+            //    sonra kesilen bağların küme UPDATE'i; commit. Bağlanan Shopper'ların dekontları commit'ten sonra.
+            var aliasKey = WpfCustomerProjection.IdentityKeyOf(held.Wrong.Username);
+            linked = await links.ReproveAsync(held.LicenseId, wrongId, held.Real, aliasKey, ct);
+            fix = await AddFixRecordAsync(actor, held, aliasKey, counts, wrongPhone, realPhone, now, ct);
+            await audit.LogCustomerEventAsync(
+                actor.CustomerId, actor.Email, AuditEvents.CustomerUsernameFix, AuditTargets.Customer,
+                actor.CustomerId.ToString(), AuditDetails(actor, held, counts, fix.Listed), actor.Ip, ct);
+            await merger.ClearUnboundPaymentsAsync(linked.UnboundLinks, ct);
+            if (transaction is not null) await transaction.CommitAsync(ct);
+        }
+        // Sıra önemli: DbUpdateConcurrencyException, DbUpdateException'dan türer.
+        catch (DbUpdateConcurrencyException ex)
+        {
+            return WriteRejected(subject.LicenseId, wrongId, realId,
+                $"eşzamanlı bir yazımla çakıştı ({ConflictingEntities(ex)})", Failed(UsernameFixReasons.Stale));
+        }
+        catch (DbUpdateException ex) when (CustomerUsernameAliasIndex.IsViolation(ex))
+        {
+            return WriteRejected(subject.LicenseId, wrongId, realId, "aynı anahtara arada yazılmış etkin takma ada çarptı",
+                new UsernameFixOutcome(null, UsernameFixReasons.NotEligible, [UsernameFixReasons.AliasExists]));
+        }
+        catch (Exception ex) when (PersonBalance.IsDeadlock(ex))
+        {
+            return WriteRejected(subject.LicenseId, wrongId, realId,
+                $"kilitlenme kurbanı oldu (SQL 1205, {ex.GetType().Name})", Failed(UsernameFixReasons.Stale));
+        }
+
         foreach (var shopperId in linked.BoundShopperIds)
             await ShopperCustomerResolver.TryRederivePaymentsAsync(db, shopperId, [held.LicenseId], logger, ct);
 
@@ -325,6 +361,25 @@ public sealed class UsernameFixService(
             .Append(s.Wrong.Id)
             .Append(s.Real.Id)
             .ToHashSet();
+
+    /// <summary>
+    /// Kilitli bölümün yazımı commit'ten önce düştü (plan Görev 7 adım 7): işlem geri alınır (çağıranın <c>await using</c>'i;
+    /// kilitlenme kurbanında sunucu zaten geri almıştır). İzleyici boşaltılır: yarım uygulanmış düzeltme bu istekteki sonraki
+    /// bir kayıtla diske inmesin. Günlüğe yalnız Id, neden ve varlık türü; istisnanın iletisi yazılmaz (indeks ihlalinde
+    /// anahtarın değerini, yani kullanıcı adını taşır).
+    /// </summary>
+    private UsernameFixOutcome WriteRejected(
+        Guid licenseId, Guid wrongId, Guid realId, string cause, UsernameFixOutcome outcome)
+    {
+        db.ChangeTracker.Clear();
+        logger.LogInformation(
+            "Yazım düzeltmesinin yazımı {Cause} (lisans {LicenseId}, T {WrongId} → R {RealId}); işlem geri alındı, 409 {Error}",
+            cause, licenseId, wrongId, realId, outcome.Error);
+        return outcome;
+    }
+
+    private static string ConflictingEntities(DbUpdateConcurrencyException ex) =>
+        string.Join(",", ex.Entries.Select(e => e.Metadata.ClrType.Name).Distinct());
 
     private static UsernameFixOutcome Succeeded(UsernameFixResult result) => new(result, null);
 
