@@ -226,6 +226,16 @@ OrderReturns__MinClientVersion=
 # `docker compose up -d license-server`.
 CustomerUsernameFix__Enabled=
 
+# Şirket adına fatura (spec 2026-12-23 §7, §11). docker-compose.yml'de listeli;
+# boş ya da yazılmazsa "false". Açıkken kayıt formu "Fatura türü: Bireysel |
+# Kurumsal" bölümünü çizer ve Kurumsal gönderimin fatura bilgisini kayda yazar;
+# kapalıyken bölüm çizilmez ve gelen fatura değerleri düşer. Fatura bloğunu
+# tanıyan masaüstü sürümü yayımlanıp bütün bilgisayarlar güncellenmeden AÇILMAZ
+# (eski masaüstü bloğu bilmez). Kapatmak kaydedilmiş fatura bilgisini silmez.
+# Açmak ya da geri dönüşte kapatmak için `true`/`false` yaz ve
+# `docker compose up -d license-server`.
+IntakeForm__CompanyInvoiceEnabled=
+
 # Ortak bakiye (spec 2026-10-11 §7.2). docker-compose.yml'de listeli.
 # Wh'nin (ortak bakiyenin WPF değişikliklerini — W-havuz — taşıyan ilk Velopack
 # sürümü) numarası. Wh yayımlanana kadar BOŞ kalır: boşken

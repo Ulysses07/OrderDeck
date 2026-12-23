@@ -265,6 +265,16 @@ services:
       # ZORUNLU, boş string DEĞİL: bool binder'ı boşu çeviremez (IntakeLogin
       # dersi). `:-` boş .env satırını da "false" yapar.
       CustomerUsernameFix__Enabled: "${CustomerUsernameFix__Enabled:-false}"
+      # Şirket adına fatura (spec 2026-12-23 §7, §11): kapatma anahtarı.
+      # Açıkken kayıt formu "Fatura türü: Bireysel | Kurumsal" bölümünü çizer
+      # ve Kurumsal gönderimin fatura bilgisini (vergi no şifreli) kayda
+      # yazar; kapalıyken bölüm çizilmez, TC Kimlik No alanı bugünkü gibi
+      # kalır, gelen fatura değerleri düşer. Fatura bloğunu tanıyan masaüstü
+      # sürümü bütün bilgisayarlara yayılmadan açılmaz: eski masaüstü bloğu
+      # bilmez. Varsayılan "false" ZORUNLU, boş string DEĞİL: bool binder'ı
+      # boşu çeviremez (IntakeLogin dersi). `:-` boş .env satırını da "false"
+      # yapar.
+      IntakeForm__CompanyInvoiceEnabled: "${IntakeForm__CompanyInvoiceEnabled:-false}"
       # Eleman başına bölüm yetkisi (spec 2026-12-17). MinClientVersion = ilk
       # kutucuklu web ve Android panel paketinin ortak sürümü (masaüstü değil).
       # Kutucukları açılmış lisansın elemanı X-OrderDeck-Panel-Version başlığı

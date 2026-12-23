@@ -159,7 +159,12 @@ public sealed class IntakeFormService
     ///
     /// <paramref name="dataControllerVersion"/>: formda gösterilen veri
     /// sorumlusu bloğunun sürümü (KVKK m. 10/1-a ispatı, karar 24); çağıran
-    /// doğrular.</summary>
+    /// doğrular.
+    ///
+    /// <paramref name="invoice"/>: "Fatura türü: Kurumsal" gönderiminin
+    /// doğrulanmış fatura bilgisi (spec 2026-12-23 §7; kurallar
+    /// <see cref="CompanyInvoiceRules"/>, çağıran doğrular). Null ise sekiz
+    /// fatura kolonu boş kalır; doluysa vergi no TCKN gibi şifreli yazılır.</summary>
     public async Task<IntakeFormSubmission> SaveSubmissionAsync(
         Guid configId,
         string? youTubeUsername, string? instagramUsername,
@@ -170,7 +175,8 @@ public sealed class IntakeFormService
         string? youTubeChannelId = null,
         string? city = null, string? district = null,
         string? kvkkTextVersion = null,
-        int? dataControllerVersion = null)
+        int? dataControllerVersion = null,
+        CompanyInvoice? invoice = null)
     {
         var now = DateTimeOffset.UtcNow;
         var sub = new IntakeFormSubmission
@@ -201,6 +207,15 @@ public sealed class IntakeFormService
             KvkkTextVersion = kvkkTextVersion,
             KvkkAcknowledgedAt = kvkkTextVersion is null ? null : now,
             DataControllerVersion = dataControllerVersion,
+            // Şirket adına fatura: blok bütün yazılır ya da hiç yazılmaz. Vergi no TCKN ile aynı korumayla (ortak amaç).
+            InvoiceTitle = invoice?.Title,
+            InvoiceTaxNumberProtected = invoice is null ? null : _tckn.Protect(invoice.TaxNumber),
+            InvoiceTaxOffice = invoice?.TaxOffice,
+            InvoiceEInvoiceDeclared = invoice?.EInvoiceDeclared,
+            InvoiceAddressSameAsShipping = invoice?.AddressSameAsShipping,
+            InvoiceCity = invoice?.City,
+            InvoiceDistrict = invoice?.District,
+            InvoiceAddress = invoice?.Address,
             SubmittedAt = now,
             IpAddress = ipAddress,
             UserAgent = userAgent

@@ -419,6 +419,13 @@ public class LicenseDbContext : DbContext
             b.Property(s => s.IpAddress).HasMaxLength(64);
             b.Property(s => s.UserAgent).HasMaxLength(500);
             b.Property(s => s.KvkkTextVersion).HasMaxLength(32);
+            // Şirket adına fatura (spec 2026-12-23 §7): sekiz nullable kolon; vergi no TCKN gibi şifreli.
+            b.Property(s => s.InvoiceTitle).HasMaxLength(200);
+            b.Property(s => s.InvoiceTaxNumberProtected).HasMaxLength(Services.Privacy.TcknProtector.ProtectedMaxLength);
+            b.Property(s => s.InvoiceTaxOffice).HasMaxLength(100);
+            b.Property(s => s.InvoiceCity).HasMaxLength(50);
+            b.Property(s => s.InvoiceDistrict).HasMaxLength(50);
+            b.Property(s => s.InvoiceAddress).HasMaxLength(500);
             b.HasIndex(s => new { s.IntakeFormConfigId, s.SubmittedAt });
         });
 

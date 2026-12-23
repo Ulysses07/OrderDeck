@@ -41,11 +41,17 @@ public sealed class IntakeFormController : ControllerBase
         string Slug, string WhatsAppPhone, string? CustomTitle, bool? IsActive,
         bool? InstagramDmBotEnabled);
 
+    /// <summary>Akışın satırı; istemci tipi <c>OrderDeck.Licensing.Api.Models.IntakeFormSubmissionDto</c> aynı alanları
+    /// aynı sırayla taşır (eşlik testi <c>IntakeFormSubmissionDtoParityTests</c>). Yeni alan sona eklenir: eski masaüstü
+    /// bilmediği alanı atar. Son sekiz alan şirket adına fatura bloğu (spec 2026-12-23 §7); vergi no TCKN gibi çözülmüş
+    /// gider, vergi no boşsa gönderimde şirket bilgisi yoktur.</summary>
     public sealed record SubmissionBody(
         Guid Id, string Username, string FullName, string Address, string? Phone, DateTimeOffset SubmittedAt,
         string? YouTubeUsername, string? InstagramUsername, string? FacebookUsername, string? TikTokUsername,
         string? Email, string? Tckn, bool WhatsAppConsent, bool SmsConsent, string? YouTubeChannelId,
-        string? City, string? District);
+        string? City, string? District,
+        string? InvoiceTitle, string? InvoiceTaxNumber, string? InvoiceTaxOffice, bool? InvoiceEInvoiceDeclared,
+        bool? InvoiceAddressSameAsShipping, string? InvoiceCity, string? InvoiceDistrict, string? InvoiceAddress);
 
     [HttpGet("api/v1/me/intake-form")]
     public async Task<IActionResult> GetMine(CancellationToken ct)
@@ -117,7 +123,9 @@ public sealed class IntakeFormController : ControllerBase
                 s.Id, names.Username, s.FullName, s.Address, s.Phone, s.SubmittedAt,
                 names.YouTubeUsername, names.InstagramUsername, names.FacebookUsername, names.TikTokUsername,
                 s.Email, _tckn.Unprotect(s.TcknProtected), s.WhatsAppConsent, s.SmsConsent, names.YouTubeChannelId,
-                s.City, s.District);
+                s.City, s.District,
+                s.InvoiceTitle, _tckn.Unprotect(s.InvoiceTaxNumberProtected), s.InvoiceTaxOffice, s.InvoiceEInvoiceDeclared,
+                s.InvoiceAddressSameAsShipping, s.InvoiceCity, s.InvoiceDistrict, s.InvoiceAddress);
         }));
     }
 

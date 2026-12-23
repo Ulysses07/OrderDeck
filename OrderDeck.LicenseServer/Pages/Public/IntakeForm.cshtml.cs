@@ -30,6 +30,7 @@ public class IntakeFormModel : PageModel
     private readonly IOptions<IntakeLoginOptions> _loginOptions;
     private readonly IntakeIgTokenService _igTokens;
     private readonly IWebHostEnvironment _env;
+    private readonly IOptionsMonitor<IntakeFormOptions> _formOptions;
 
     public IntakeFormModel(
         IntakeFormService service,
@@ -39,7 +40,8 @@ public class IntakeFormModel : PageModel
         IntakeLinkStore linkStore,
         IOptions<IntakeLoginOptions> loginOptions,
         IntakeIgTokenService igTokens,
-        IWebHostEnvironment env)
+        IWebHostEnvironment env,
+        IOptionsMonitor<IntakeFormOptions> formOptions)
     {
         _service = service;
         _linkBuilder = linkBuilder;
@@ -49,6 +51,7 @@ public class IntakeFormModel : PageModel
         _loginOptions = loginOptions;
         _igTokens = igTokens;
         _env = env;
+        _formOptions = formOptions;
     }
 
     [BindProperty(SupportsGet = true)]
@@ -75,6 +78,16 @@ public class IntakeFormModel : PageModel
     /// <summary>SMS onay kutusu render edilsin mi. Hem GET hem POST'ta set
     /// edilir; POST'ta ayrıca gelen değeri EZER (gizleme istemci tarafı).</summary>
     public bool SmsConsentAvailable { get; private set; }
+
+    /// <summary>Şirket adına fatura bölümü ("Fatura türü: Bireysel | Kurumsal") çizilsin ve Kurumsal gönderim kabul
+    /// edilsin mi (spec 2026-12-23 §7; anahtar <c>IntakeForm:CompanyInvoiceEnabled</c>, varsayılan kapalı). Hem GET hem
+    /// POST'ta Config okunur okunmaz kurulur: görünürlük ile sunucunun kabulü aynı değerden gelir (SMS izni emsali).
+    /// Kapalıyken gelen fatura değerleri sunucuda düşer.</summary>
+    public bool CompanyInvoiceAvailable { get; private set; }
+
+    /// <summary>"Fatura türü" radyolarının değerleri. Kurumsal yalnız birebir (ordinal) <see cref="InvoiceKindCompany"/>
+    /// ile seçilir; alan yoksa, boşsa ya da başka bir değerse Bireysel sayılır.</summary>
+    public const string InvoiceKindPersonal = "personal", InvoiceKindCompany = "company";
 
     // Hatalı gönderimden sonra kanal kartını tekrar çizmek için. Kalıcı değil.
     public string? YouTubeChannelTitle { get; private set; }
@@ -239,6 +252,44 @@ public class IntakeFormModel : PageModel
         /// değer gösterilmemiş sayılır, kaydı engellemez.
         /// </summary>
         public string? DataControllerVersion { get; set; }
+
+        // ── Şirket adına fatura (spec 2026-12-23 §6) ─────────────────────────
+        // Bilerek [Required]/[StringLength] YOK: seçilmeyen (gizli) tarafın
+        // hatası gönderimi sessizce kilitlerdi (03.09 kesintisinin belirtisi).
+        // Bütün denetim OnPostSubmitAsync'te, yalnız anahtar açık ve Kurumsal
+        // seçiliyken (CompanyInvoiceRules); Bireysel ya da anahtar kapalıyken bu
+        // değerler kayda gitmez. Bool alanlar CheckboxProperties yansımasıyla
+        // DropMalformedCheckboxes korumasına kendiliğinden girer.
+
+        /// <summary>
+        /// Fatura türü: <see cref="InvoiceKindPersonal"/> ya da
+        /// <see cref="InvoiceKindCompany"/>. Bilerek <c>string</c> (enum
+        /// değil): tanınmayan değer bağlayıcı hatası üretip sayfayı sessizce
+        /// geri döndürmesin; yok, boş ya da başka değer Bireysel sayılır.
+        /// </summary>
+        public string? InvoiceKind { get; set; } = InvoiceKindPersonal;
+
+        /// <summary>Firma adı (vergi levhasındaki unvan).</summary>
+        public string? InvoiceTitle { get; set; }
+
+        /// <summary>VKN (10 hane) ya da şahıs şirketinde TC kimlik no (11 hane).
+        /// TCKN gibi işlenir: şifreli saklanır, taslağa ve günlüğe girmez.</summary>
+        public string? InvoiceTaxNumber { get; set; }
+
+        public string? InvoiceTaxOffice { get; set; }
+
+        /// <summary>"E-fatura mükellefiyim" — müşterinin beyanı.</summary>
+        public bool InvoiceEInvoiceDeclared { get; set; }
+
+        /// <summary>"Fatura adresi kargo adresiyle aynı" — varsayılan işaretli.
+        /// Bozuk değer işaretsiz sayılır: ayrı fatura adresi istenir.</summary>
+        public bool InvoiceAddressSameAsShipping { get; set; } = true;
+
+        public string? InvoiceCity { get; set; }
+
+        public string? InvoiceDistrict { get; set; }
+
+        public string? InvoiceAddress { get; set; }
     }
 
     /// <summary>Gizli alandaki sürüm, yalnız düz pozitif tam sayıysa (sayfanın bastığı biçim); değilse null.</summary>
@@ -258,6 +309,7 @@ public class IntakeFormModel : PageModel
         Config = await _service.GetActiveBySlugAsync(Slug, ct);
         if (Config is null) return StatusCode(StatusCodes.Status410Gone);
 
+        CompanyInvoiceAvailable = _formOptions.CurrentValue.CompanyInvoiceEnabled;
         SmsConsentAvailable = await _service.IsSmsConsentEnabledAsync(Config.Id, ct);
 
         // "!kayıt → DM" linki: token'daki kimlik OAuth kimliğiyle aynı depoya
@@ -329,6 +381,7 @@ public class IntakeFormModel : PageModel
         Config = await _service.GetActiveBySlugAsync(Slug, ct);
         if (Config is null) return StatusCode(StatusCodes.Status410Gone);
 
+        CompanyInvoiceAvailable = _formOptions.CurrentValue.CompanyInvoiceEnabled;
         SmsConsentAvailable = await _service.IsSmsConsentEnabledAsync(Config.Id, ct);
         // Kutu kapalıyken gelen onay SUNUCUDA düşürülür: gizleme yalnız dürüst
         // istemciyi bağlar, alan elle eklenebilir. Marka yokken yazılan onay
@@ -397,12 +450,41 @@ public class IntakeFormModel : PageModel
         if (emailError is not null)
             ModelState.AddModelError("Input.Email", emailError);
 
-        // TCKN opsiyonel ama girildiyse resmî kontrol basamağından geçmeli —
-        // hatalı numara e-Fatura sayfasında entegratörde reddedilir.
-        Input.Tckn = TcknValidator.Normalize(Input.Tckn);
-        var tcknError = TcknValidator.Validate(Input.Tckn);
-        if (tcknError is not null)
-            ModelState.AddModelError("Input.Tckn", tcknError);
+        // Fatura türü (spec 2026-12-23 §6). Kurumsal yalnız anahtar açıkken ve
+        // tür birebir "company" geldiyse; alan yoksa, boşsa ya da tanınmayan bir
+        // değerse (anahtar açılmadan önce açılmış sekme, bot, elle istek)
+        // Bireysel. Karar sunucunun: JS kapalıyken iki taraf da postalanabilir,
+        // seçili türün alanları geçerli sayılır, öbürü düşer.
+        var company = CompanyInvoiceAvailable
+            && string.Equals(Input.InvoiceKind, InvoiceKindCompany, StringComparison.Ordinal);
+        CompanyInvoice? invoice = null;
+        if (company)
+        {
+            // Kurumsal'da TC Kimlik No gönderilmez ve denetlenmez; kişinin
+            // kayıtlı TCKN'sine dokunulmaz (boş alan dokunmaz kuralı).
+            Input.Tckn = null;
+            Input.InvoiceTaxNumber = VknValidator.Normalize(Input.InvoiceTaxNumber);
+            var evaluated = CompanyInvoiceRules.Evaluate(
+                Input.InvoiceTaxNumber, Input.InvoiceTaxOffice, Input.InvoiceTitle,
+                Input.InvoiceEInvoiceDeclared, Input.InvoiceAddressSameAsShipping,
+                Input.InvoiceCity, Input.InvoiceDistrict, Input.InvoiceAddress);
+            foreach (var (key, message) in evaluated.Errors)
+                ModelState.AddModelError($"{nameof(Input)}.{key}", message);
+            invoice = evaluated.Invoice;
+        }
+        else
+        {
+            // Bireysel (ya da anahtar kapalı): Kurumsal taraftan gelen değerler
+            // kayda gitmez. Bireysel seçimi "değişiklik yok" demektir, kayıtlı
+            // şirket faturasını silmez (vazgeçme masaüstündeki kaldır düğmesiyle).
+            //
+            // TCKN opsiyonel ama girildiyse resmî kontrol basamağından geçmeli —
+            // hatalı numara e-Fatura sayfasında entegratörde reddedilir.
+            Input.Tckn = TcknValidator.Normalize(Input.Tckn);
+            var tcknError = TcknValidator.Validate(Input.Tckn);
+            if (tcknError is not null)
+                ModelState.AddModelError("Input.Tckn", tcknError);
+        }
 
         // İl/ilçe listeden gelmeli — elle uydurulan değer faturada reddedilir.
         var matchedCity = TurkeyRegions.MatchCity(Input.City);
@@ -581,7 +663,8 @@ public class IntakeFormModel : PageModel
             // Buraya yalnız geçerli ModelState ile gelinir, o da onayı ve
             // sayfanın gösterdiği sürümün güncel sürüme eşit olduğunu içerir.
             kvkkTextVersion: Input.KvkkTextVersion,
-            dataControllerVersion: dataControllerVersion);
+            dataControllerVersion: dataControllerVersion,
+            invoice: invoice);
 
         // Kimlik tek gönderimlik: bırakılsaydı aynı tarayıcıdan ikinci kayıt
         // (örn. aile üyesi) öncekinin kanalıyla açılırdı.

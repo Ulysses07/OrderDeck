@@ -589,6 +589,10 @@ public class Program
                 OrderDeck.LicenseServer.Services.Facebook.FacebookOAuthExchanger>(
                 c => c.Timeout = TimeSpan.FromSeconds(fbTimeout <= 0 ? 15 : fbTimeout));
 
+        // Kayıt formunun ayarları (spec 2026-12-23 §7): şirket adına fatura anahtarı (IntakeForm__CompanyInvoiceEnabled,
+        // varsayılan false). Form sayfası her GET ve POST'ta IOptionsMonitor ile okur.
+        builder.Services.Configure<OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions>(
+            builder.Configuration.GetSection(OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions.Section));
         // Kayıt formu "hesabını bağla" girişleri (Faz 2). Store singleton: state ve
         // bağlı kimlik süreç içi IMemoryCache'te yaşıyor — YouTubeChannelResolver'la
         // aynı gerekçe, tek konteyner var, dağıtık cache gerekmez.
