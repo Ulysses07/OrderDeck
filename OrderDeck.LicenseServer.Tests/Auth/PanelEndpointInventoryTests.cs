@@ -82,6 +82,7 @@ public sealed class PanelEndpointInventoryTests : IClassFixture<PanelProbeApiFac
         new("GET", "api/panel/customers/{customerId}", "PanelCustomersController.Get", "customers"),
         new("GET", "api/panel/customers/{wrongId}/username-fix", "PanelUsernameFixController.Preview", "customers"),
         new("POST", "api/panel/customers/{wrongId}/username-fixes", "PanelUsernameFixController.Apply", "customers"),
+        new("DELETE", "api/panel/customers/{customerId}/username-aliases/{aliasId}", "PanelUsernameFixController.RemoveAlias", "customers"),
 
         new("GET", "api/panel/customers/{customerId}/sales-actions", "PanelOffBroadcastSalesController.SalesActions", "orders"),
         new("GET", "api/panel/customers/{customerId}/sale-products", "PanelOffBroadcastSalesController.SaleProducts", "orders"),
@@ -252,10 +253,11 @@ public sealed class PanelEndpointInventoryTests : IClassFixture<PanelProbeApiFac
         expected.Should().OnlyHaveUniqueItems();
         found.Except(expected).Should().BeEmpty("tabloda olmayan eylem, fiil, rota veya genişlemiş kural");
         expected.Except(found).Should().BeEmpty("tablodaki eylem uygulamada yok ya da kuralı değişmiş");
-        actual.Should().HaveCount(122,
+        actual.Should().HaveCount(123,
             "108 mevcut eylem, Y04 erişim okuması, Y09 seçim kaydı, D10 satış işlemleri okuması, D12 satış araması, "
             + "D13 satış ekleme ile toplu iptal, G22 iade müşteri araması, G23 iade seçenekleri, G27 bekleyen not "
-            + "listesi ile kapatma, G29 iade kaydı ile sonuç okuması, yazım düzeltme önizlemesi ve uygulaması");
+            + "listesi ile kapatma, G29 iade kaydı ile sonuç okuması, yazım düzeltme önizlemesi, uygulaması ve takma "
+            + "adın Kaldır'ı");
         actual.Where(r => r.Rule.Contains('|')).Select(r => (r.Verb, r.Action))
             .Should().BeEquivalentTo(SharedReads.Select(a => ("GET", a)), "yalnız beş ortak GET birden çok bölüm kabul eder");
 

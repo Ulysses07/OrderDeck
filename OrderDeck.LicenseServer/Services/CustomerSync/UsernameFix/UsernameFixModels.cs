@@ -135,3 +135,35 @@ public sealed record UsernameFixAccountDto(string CustomerId, string? Handle);
 /// ad. <see cref="DisplayName"/> boş olabilir: ad operatörün ad soyad seçimine bağlıysa null'dır, panel seçilen adı yazar.
 /// </summary>
 public sealed record UsernameFixRepresentativeDto(string CustomerId, string? Handle, string? DisplayName);
+
+/// <summary>
+/// Müşteri kartının <c>usernameFix</c> alanı (spec 2026-12-22 §15 "Giriş", §9 #9; plan Görev 13). Kapatma anahtarından
+/// bağımsız döner: anahtar kapalıyken <see cref="FixEnabled"/> false ve <see cref="WrongCandidateIds"/> boştur, ama
+/// <see cref="Aliases"/> kişinin etkin takma adlarıyla gelir; operatör onları Kaldır ile durdurabilir. Alanın kendisi yalnız
+/// anahtar kapalı VE kişinin etkin takma adı yokken null'dır; eski panel alanı yok sayar.
+/// </summary>
+/// <param name="FixEnabled">Kapatma anahtarı açık: panel düzeltme girişlerini yalnız o zaman çizer.</param>
+/// <param name="WrongCandidateIds">Düzeltmenin T'si olabilecek hesaplar ("N" hex): kişinin canlı, asıl,
+/// <c>CreatedByShopper</c> olmayan üyeleri, temsil kuralı sırasında; anahtar kapalıyken boş. Kesin denetim önizlemededir.</param>
+/// <param name="Aliases">Kişinin üyelerine (takma adın güncel asıl kaydı) hedeflenen kaldırılmamış takma adlar, düzeltme
+/// anı sırasıyla.</param>
+public sealed record UsernameFixCardDto(
+    bool FixEnabled, IReadOnlyList<string> WrongCandidateIds, IReadOnlyList<UsernameAliasDto> Aliases);
+
+/// <summary>
+/// Kartın bir "eski yazım" satırı (spec §15). Çakışma uyarısı yalnız bir andır: eski yazımla kayıt olan öbür kişinin adı ya da
+/// telefonu gelmez (S5 kural 3). KVKK ile silinmiş hedefte iki tanıtıcı da "(silinmiş hesap)"tır
+/// (<see cref="CustomerIdentity.PurgedText"/>): silinmiş üyenin hesabı karta taşınmaz.
+/// </summary>
+/// <param name="AliasId">Takma ad: Kaldır'ın (<c>DELETE {customerId}/username-aliases/{aliasId}</c>) Id'si.</param>
+/// <param name="Platform">Eski yazımın platformu.</param>
+/// <param name="Handle">Eski yazımın tanıtıcısı (<see cref="Domain.CustomerHandle.For"/>; kartın tanıtıcı kuralı).</param>
+/// <param name="CreatedAt">Düzeltmenin anı.</param>
+/// <param name="ConflictSeenAt">Eski yazımla ve farklı telefonla gelen son formun alınış anı; yoksa null.</param>
+/// <param name="TargetCustomerId">Takma adın güncel hedefi ("N" hex; spec §15'e ek): gruplu kartın başlığı temsil satırını
+/// gösterir, Kaldır onayı ise takma adın bağlı olduğu hesabı söyler.</param>
+/// <param name="TargetHandle">Hedefin tanıtıcısı; kullanıcı adı okunamayan hedefte null (panel "Bilinmeyen hesap"
+/// yazar).</param>
+public sealed record UsernameAliasDto(
+    Guid AliasId, string Platform, string Handle, DateTimeOffset CreatedAt, DateTimeOffset? ConflictSeenAt,
+    string TargetCustomerId, string? TargetHandle);

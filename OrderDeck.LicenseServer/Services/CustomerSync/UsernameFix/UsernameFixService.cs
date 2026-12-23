@@ -94,6 +94,9 @@ public sealed record UsernameFixOutcome(
 /// da sürüm belirteçleri 8 baytlık base64 değilse 400. Kapatma anahtarını ve T'nin Id'sini denetleyici denetler. Hiçbir ret bir
 /// şey yazmaz: kilitli bölümdeki ret kayıttan önce, düşen yazım commit'ten önce döner ve işlem geri alınır. Günlükte ve
 /// denetimde yalnız Id ve sayı.
+///
+/// <para>Takma adın "Kaldır"ı da buradadır (<see cref="RemoveAliasAsync"/>): denetleyici yalnız çağırır, takma ad tablosunu
+/// yalnız bu klasör okur.</para>
 /// </summary>
 public sealed class UsernameFixService(
     LicenseDbContext db,
@@ -104,6 +107,7 @@ public sealed class UsernameFixService(
     UsernameFixForms forms,
     IAuditService audit,
     CustomerIdResolver customerIds,
+    PersonScopeReader persons,
     TcknProtector tckn,
     UsernameFixSweepJob sweep,
     IBackgroundJobClient jobs,
@@ -235,6 +239,56 @@ public sealed class UsernameFixService(
         // 8. Geç yazımlar: commit'ten sonra bir süpürme hemen, bir tane de zamanlanmış; hataları yanıtı değiştirmez.
         await SweepAsync(held.LicenseId, wrongId, ct);
         return Succeeded(new UsernameFixResult(requestId, N(held.Real.Id), fix.Alias.Id));
+    }
+
+    /// <summary>
+    /// Takma adın "Kaldır"ı (spec 2026-12-22 §9, §15, §16-4; S4, S5 kural 7): bundan sonra eski yazımla gelen yeni kaynaklar
+    /// (form alınışında liste ve çakışma işareti, senkron itişinin yedeği, Shopper kaydı, katılması ve OTP sonrası bağ,
+    /// geriye dönük bağ eşleştirmesi) hedefe bağlanmaz. Birleştirmeyi geri almaz: geçmiş bağlar, düzeltme kaydının gönderim
+    /// listesi (form akışının yeniden yazımı ve KVKK 3b kanıtı) ve kimlik kuralı kaldırılmış takma adla da sürer. Kapatma
+    /// anahtarından bağımsızdır.
+    /// <list type="bullet">
+    ///   <item>Rotadaki hesap kiracının bir projeksiyonudur ve kartın herhangi bir hesabı olabilir (kopya ya da grup üyesi):
+    ///   asıl kaydına çözülür, kişisi kartınki gibi okunur (<see cref="PersonScopeReader.ReadAsync"/>).</item>
+    ///   <item>Takma ad aynı lisanstadır ve güncel hedefi (kopya zinciriyle çözülmüş asıl kayıt; kartın gösterdiği hesap) o
+    ///   kişinin bir üyesidir; değilse false: başka kişinin ve başka kiracının takma adı kaldırılamaz.</item>
+    ///   <item>Takma ad izlenerek yüklenir (okuyucu izlemez). Zaten kaldırılmışsa hiçbir şey yazılmaz: yine true, ikinci
+    ///   denetim satırı yok. Değilse an ve kaldıran eleman (sahipte boş) yazılır; denetim satırının kaydı
+    ///   (<see cref="IAuditService.LogCustomerEventAsync"/>) ikisini aynı kayıtta yazar. Denetimin hedefi kiracı hesabıdır,
+    ///   ayrıntısı yalnız Id: takma ad, kaynağı (T), güncel hedefi ve eleman.</item>
+    /// </list>
+    /// </summary>
+    /// <param name="actor">Kaldıran; okumalar onun kiracısıyla süzülür.</param>
+    /// <param name="customerId">Rotadaki hesap; GUID değilse false.</param>
+    /// <param name="aliasId">Takma ad.</param>
+    /// <param name="ct">İptal.</param>
+    /// <returns>Kaldırıldı ya da zaten kaldırılmıştı: true (204). Hesap ya da takma ad bulunamadı, takma ad rotadaki kişinin
+    /// değil: false (404).</returns>
+    public async Task<bool> RemoveAliasAsync(
+        UsernameFixActor actor, string customerId, Guid aliasId, CancellationToken ct)
+    {
+        if (!Guid.TryParse(customerId, out var requestedId)) return false;
+        if (await customerIds.LocateForTenantAsync(actor.CustomerId, requestedId, ct) is not { } located) return false;
+
+        var alias = await db.CustomerUsernameAliases
+            .SingleOrDefaultAsync(a => a.Id == aliasId && a.LicenseId == located.LicenseId, ct);
+        if (alias is null) return false;
+        var target = await customerIds.CanonicalOfAsync(located.LicenseId, alias.TargetCustomerId, ct);
+        var person = await persons.ReadAsync(located.LicenseId, N(located.CanonicalId), ct);
+        if (person.Members.All(m => m.Id != target)) return false;
+        if (alias.RemovedAt is not null) return true;
+
+        alias.RemovedAt = DateTimeOffset.UtcNow;
+        alias.RemovedByOperatorId = actor.OperatorId;
+        await audit.LogCustomerEventAsync(
+            actor.CustomerId, actor.Email, AuditEvents.CustomerUsernameAliasRemoved, AuditTargets.Customer,
+            actor.CustomerId.ToString(),
+            new { aliasId = alias.Id, sourceId = alias.SourceCustomerId, targetId = target, operatorId = actor.OperatorId },
+            actor.Ip, ct);
+        logger.LogInformation(
+            "Yazım düzeltmesinin takma adı kaldırıldı (lisans {LicenseId}, takma ad {AliasId}, T {SourceId} → {TargetId})",
+            located.LicenseId, alias.Id, alias.SourceCustomerId, target);
+        return true;
     }
 
     /// <summary>

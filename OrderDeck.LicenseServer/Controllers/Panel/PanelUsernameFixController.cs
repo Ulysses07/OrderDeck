@@ -17,7 +17,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///
 /// <para><b>Kapatma anahtarı</b> <c>CustomerUsernameFix:Enabled</c> (<see cref="CustomerUsernameFixOptions"/>) her istekte
 /// <see cref="IOptionsMonitor{TOptions}"/> ile okunur, varsayılan kapalı; kapalıyken önizleme ve uygulama 404'tür
-/// (spec §17).</para>
+/// (spec §17). Takma adın Kaldır'ı anahtardan bağımsızdır (§9): geri dönüşte operatörün tek aracıdır.</para>
 ///
 /// <para><b>Hatalar</b> ProblemDetails'tir, başlık koddur (<see cref="UsernameFixReasons"/>). 404 kodsuzdur: anahtar kapalı,
 /// Id GUID değil, başka kiracının ya da sunucuda projeksiyonu yok; "sunucuda yok" ile "başka kiracının" ayırt edilmez. 409
@@ -106,10 +106,7 @@ public sealed class PanelUsernameFixController : ControllerBase
 
         if (!_options.CurrentValue.Enabled || !Guid.TryParse(wrongId, out var wrong)) return NotFound();
 
-        var actor = new UsernameFixActor(
-            User.GetTenantCustomerId(), User.FindFirst("email")?.Value ?? "(unknown)", User.GetOperatorId(),
-            HttpContext.Connection.RemoteIpAddress?.ToString());
-        var outcome = await _fixes.ApplyAsync(actor, wrong, request, ct);
+        var outcome = await _fixes.ApplyAsync(Actor(), wrong, request, ct);
         return outcome switch
         {
             { Result: { } result } => Ok(result),
@@ -124,6 +121,32 @@ public sealed class PanelUsernameFixController : ControllerBase
             _ => throw new InvalidOperationException($"Bilinmeyen yazım düzeltme sonucu: {outcome.Error}"),
         };
     }
+
+    /// <summary>
+    /// Takma adın "Kaldır"ı (spec §16-4, S4, S5 kural 7; kural <see cref="UsernameFixService.RemoveAliasAsync"/>'te): bundan
+    /// sonra eski yazımla gelen yeni kaynaklar (form, senkron itişi, Shopper) hedefe bağlanmaz; yapılmış birleştirme, düzeltme
+    /// kaydının gönderim listesindeki formlar ve kimlik kuralı kalır. 204; zaten kaldırılmışsa yine 204 (ikinci denetim satırı
+    /// yok). Kapatma anahtarından bağımsızdır. 404 kodsuzdur: Id'lerden biri GUID değil, rotadaki hesap kiracının değil,
+    /// takma ad yok, başka lisansta ya da güncel hedefi rotadaki kişinin üyesi değil.
+    /// </summary>
+    /// <param name="customerId">Kartın hesabı: kartı açan herhangi bir hesap (asıl kayıt, kopya ya da grup üyesi).</param>
+    /// <param name="aliasId">Kart alanındaki takma adın Id'si.</param>
+    /// <param name="ct">İptal.</param>
+    [HttpDelete("{customerId}/username-aliases/{aliasId}")]
+    [PanelAccess(PanelSection.Customers)]
+    public async Task<IActionResult> RemoveAlias(string customerId, string aliasId, CancellationToken ct)
+    {
+        Response.Headers[HeaderNames.CacheControl] = "no-store";
+
+        if (!Guid.TryParse(aliasId, out var alias)) return NotFound();
+        return await _fixes.RemoveAliasAsync(Actor(), customerId, alias, ct) ? NoContent() : NotFound();
+    }
+
+    /// <summary>İşlemi yapan (denetim): kiracı, onun e-postası (yoksa <c>(unknown)</c>), eleman (sahipte boş) ve istemci
+    /// adresi.</summary>
+    private UsernameFixActor Actor() => new(
+        User.GetTenantCustomerId(), User.FindFirst("email")?.Value ?? "(unknown)", User.GetOperatorId(),
+        HttpContext.Connection.RemoteIpAddress?.ToString());
 
     /// <summary>409 <c>already-merged-elsewhere</c>, <see cref="CanonicalIdExtension"/> uzantısıyla.</summary>
     private ObjectResult AlreadyMergedElsewhere(Guid canonicalId)

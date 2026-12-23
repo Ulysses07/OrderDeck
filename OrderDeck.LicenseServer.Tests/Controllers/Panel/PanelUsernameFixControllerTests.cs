@@ -9,6 +9,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
@@ -21,8 +22,10 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// <summary>
 /// Yazım düzeltme önizleme ve uygulama uçları (<c>GET api/panel/customers/{wrongId}/username-fix?into={realId}</c>,
 /// <c>POST api/panel/customers/{wrongId}/username-fixes</c>; spec 2026-12-22 §6, §16-2, §16-3, §17; plan Görev 4 dilim C,
-/// Görev 7 dilim A), InMemory. Uçlar yalnız <c>customers</c> ister; kapatma anahtarı (<c>CustomerUsernameFix:Enabled</c>)
-/// kapalıyken 404'tür. 404 kodsuzdur ve "sunucuda yok" ile "başka kiracının"ı ayırt etmez. Hata sırası iki uçta aynıdır:
+/// Görev 7 dilim A) ve takma adın Kaldır'ı (<c>DELETE api/panel/customers/{customerId}/username-aliases/{aliasId}</c>; spec §9,
+/// §16-4, S4, S5 kural 7; plan Görev 13), InMemory. Uçlar yalnız <c>customers</c> ister; kapatma anahtarı
+/// (<c>CustomerUsernameFix:Enabled</c>) kapalıyken önizleme ve uygulama 404'tür, Kaldır anahtardan bağımsızdır. 404 kodsuzdur
+/// ve "sunucuda yok" ile "başka kiracının"ı ayırt etmez. Önizleme ile uygulamanın hata sırası aynıdır:
 /// anahtar, Id'lerin GUID'liği, (POST'ta gövde ve tekrar), sonra özne okuması (bilinmeyen R 404, farklı lisans 409
 /// <c>different-license</c>), ancak ondan sonra kopya T 409 <c>already-merged-elsewhere</c> ve <c>canonicalId</c> uzantısı.
 /// Bütün yanıtlar, 404 ve 409 dahil, <c>no-store</c>'dur. Önizleme gövdesinin kuralları <see cref="UsernameFixPreviewTests"/>'te,
@@ -64,6 +67,9 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
 
     /// <summary>Kodsuz 404'ün taşıyabileceği alanlar: ProblemDetails'in standartları; iş kodu ya da uzantı yok.</summary>
     private static readonly string[] PlainProblemFields = ["type", "title", "status", "detail", "instance", "traceId"];
+
+    /// <summary>Kaldır'ın denetim ayrıntısı (spec §13): yalnız Id; tanıtıcı, anahtar ve telefon yok.</summary>
+    private static readonly string[] RemovalDetailFields = ["aliasId", "sourceId", "targetId", "operatorId"];
 
     private readonly EnabledFactory _factory;
 
@@ -450,10 +456,251 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         (await kit.ReloadAsync(other)).MergedIntoId.Should().BeNull();
     }
 
+    // ── Kaldır (plan Görev 13; spec §9, §16-4) ────────────────────────────────
+
+    /// <summary>
+    /// Kaldır 204 döner, <c>no-store</c>: takma ada an ve kaldıran (sahipte boş) yazılır, denetim satırı aynı kayıtta
+    /// (spec §13): hedef kiracı hesabı, ayrıntı yalnız Id (tanıtıcı, anahtar ve telefon yok). Rotadaki hesap kartın herhangi
+    /// bir hesabıdır: grup üyesi ve kopya da olur. Zaten kaldırılmış takma ad yine 204 alır; ikinci denetim satırı yazılmaz,
+    /// an yeniden yazılmaz. Kart artık o satırı göstermez.
+    /// </summary>
+    [Fact]
+    public async Task Kaldir_204_tekrar_204_tek_denetim_satiri()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var group = NewGroup();
+        var phone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, phone);
+        var real = await kit.RowAsync(realName, group: group);
+        var member = await kit.RowAsync(group: group, platform: "youtube");
+        var aliasId = await FixAsync(kit, wrong, real);
+
+        using (var first = await kit.Sales.Client.DeleteAsync(AliasPath(member.Id, aliasId)))
+        {
+            first.StatusCode.Should().Be(HttpStatusCode.NoContent, await first.Content.ReadAsStringAsync());
+            NoStore(first).Should().BeTrue();
+        }
+        var removed = await AliasRowAsync(kit, aliasId);
+        removed.RemovedAt.Should().NotBeNull("grup üyesinin kartından kaldırılır");
+        removed.RemovedByOperatorId.Should().BeNull("sahipte eleman boş");
+
+        using (var again = await kit.Sales.Client.DeleteAsync(AliasPath(wrong.Id, aliasId)))
+            again.StatusCode.Should().Be(HttpStatusCode.NoContent,
+                "zaten kaldırılmış: yine 204; kopya Id'si de kartın hesabıdır");
+        (await AliasRowAsync(kit, aliasId)).RemovedAt.Should().Be(removed.RemovedAt, "tekrar yeniden yazmaz");
+
+        var audit = (await RemovalAuditsAsync(kit)).Should().ContainSingle("tekrar ikinci denetim satırı yazmaz").Subject;
+        (audit.TargetType, audit.TargetId).Should().Be((AuditTargets.Customer, kit.TenantId.ToString()),
+            "customer hedefi kiracı hesabıdır");
+        var details = Parse(audit.Details!);
+        FieldsOf(details).Should().BeEquivalentTo(RemovalDetailFields, "yalnız Id");
+        (details.GetProperty("aliasId").GetGuid(), details.GetProperty("sourceId").GetGuid(),
+                details.GetProperty("targetId").GetGuid())
+            .Should().Be((aliasId, wrong.Id, real.Id));
+        details.GetProperty("operatorId").ValueKind.Should().Be(JsonValueKind.Null, "sahipte eleman boş");
+        audit.Details.Should().NotContainAny(new[]
+        {
+            wrongName, realName, WpfCustomerProjection.IdentityKeyOf(wrongName), phone[^10..],
+        }, "denetimde tanıtıcı ve telefon yok");
+        (await CardFixAsync(kit, real.Id)).GetProperty("aliases").GetArrayLength()
+            .Should().Be(0, "kaldırılan takma ad kartta görünmez");
+    }
+
+    /// <summary>
+    /// Takma adın güncel hedefi rotadaki kişinin üyesi değilse 404 (spec §16-4): aynı lisansta başka kişi, kiracının başka
+    /// lisansı, başka kiracının hesabı, öbür kiracının istemcisi; takma ad yoksa, başka lisanstaysa ya da Id'ler GUID değilse
+    /// de. Hepsi aynı kodsuz 404'tür, <c>no-store</c>; hiçbir şey yazılmaz. Kontrol: doğru kişinin kartından 204.
+    /// </summary>
+    [Fact]
+    public async Task Kaldir_baska_kisinin_takma_adinda_404()
+    {
+        var kit = await CreateAsync(_factory);
+        var foreign = await CreateAsync(_factory);
+        var second = await kit.SecondLicenseAsync();
+        var (wrongName, realName) = NewSpellings();
+        var real = await kit.RowAsync(realName);
+        var alias = await kit.AliasAsync(await kit.RowAsync(wrongName, shape: r => r.MergedIntoId = real.Id), real.Id);
+        var stranger = await kit.RowAsync();
+        var elsewhere = await second.RowAsync();
+        var elsewhereAlias = await second.AliasAsync(
+            await second.RowAsync(shape: r => r.MergedIntoId = elsewhere.Id), elsewhere.Id);
+        var foreignRow = await foreign.RowAsync();
+        var owner = kit.Sales.Client;
+
+        var cases = new (HttpClient Client, string Path, string Because)[]
+        {
+            (owner, AliasPath(stranger.Id, alias.Id), "hedef rotadaki kişinin üyesi değil"),
+            (owner, AliasPath(elsewhere.Id, alias.Id), "rotadaki hesap kiracının başka lisansında"),
+            (owner, AliasPath(real.Id, elsewhereAlias.Id), "takma ad başka lisansta"),
+            (owner, AliasPath(foreignRow.Id, alias.Id), "rotadaki hesap başka kiracının"),
+            (foreign.Sales.Client, AliasPath(real.Id, alias.Id), "öbür kiracı bu kiracının takma adını kaldıramaz"),
+            (owner, AliasPath(real.Id, Guid.NewGuid()), "takma ad yok"),
+            (owner, AliasPath(Guid.NewGuid(), alias.Id), "rotadaki hesabın projeksiyonu yok"),
+            (owner, $"/api/panel/customers/{real.Id:N}/username-aliases/{wrongName}", "takma adın Id'si GUID değil"),
+            (owner, $"/api/panel/customers/{realName}/username-aliases/{alias.Id}", "hesabın Id'si GUID değil"),
+        };
+        var problems = new List<(string? Type, string? Title)>();
+        foreach (var (client, path, because) in cases)
+        {
+            using var resp = await client.DeleteAsync(path);
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.NotFound, $"{because}: {raw}");
+            NoStore(resp).Should().BeTrue($"{because}: 404 de saklanmaz");
+            var problem = Parse(raw);
+            FieldsOf(problem).Should().BeSubsetOf(PlainProblemFields, $"{because}: 404 iş kodu ve uzantı taşımaz");
+            problems.Add((OptionalString(problem, "type"), OptionalString(problem, "title")));
+        }
+        problems.Distinct().Should().ContainSingle("bütün 404'ler aynıdır: neden ayırt edilmez");
+
+        (await AliasRowAsync(kit, alias.Id)).RemovedAt.Should().BeNull("404 hiçbir şey yazmaz");
+        (await AliasRowAsync(kit, elsewhereAlias.Id)).RemovedAt.Should().BeNull();
+        (await RemovalAuditsAsync(kit)).Should().BeEmpty();
+        (await RemovalAuditsAsync(foreign)).Should().BeEmpty();
+
+        using var own = await owner.DeleteAsync(AliasPath(real.Id, alias.Id));
+        own.StatusCode.Should().Be(HttpStatusCode.NoContent, "kontrol: doğru kişinin kartından kaldırılır");
+    }
+
+    /// <summary>
+    /// Kaldır kapatma anahtarından bağımsızdır (spec §9, §17: geri dönüşte operatörün tek aracı) ve yalnız <c>customers</c>
+    /// ister (S2): kutusu olmayan eleman 403 <c>section-forbidden</c> alır, hiçbir şey yazılmaz; kutulu eleman 204 alır,
+    /// kaldıran olarak o eleman yazılır (takma adda ve denetimde). Anahtar kapalı ve etkin takma ad kalmayınca kartın alanı
+    /// null olur.
+    /// </summary>
+    [Fact]
+    public async Task Kaldir_anahtar_kapaliyken_calisir_kutusuz_elemana_403()
+    {
+        await using var off = new OperatorPanelApiFactory();
+        off.Services.GetRequiredService<IOptionsMonitor<CustomerUsernameFixOptions>>().CurrentValue.Enabled
+            .Should().BeFalse("ön koşul: varsayılan yapılandırmada anahtar kapalı");
+        var kit = await CreateAsync(off);
+        await EnableSectionsAsync(kit);
+        var (wrongName, realName) = NewSpellings();
+        var real = await kit.RowAsync(realName);
+        var alias = await kit.AliasAsync(await kit.RowAsync(wrongName, shape: r => r.MergedIntoId = real.Id), real.Id);
+        var path = AliasPath(real.Id, alias.Id);
+
+        foreach (var sections in new[] { PanelSection.All & ~PanelSection.Customers, PanelSection.None })
+        {
+            var (denied, _) = await StaffAsync(off, kit, sections);
+            using (denied)
+            {
+                using var resp = await denied.DeleteAsync(path);
+                var raw = await resp.Content.ReadAsStringAsync();
+                resp.StatusCode.Should().Be(HttpStatusCode.Forbidden, $"{sections}: {raw}");
+                Parse(raw).GetProperty("title").GetString().Should().Be(PanelAccessFilter.SectionForbiddenTitle);
+            }
+        }
+        (await AliasRowAsync(kit, alias.Id)).RemovedAt.Should().BeNull("403 hiçbir şey yazmaz");
+
+        var (member, operatorId) = await StaffAsync(off, kit, PanelSection.Customers);
+        using (member)
+        using (var resp = await member.DeleteAsync(path))
+            resp.StatusCode.Should().Be(HttpStatusCode.NoContent, await resp.Content.ReadAsStringAsync());
+
+        var removed = await AliasRowAsync(kit, alias.Id);
+        removed.RemovedAt.Should().NotBeNull("anahtar kapalıyken de kaldırılır");
+        removed.RemovedByOperatorId.Should().Be(operatorId, "kaldıran eleman");
+        var audit = (await RemovalAuditsAsync(kit)).Should().ContainSingle().Subject;
+        Parse(audit.Details!).GetProperty("operatorId").GetGuid().Should().Be(operatorId, "denetimde eleman");
+        (await CardFixAsync(kit, real.Id)).ValueKind.Should().Be(JsonValueKind.Null,
+            "anahtar kapalı ve etkin takma ad kalmadı");
+    }
+
+    /// <summary>
+    /// Kaldır birleştirmeyi geri almaz ama aynı yazımın yeni bir düzeltmesine yol açar (spec §6 <c>alias-exists</c>, §20):
+    /// eski yazımla sonradan açılan yeni bir asıl kayıt (sohbet satırı) etkin takma ad varken uygun değildir; takma ad
+    /// R'nin kartından kaldırılınca aynı düzeltme uygun olur ve uygulanır. İlk birleştirme yerinde kalır: T kopya, Shopper
+    /// bağı R'de, ilk düzeltme kaydının gönderim listesi T'nin formunu taşır (S4: Kaldır yalnız yeni kaynakların bağlanmasını
+    /// durdurur). Eski takma ad kaldırılmış olarak durur, yeni takma ad etkin olur ve kartta yalnız o görünür.
+    /// </summary>
+    [Fact]
+    public async Task Kaldirdan_sonra_birlesme_yerinde_ayni_duzeltme_yeniden_yapilabilir()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var phone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, phone);
+        var real = await kit.RowAsync(realName);
+        var form = await kit.FormAsync(phone, s => s.InstagramUsername = wrongName);
+        var link = await kit.LinkAsync(await kit.ShopperAsync(phone), wrong.Platform, wrongName, wrong.Id);
+        var firstAlias = await FixAsync(kit, wrong, real);
+        var reborn = await kit.RowAsync(wrongName);
+
+        var blocked = await kit.PreviewAsync(reborn, real);
+        (blocked.Eligible, blocked.AliasOwner?.CustomerId).Should().Be((false, Hex(real)), "ön koşul: takma ad engeller");
+        blocked.Reasons.Should().Equal(UsernameFixReasons.AliasExists);
+
+        using (var removed = await kit.Sales.Client.DeleteAsync(AliasPath(real.Id, firstAlias)))
+            removed.StatusCode.Should().Be(HttpStatusCode.NoContent, await removed.Content.ReadAsStringAsync());
+
+        (await kit.LinkTargetsAsync(link)).Should().BeEquivalentTo(new Dictionary<Guid, Guid?> { [link] = real.Id },
+            "Kaldır geçmiş bağı kesmez");
+        var firstListed = await kit.Sales.ReadDbAsync(async db =>
+        {
+            var record = await db.CustomerUsernameFixRecords.AsNoTracking()
+                .SingleAsync(r => r.LicenseId == kit.LicenseId && r.WrongCustomerId == wrong.Id);
+            return await db.CustomerUsernameFixSubmissions.AsNoTracking()
+                .Where(s => s.FixRecordId == record.Id).Select(s => s.IntakeFormSubmissionId).ToListAsync();
+        });
+        firstListed.Should().Equal(new[] { form.Id }, "Kaldır düzeltme kaydının gönderim listesine dokunmaz");
+
+        var preview = await kit.PreviewAsync(reborn, real);
+        (preview.Eligible, preview.AliasOwner).Should().Be((true, (UsernameFixAccountDto?)null), "alias-exists artık yok");
+        preview.Reasons.Should().BeEmpty();
+        var secondAlias = await FixAsync(kit, reborn, real);
+
+        secondAlias.Should().NotBe(firstAlias);
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().Be(real.Id, "ilk birleştirme yerinde kalır");
+        (await kit.ReloadAsync(reborn)).MergedIntoId.Should().Be(real.Id);
+        var (first, second) = (await AliasRowAsync(kit, firstAlias), await AliasRowAsync(kit, secondAlias));
+        first.RemovedAt.Should().NotBeNull("Kaldır geri alınmaz");
+        (second.RemovedAt, second.SourceCustomerId, second.TargetCustomerId, second.IdentityKey).Should().Be(
+            ((DateTimeOffset?)null, reborn.Id, real.Id, WpfCustomerProjection.IdentityKeyOf(wrongName)), "yeni takma ad etkin");
+        (await CardFixAsync(kit, real.Id)).GetProperty("aliases").EnumerateArray()
+            .Select(a => a.GetProperty("aliasId").GetGuid()).Should().Equal(new[] { secondAlias }, "kartta yalnız etkin olan");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private static string PreviewPath(Guid wrongId, Guid realId) =>
         $"/api/panel/customers/{wrongId:N}/username-fix?into={realId:N}";
+
+    /// <summary>Kaldır'ın yolu: kartın hesabı ("N" hex) ve takma adın Id'si (kart alanındaki biçimiyle).</summary>
+    private static string AliasPath(Guid customerId, Guid aliasId) =>
+        $"/api/panel/customers/{customerId:N}/username-aliases/{aliasId}";
+
+    private static string NewGroup() => $"g-{Guid.NewGuid():N}";
+
+    /// <summary>T → R düzeltmesi, panelin akışıyla (önizlemenin sürüm belirteçleri, sonra gönderim); yazılan takma adın Id'si.</summary>
+    private static async Task<Guid> FixAsync(
+        UsernameFixTestKit kit, WpfCustomerProjection wrong, WpfCustomerProjection real)
+    {
+        using var resp = await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real));
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        return Parse(raw).GetProperty("aliasId").GetGuid();
+    }
+
+    /// <summary>Takma adın kaydedilmiş hâli, izlenmeden.</summary>
+    private static Task<CustomerUsernameAlias> AliasRowAsync(UsernameFixTestKit kit, Guid aliasId) =>
+        kit.Sales.ReadDbAsync(db => db.CustomerUsernameAliases.AsNoTracking().SingleAsync(a => a.Id == aliasId));
+
+    /// <summary>Kiracının Kaldır denetim satırları (<c>customer.username-alias-removed</c>).</summary>
+    private static Task<List<AuditLogEntry>> RemovalAuditsAsync(UsernameFixTestKit kit) =>
+        kit.Sales.ReadDbAsync(db => db.AuditLogs.AsNoTracking()
+            .Where(a => a.AdminId == kit.TenantId && a.EventType == AuditEvents.CustomerUsernameAliasRemoved)
+            .ToListAsync());
+
+    /// <summary>Kiracının kartındaki <c>usernameFix</c> alanı (null olabilir).</summary>
+    private static async Task<JsonElement> CardFixAsync(UsernameFixTestKit kit, Guid customerId)
+    {
+        using var resp = await kit.Sales.Client.GetAsync($"/api/panel/customers/{customerId:N}");
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        return Parse(raw).GetProperty("usernameFix");
+    }
 
     /// <summary>Uygun bir çift: formdan gelen telefonlu T ve sohbetten gelen telefonsuz R, aynı lisansta ve platformda.</summary>
     private static async Task<(WpfCustomerProjection Wrong, WpfCustomerProjection Real)> PairAsync(UsernameFixTestKit kit)
@@ -530,30 +777,39 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
             (await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId)).OperatorSectionsEnabledAt = DateTimeOffset.UtcNow);
 
     /// <summary>Kitin lisansına bağlı, verilen kutucuklu bir eleman; güncel panelle giriş yapmış istemcisi.</summary>
-    private async Task<HttpClient> OperatorClientAsync(UsernameFixTestKit kit, PanelSection sections)
+    private async Task<HttpClient> OperatorClientAsync(UsernameFixTestKit kit, PanelSection sections) =>
+        (await StaffAsync(_factory, kit, sections)).Client;
+
+    /// <summary>
+    /// Verilen fabrikada, kitin lisansına bağlı, verilen kutucuklu bir eleman: güncel panelle giriş yapmış istemcisi ve Id'si.
+    /// Fabrika kutucuklu lisansın panel eşiğini bağlamalı (<see cref="OperatorPanelApiFactory"/>).
+    /// </summary>
+    private static async Task<(HttpClient Client, Guid OperatorId)> StaffAsync(
+        ApiFactory factory, UsernameFixTestKit kit, PanelSection sections)
     {
         var email = $"{Guid.NewGuid():N}@example.test";
         var phrase = $"t-{Guid.NewGuid():N}";
-        using (var scope = _factory.Services.CreateScope())
+        var operatorId = Guid.NewGuid();
+        using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
             var hasher = scope.ServiceProvider.GetRequiredService<PasswordHasher>();
             db.OperatorUsers.Add(new OperatorUser
             {
-                Id = Guid.NewGuid(), LicenseId = kit.LicenseId, Email = email, Name = Guid.NewGuid().ToString("N"),
+                Id = operatorId, LicenseId = kit.LicenseId, Email = email, Name = Guid.NewGuid().ToString("N"),
                 PasswordHash = hasher.Hash(phrase), Role = OperatorRoles.Staff, SectionMask = (int)sections,
                 CreatedAt = DateTimeOffset.UtcNow,
             });
             await db.SaveChangesAsync();
         }
 
-        var client = _factory.CreateClient().WithCurrentPanel();
+        var client = factory.CreateClient().WithCurrentPanel();
         using var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = phrase });
         var raw = await login.Content.ReadAsStringAsync();
         login.StatusCode.Should().Be(HttpStatusCode.OK, raw);
         client.DefaultRequestHeaders.Authorization =
             new AuthenticationHeaderValue("Bearer", Parse(raw).GetProperty("token").GetString());
-        return client;
+        return (client, operatorId);
     }
 
     private static JsonElement Parse(string raw) => JsonSerializer.Deserialize<JsonElement>(raw, Web);
