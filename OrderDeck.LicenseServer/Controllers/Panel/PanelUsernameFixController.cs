@@ -16,7 +16,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// altındadır (<c>PersonScopeConventionTests</c>).
 ///
 /// <para><b>Kapatma anahtarı</b> <c>CustomerUsernameFix:Enabled</c> (<see cref="CustomerUsernameFixOptions"/>) her istekte
-/// <see cref="IOptionsMonitor{TOptions}"/> ile okunur, varsayılan kapalı; kapalıyken önizleme ve uygulama 404'tür
+/// <see cref="IOptionsMonitor{TOptions}"/> ile okunur, varsayılan kapalı; kapalıyken aday arama, önizleme ve uygulama 404'tür
 /// (spec §17). Takma adın Kaldır'ı anahtardan bağımsızdır (§9): geri dönüşte operatörün tek aracıdır.</para>
 ///
 /// <para><b>Hatalar</b> ProblemDetails'tir, başlık koddur (<see cref="UsernameFixReasons"/>). 404 kodsuzdur: anahtar kapalı,
@@ -39,20 +39,44 @@ public sealed class PanelUsernameFixController : ControllerBase
     public const string ReasonsExtension = "reasons";
 
     private readonly UsernameFixSubjectReader _subjects;
+    private readonly UsernameFixCandidateReader _candidates;
     private readonly UsernameFixPreviewService _previews;
     private readonly UsernameFixService _fixes;
     private readonly CustomerIdResolver _customerIds;
     private readonly IOptionsMonitor<CustomerUsernameFixOptions> _options;
 
     public PanelUsernameFixController(
-        UsernameFixSubjectReader subjects, UsernameFixPreviewService previews, UsernameFixService fixes,
-        CustomerIdResolver customerIds, IOptionsMonitor<CustomerUsernameFixOptions> options)
+        UsernameFixSubjectReader subjects, UsernameFixCandidateReader candidates, UsernameFixPreviewService previews,
+        UsernameFixService fixes, CustomerIdResolver customerIds, IOptionsMonitor<CustomerUsernameFixOptions> options)
     {
         _subjects = subjects;
+        _candidates = candidates;
         _previews = previews;
         _fixes = fixes;
         _customerIds = customerIds;
         _options = options;
+    }
+
+    /// <summary>
+    /// T'nin gerçek hesap adayları (spec §16-1, S1; kural <see cref="UsernameFixCandidateReader"/>'da): kullanıcı adı, ad ya da
+    /// telefonla arama, boş terimde T'nin aynı platformdaki grup üyeleri; en çok 20 satır. 200 gövdesi
+    /// <see cref="UsernameFixCandidatesDto"/>. 404 kodsuzdur: anahtar kapalı, T'nin Id'si GUID değil, kiracının değil ya da
+    /// projeksiyonu yok. T kopya ya da silinmişse 404 değil, boş listedir. Hiçbir şey yazmaz.
+    /// </summary>
+    /// <param name="wrongId">T: kartın hesabı ya da gruplu kartta "Bağlı hesaplar"da seçilen hesap.</param>
+    /// <param name="q">Aranan metin: kırpılır, baştaki <c>@</c> atılır; boşsa grup üyeleri, iki aranabilir karakteri (harf,
+    /// rakam, <c>_</c>, <c>.</c>) yoksa boş liste.</param>
+    /// <param name="ct">İptal.</param>
+    [HttpGet("{wrongId}/username-fix/candidates")]
+    [PanelAccess(PanelSection.Customers)]
+    public async Task<IActionResult> Candidates(string wrongId, [FromQuery] string? q, CancellationToken ct)
+    {
+        Response.Headers[HeaderNames.CacheControl] = "no-store";
+
+        if (!_options.CurrentValue.Enabled || !Guid.TryParse(wrongId, out var wrong)) return NotFound();
+
+        var found = await _candidates.SearchAsync(User.GetTenantCustomerId(), wrong, q, ct);
+        return found is null ? NotFound() : Ok(found);
     }
 
     /// <summary>

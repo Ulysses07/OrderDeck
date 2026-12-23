@@ -430,6 +430,8 @@ public class Program
         // Yazım düzeltme önizlemesi (spec 2026-12-22 §16-2): eski yazıma eşleşen form gönderimleri ve önizleme gövdesi; salt okunur.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixForms>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixPreviewService>();
+        // Yazım düzeltmede gerçek hesap araması (spec 2026-12-22 §16-1): adaylar, sipariş sayıları ve maskeli telefon; salt okunur.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixCandidateReader>();
         // Yazım düzeltmede Shopper bağları (spec 2026-12-22 §12): taşınan bağın R'ye karşı yeniden kanıtı ve R'yi kanıtlayan
         // bekleyen bağların bağlanması; kaydetmez, uygulamanın işleminde koşar.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixLinks>();

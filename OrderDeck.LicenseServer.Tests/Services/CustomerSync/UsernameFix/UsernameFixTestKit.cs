@@ -1,10 +1,14 @@
+using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
+using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Privacy;
@@ -63,6 +67,9 @@ public sealed class UsernameFixTestKit
         var suffix = Guid.NewGuid().ToString("N")[..10];
         return ($"ornekhesap{suffix}", $"ornek_hesap{suffix}");
     }
+
+    /// <summary>Üretilmiş bir grup numarası (<c>GroupId</c>).</summary>
+    public static string NewGroup() => $"g-{Guid.NewGuid():N}";
 
     /// <summary>Bir telefon, verilenlerin hepsinden farklı (üretilmiş numaralar nadiren de olsa çakışabilir).</summary>
     public static string NewPhone(params string?[] others)
@@ -494,6 +501,15 @@ public sealed class UsernameFixTestKit
         return await preview.BuildAsync(subject, DateTimeOffset.UtcNow, CancellationToken.None);
     }
 
+    /// <summary>T'nin gerçek hesap adayları (<see cref="UsernameFixCandidateReader.SearchAsync"/>) doğrudan; kiracı verilmezse
+    /// kitinki. Null: uç 404 verir.</summary>
+    public async Task<UsernameFixCandidatesDto?> CandidatesAsync(Guid wrongId, string? q, Guid? tenantId = null)
+    {
+        using var scope = _factory.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<UsernameFixCandidateReader>()
+            .SearchAsync(tenantId ?? TenantId, wrongId, q, CancellationToken.None);
+    }
+
     /// <summary>Satırın platformunda ve kimlik anahtarında eşleşen form gönderimleri
     /// (<see cref="UsernameFixForms.MatchingAsync"/>): uygulamanın gönderim listesini kurduğu okuma.</summary>
     public async Task<IReadOnlyList<FormMatch>> MatchingFormsAsync(WpfCustomerProjection row)
@@ -501,6 +517,45 @@ public sealed class UsernameFixTestKit
         using var scope = _factory.Services.CreateScope();
         return await scope.ServiceProvider.GetRequiredService<UsernameFixForms>().MatchingAsync(
             LicenseId, row.Platform, WpfCustomerProjection.IdentityKeyOf(row.Username), CancellationToken.None);
+    }
+
+    // ── Panel elemanı ─────────────────────────────────────────────────────────
+
+    /// <summary>Kitin lisansında eleman kutucuklarını açar: kutucuklu lisansın elemanı güncel panelle girer.</summary>
+    public Task EnableSectionsAsync() =>
+        Sales.WithDbAsync(async db =>
+            (await db.Licenses.SingleAsync(l => l.Id == LicenseId)).OperatorSectionsEnabledAt = DateTimeOffset.UtcNow);
+
+    /// <summary>
+    /// Kitin lisansına bağlı, verilen kutucuklu bir eleman: güncel panelle giriş yapmış istemcisi ve Id'si. Kitin fabrikası
+    /// kutucuklu lisansın panel eşiğini bağlamalı (<see cref="OperatorPanelApiFactory"/>). Giriş sözcüğü her çağrıda üretilir.
+    /// </summary>
+    public async Task<(HttpClient Client, Guid OperatorId)> StaffAsync(PanelSection sections)
+    {
+        var email = $"{Guid.NewGuid():N}@example.test";
+        var phrase = $"t-{Guid.NewGuid():N}";
+        var operatorId = Guid.NewGuid();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var hasher = scope.ServiceProvider.GetRequiredService<PasswordHasher>();
+            db.OperatorUsers.Add(new OperatorUser
+            {
+                Id = operatorId, LicenseId = LicenseId, Email = email, Name = Guid.NewGuid().ToString("N"),
+                PasswordHash = hasher.Hash(phrase), Role = OperatorRoles.Staff, SectionMask = (int)sections,
+                CreatedAt = DateTimeOffset.UtcNow,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var client = _factory.CreateClient().WithCurrentPanel();
+        using var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = phrase });
+        var raw = await login.Content.ReadAsStringAsync();
+        if (login.StatusCode != HttpStatusCode.OK)
+            throw new InvalidOperationException($"Eleman girişi {(int)login.StatusCode} döndü: {raw}");
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Bearer", JsonSerializer.Deserialize<JsonElement>(raw).GetProperty("token").GetString());
+        return (client, operatorId);
     }
 
     private async Task<UsernameFixSubject> SubjectAsync(

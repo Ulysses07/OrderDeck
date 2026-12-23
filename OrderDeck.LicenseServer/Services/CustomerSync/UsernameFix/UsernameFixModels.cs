@@ -1,6 +1,42 @@
 namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 
 /// <summary>
+/// <c>GET api/panel/customers/{wrongId}/username-fix/candidates?q=</c> yanıtı (spec 2026-12-22 §3 S1, §15 Adım 1, §16-1;
+/// plan Görev 15; <see cref="UsernameFixCandidateReader.SearchAsync"/>): T'nin gerçek hesap adayları, sırayla, en çok
+/// <see cref="UsernameFixCandidateReader.MaxCandidates"/>. ASP.NET alanları camelCase yazar; boş değerli alanlar da yazılır.
+/// </summary>
+/// <param name="Items">Adaylar: T'nin grubunun üyeleri önce, sonra son sipariş yeniden eskiye (siparişsiz en sonda), sonra
+/// Id.</param>
+public sealed record UsernameFixCandidatesDto(IReadOnlyList<UsernameFixCandidateDto> Items);
+
+/// <summary>
+/// Aday aramanın bir satırı (spec §15 Adım 1): tanıtıcı, görünen ad, sipariş sayısı, son sipariş ve maskeli telefon. Sayılar
+/// adayın asıl kaydı ve kopyaları üzerindendir. Telefon yalnız son 2 haneyle gelir.
+/// </summary>
+/// <param name="CustomerId">Adayın asıl kaydı, "N" hex: önizlemenin <c>into</c>'su olarak aynen gönderilir, önizleme sütununun
+/// (<see cref="UsernameFixSideDto.CustomerId"/>) ve kartın <see cref="UsernameFixCardDto.WrongCandidateIds"/> biçimiyle
+/// aynıdır.</param>
+/// <param name="Platform">Adayın platformu (T'ninkiyle aynı).</param>
+/// <param name="Handle">Gösterilecek tanıtıcı (<see cref="CustomerIdentity.HandleOf"/>); kullanıcı adı boş hesapta null.</param>
+/// <param name="DisplayName">Görünen ad: ad soyad, boşsa platform takma adı (kartın kuralı); kanal kimliği biçimindeki ad
+/// gösterilmez (<see cref="Domain.CustomerHandle.ReadableName"/>); yoksa null.</param>
+/// <param name="OrderCount">Bütün sipariş satırları, iptal edilmişler dahil (önizleme sütununun
+/// <see cref="UsernameFixSideDto.OrderCount"/>'u gibi).</param>
+/// <param name="LastOrderAt">En son siparişin eklenme anı; siparişsiz hesapta null.</param>
+/// <param name="PhoneMasked">Telefonun son 2 hanesi (<c>"*** ** 12"</c>); telefonsuz hesapta null.</param>
+/// <param name="SameGroup">Aday T'nin grubunun üyesi (aynı kişinin öbür hesabı): panel bunları hızlı seçim olarak üstte
+/// gösterir.</param>
+public sealed record UsernameFixCandidateDto(
+    string CustomerId,
+    string Platform,
+    string? Handle,
+    string? DisplayName,
+    int OrderCount,
+    DateTimeOffset? LastOrderAt,
+    string? PhoneMasked,
+    bool SameGroup);
+
+/// <summary>
 /// <c>GET api/panel/customers/{wrongId}/username-fix?into={realId}</c> yanıtı (spec 2026-12-22 §16-2;
 /// <see cref="UsernameFixPreviewService.BuildAsync"/>). ASP.NET alanları camelCase yazar; boş değerli alanlar da yazılır
 /// (<see cref="AliasOwner"/> yanıtta her zaman bulunur). Id'ler "N" hex. Ret varken gövde yine tamdır,
