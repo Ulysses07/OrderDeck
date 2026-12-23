@@ -56,15 +56,18 @@ public sealed record PeriodCustomerRow(
     int AccountCount,
     int DayCount,
     int OrderCount,
-    decimal TotalAmount)
+    decimal TotalAmount,
+    /// <summary>Kişinin şirket adına fatura bloğu (<see cref="PeriodReportBuilder.InvoicesByPerson"/>); yoksa ya da
+    /// kaldırılmışsa null. Tam olmayabilir (<see cref="InvoiceBlock.IsComplete"/>): o zaman kişi "Eksik"tir.</summary>
+    InvoiceBlock? Invoice = null)
 {
     /// <summary>
-    /// Fatura kesilebilir mi? Tek şart Ad Soyad. Adres/e-posta sütunları
-    /// şablona yazılıyor ama boş olmaları yüklemeyi engellemiyor; TCKN de
-    /// bilinmiyorsa <c>11111111111</c> ile dolduruluyor — dolayısıyla
-    /// eksik olan tek şey isim olabilir.
+    /// Fatura kesilebilir mi? e-Fatura satırıyla tek yüklem (<see cref="PeriodReportBuilder.CanInvoice"/>). Bloğu
+    /// olmayan kişide tek şart Ad Soyad: adres/e-posta sütunları şablona yazılıyor ama boş olmaları yüklemeyi
+    /// engellemiyor; TCKN de bilinmiyorsa ayardaki varsayılanla dolduruluyor. Şirket bloğunda (10 hane) blok tam olmalı,
+    /// ad aranmaz (faturada unvan yazılır); şahıs şirketinde (11 hane) blok tam ve Ad Soyad dolu olmalı.
     /// </summary>
-    public bool HasInvoiceInfo => !string.IsNullOrWhiteSpace(FullName);
+    public bool HasInvoiceInfo => PeriodReportBuilder.CanInvoice(FullName, Invoice);
 
     public string InvoiceStatusLabel => HasInvoiceInfo ? "Tam" : "Eksik";
 
@@ -87,11 +90,14 @@ public sealed record PeriodCustomerRow(
 /// <summary>
 /// Tek bir e-Fatura satırı = bir kişinin bir GÜNDEKİ toplam alımı.
 /// Şablonda bir fatura tek kalem olarak gidiyor (miktar 1, tutar KDV dahil).
+/// Şablonun alıcı sütunları <c>Buyer*</c> üyelerinden yazılır: bloğu olan kişide şirket adına fatura (spec 2026-12-23
+/// §8), olmayanda bugünkü kişi bilgisi.
 /// </summary>
 public sealed record PeriodInvoiceRow(
     string PersonKey,
     string Day,
     DateTimeOffset IssuedAt,
+    /// <summary>Kişinin Ad Soyad'ı; adı olmayan şirket satırında "" (şirkette ad aranmaz).</summary>
     string FullName,
     string? Tckn,
     int OrderCount,
@@ -101,7 +107,10 @@ public sealed record PeriodInvoiceRow(
     string? Address = null,
     string? City = null,
     string? District = null,
-    string? Email = null)
+    string? Email = null,
+    /// <summary>Kişinin şirket adına fatura bloğu, tam (<see cref="InvoiceBlock.IsComplete"/>; eksik bloklu kişiye satır
+    /// üretilmez); yoksa null.</summary>
+    InvoiceBlock? Invoice = null)
 {
     /// <summary>Şablonda ad ve soyad ayrı sütun; elimizde tek alan var.
     /// Kural: SON kelime soyad, öncesi ad. Tek kelimelik isimde soyad boş.</summary>
@@ -122,46 +131,138 @@ public sealed record PeriodInvoiceRow(
             return i < 0 ? "" : FullName[(i + 1)..];
         }
     }
+
+    /// <summary>"Alıcı Ünvan/Adı" (25): şirkette (10 haneli vergi no) unvanın tamamı, ad/soyad diye bölünmez; şahıs
+    /// şirketinde ve bloksuz kişide <see cref="FirstName"/>. Şahıs şirketinin unvanı, şablondaki yeri muhasebeciye
+    /// sorulana dek yazılmaz (spec 2026-12-23 §8, §12).</summary>
+    public string BuyerFirstName => Invoice is { IsSoleProprietor: false } company ? company.Title : FirstName;
+
+    /// <summary>"Alıcı Soyadı" (26): şirkette boş; şahıs şirketinde ve bloksuz kişide <see cref="LastName"/>.</summary>
+    public string BuyerLastName => Invoice is { IsSoleProprietor: false } ? "" : LastName;
+
+    /// <summary>
+    /// "Alıcı VKN/TCKN" (24): blokta vergi no; yoksa kişinin TCKN'si, o da yoksa <paramref name="defaultTckn"/> (bugünkü
+    /// kural). Varsayılan şirket ve şahıs şirketi satırına hiçbir zaman yazılmaz. <c>AsText</c>: değer 0 ile başlıyor ya
+    /// da sayıya çevrilemiyor; hücre metin yazılır (VKN 0 ile başlayabilir, sayı baştaki sıfırı yutardı), değilse sayı
+    /// (örnek dosyadaki gibi). Boş değer yazılmaz.
+    /// </summary>
+    public (string Value, bool AsText) BuyerTaxIdCell(string defaultTckn)
+    {
+        var value = Invoice?.TaxNumber.Trim()
+                    ?? (string.IsNullOrWhiteSpace(Tckn) ? defaultTckn.Trim() : Tckn.Trim());
+        return (value, value.StartsWith('0') || !long.TryParse(value, out _));
+    }
+
+    /// <summary>"Alıcı Şehir" (28): blokta fatura adresi ayrıysa (<see cref="InvoiceBlock.AddressSameAsShipping"/>
+    /// false) fatura ili, değilse kargo adresinin ili.</summary>
+    public string BuyerCity => SeparateInvoiceAddress is { } b ? b.City ?? "" : City ?? "";
+
+    /// <summary>"Alıcı İlçe" (29): <see cref="BuyerCity"/> gibi.</summary>
+    public string BuyerDistrict => SeparateInvoiceAddress is { } b ? b.District ?? "" : District ?? "";
+
+    /// <summary>"Alıcı Sokak" (30): <see cref="BuyerCity"/> gibi.</summary>
+    public string BuyerStreet => SeparateInvoiceAddress is { } b ? b.Address ?? "" : Address ?? "";
+
+    /// <summary>"Alıcı Vergi Dairesi" (35): blokta vergi dairesi, yoksa boş.</summary>
+    public string BuyerTaxOffice => Invoice?.TaxOffice ?? "";
+
+    private InvoiceBlock? SeparateInvoiceAddress => Invoice is { AddressSameAsShipping: false } b ? b : null;
 }
+
+/// <summary>
+/// Dönem raporunda bir kişinin şirket adına fatura bloğu (<see cref="PeriodReportBuilder.InvoicesByPerson"/>): kişinin
+/// satırları arasında <see cref="InvoiceBlockRule"/>'un kazananının bloğu. <see cref="OwnerFullName"/> kazanan adayın
+/// kırpılmış Ad Soyad'ı, yani bloğu yazan formun satırınınki (spec 2026-12-23 §6: faturadaki ad formun Ad Soyad'ı);
+/// dönem satırlarında ad yoksa kişinin adı odur.
+/// </summary>
+public sealed record PersonInvoice(InvoiceBlock Block, string? OwnerFullName);
 
 /// <summary>
 /// Hesap+gün bazlı ham satırları iki görünüme indirger. Veritabanından ayrı
 /// tutuldu: gruplama kuralı faturayı doğrudan etkilediği için DB'siz test
 /// edilebilmeli.
+///
+/// <para>Şirket adına fatura (spec 2026-12-23 §8): kişinin bloğu <see cref="InvoicesByPerson"/>'tan gelir (kişi
+/// düzeyinde, alan alan değil) ve iki yapıcıya aynı sözlük verilir. Bloğu olmayan kişide her şey bugünkü gibidir.</para>
 /// </summary>
 public static class PeriodReportBuilder
 {
-    /// <summary>Dönemin tamamı için kişi bazlı özet (ekran + Detay sayfası).</summary>
-    public static IReadOnlyList<PeriodCustomerRow> Build(IEnumerable<PeriodAccountRow> rows)
+    /// <summary>Dönemin tamamı için kişi bazlı özet (ekran + Detay sayfası). <paramref name="invoices"/>: kişilerin
+    /// şirket adına fatura blokları (<see cref="InvoicesByPerson"/>, anahtar <see cref="PersonKeyOf"/>); verilmezse ya da
+    /// kişi sözlükte yoksa kişi bloksuzdur.</summary>
+    public static IReadOnlyList<PeriodCustomerRow> Build(
+        IEnumerable<PeriodAccountRow> rows, IReadOnlyDictionary<string, PersonInvoice>? invoices = null)
     {
         return rows
-            .GroupBy(PersonKeyOf, StringComparer.Ordinal)
-            .Select(BuildPerson)
+            .GroupBy(r => PersonKeyOf(r.CustomerId, r.GroupId), StringComparer.Ordinal)
+            .Select(g => BuildPerson(g, InvoiceOf(invoices, g.Key)))
             .OrderByDescending(p => p.TotalAmount)
             .ThenBy(p => p.DisplayLabel, StringComparer.CurrentCulture)
             .ToList();
     }
 
     /// <summary>
-    /// e-Fatura satırları: kişi × gün. Adı olmayan kişiler dışarıda bırakılır —
-    /// isimsiz satır şablona yüklenemez, yüklemeyi tümden hataya düşürür.
-    /// Sıralama şablondaki gibi tarih/saat artan.
+    /// e-Fatura satırları: kişi × gün. Fatura kesilemeyen kişiler (<see cref="CanInvoice"/>, Detay sayfasının "Eksik"i)
+    /// dışarıda bırakılır — isimsiz satır şablona yüklenemez, yüklemeyi tümden hataya düşürür; eksik şirket bilgisi de
+    /// ne eksik şirket faturasına ne varsayılan TCKN'li bireysel faturaya düşer. <paramref name="invoices"/>
+    /// <see cref="Build"/>'dekiyle aynı. Sıralama şablondaki gibi tarih/saat artan.
     /// </summary>
-    public static IReadOnlyList<PeriodInvoiceRow> BuildInvoices(IEnumerable<PeriodAccountRow> rows)
+    public static IReadOnlyList<PeriodInvoiceRow> BuildInvoices(
+        IEnumerable<PeriodAccountRow> rows, IReadOnlyDictionary<string, PersonInvoice>? invoices = null)
     {
         return rows
-            .GroupBy(r => (Person: PersonKeyOf(r), r.Day))
-            .Select(BuildInvoice)
+            .GroupBy(r => (Person: PersonKeyOf(r.CustomerId, r.GroupId), r.Day))
+            .Select(g => BuildInvoice(g, InvoiceOf(invoices, g.Key.Person)))
             .Where(inv => inv is not null)
             .Select(inv => inv!)
             .OrderBy(inv => inv.IssuedAt)
             .ToList();
     }
 
-    /// <summary>GroupId varsa kişi anahtarı odur; yoksa hesap kendi başına bir
-    /// kişidir. Chat'ten gelen müşterilerin çoğunda GroupId boştur.</summary>
-    private static string PersonKeyOf(PeriodAccountRow r) =>
-        string.IsNullOrWhiteSpace(r.GroupId) ? r.CustomerId : r.GroupId.Trim();
+    /// <summary>
+    /// Kişilerin şirket adına fatura blokları (spec 2026-12-23 §8): adaylar
+    /// (<c>LabelRepository.GetPeriodInvoiceCandidates</c>) raporun kişi anahtarıyla (<see cref="PersonKeyOf"/>)
+    /// gruplanır, kişinin bloğu kartla aynı kuralla seçilir (<see cref="InvoiceBlockRule.PickCandidate"/>: en yeni
+    /// damgalı aday, BÜTÜN). Kazananın bloğu boşsa (kaldırılmış) kişi sözlükte yoktur.
+    /// <see cref="PersonInvoice.OwnerFullName"/> kazanan adayın kırpılmış Ad Soyad'ı.
+    /// <para>Bilinçli sınır: kart kişiyi <see cref="CustomerGroup"/> ile (ham GroupId), rapor bugünkü
+    /// <see cref="PersonKeyOf"/> ile (kırpılmış) belirler; #603 bu farka bilerek dokunmadı. Kenarında boşluk olan bir
+    /// GroupId'de ikisi ayrışabilir; hiçbir yazım yolu böyle değer üretmez (<c>Guid.ToString("N")</c>).</para>
+    /// </summary>
+    public static IReadOnlyDictionary<string, PersonInvoice> InvoicesByPerson(IEnumerable<InvoiceBlockCandidate> candidates)
+    {
+        var byPerson = new Dictionary<string, PersonInvoice>(StringComparer.Ordinal);
+        foreach (var person in candidates.GroupBy(c => PersonKeyOf(c.CustomerId, c.GroupId), StringComparer.Ordinal))
+        {
+            if (InvoiceBlockRule.PickCandidate(person) is { Block: { } block } winner)
+                byPerson.Add(person.Key, new PersonInvoice(block, Clean(winner.FullName)));
+        }
+        return byPerson;
+    }
+
+    /// <summary>GroupId varsa kişi anahtarı odur (kırpılmış); yoksa hesap kendi
+    /// başına bir kişidir. Chat'ten gelen müşterilerin çoğunda GroupId boştur.</summary>
+    public static string PersonKeyOf(string customerId, string? groupId) =>
+        string.IsNullOrWhiteSpace(groupId) ? customerId : groupId.Trim();
+
+    /// <summary>
+    /// Fatura kesilebilir mi — Detay sayfasının "Tam"ı (<see cref="PeriodCustomerRow.HasInvoiceInfo"/>) ve e-Fatura
+    /// satırının üretilmesi için TEK yüklem. Bloğu olmayan kişide Ad Soyad dolu (bugünkü kural). Şirkette (10 haneli
+    /// vergi no) blok tam (<see cref="InvoiceBlock.IsComplete"/>), ad aranmaz: faturada unvan yazılır. Şahıs şirketinde
+    /// (11 hane) blok tam ve Ad Soyad dolu: faturadaki ad kişinin adıdır.
+    /// </summary>
+    internal static bool CanInvoice(string? fullName, InvoiceBlock? invoice) => invoice switch
+    {
+        null => !string.IsNullOrWhiteSpace(fullName),
+        { IsSoleProprietor: true } soleProprietor => soleProprietor.IsComplete && !string.IsNullOrWhiteSpace(fullName),
+        { } company => company.IsComplete,
+    };
+
+    private static PersonInvoice? InvoiceOf(IReadOnlyDictionary<string, PersonInvoice>? invoices, string personKey)
+        => invoices is not null && invoices.TryGetValue(personKey, out var invoice) ? invoice : null;
+
+    /// <summary>Boş ya da yalnız boşluk → null; değilse kırpılmış değer.</summary>
+    private static string? Clean(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
     /// <summary>Kimlik alanları en SON görülen hesaptan alınır: aynı kişinin iki
     /// hesabında farklı bilgi varsa güncel olan kazanır. Boşsa bir alttakine
@@ -174,10 +275,33 @@ public static class PeriodReportBuilder
                                  .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim();
     }
 
-    private static PeriodCustomerRow BuildPerson(IGrouping<string, PeriodAccountRow> g)
+    /// <summary>Kargo adresinin üç parçası (sokak, il, ilçe). Bugünkü kural alan alan (<paramref name="pick"/>). Bloğu
+    /// "kargo adresiyle aynı" olan kişide fatura adresi budur ve BÜTÜN alınır: üç parçadan en az birini taşıyan en son
+    /// görülen (<see cref="PeriodAccountRow.LastSeenAt"/>) satırın üç parçası. Alan alan seçim farklı hesapların
+    /// parçalarını şirket faturasında karıştırırdı.</summary>
+    private static (string? Address, string? City, string? District) ShippingAddressOf(
+        IEnumerable<PeriodAccountRow> rows, Func<Func<PeriodAccountRow, string?>, string?> pick, InvoiceBlock? invoice)
+    {
+        if (invoice is not { AddressSameAsShipping: true })
+            return (pick(r => r.Address), pick(r => r.City), pick(r => r.District));
+
+        var latest = rows
+            .OrderByDescending(r => r.LastSeenAt)
+            .FirstOrDefault(r => Clean(r.Address) is not null || Clean(r.City) is not null || Clean(r.District) is not null);
+        return latest is null ? (null, null, null) : (Clean(latest.Address), Clean(latest.City), Clean(latest.District));
+    }
+
+    /// <summary>Ad: bugünkü kural (dönem satırlarından en son görülen dolu ad); boşsa ve kişinin bloğu varsa bloğu yazan
+    /// formun satırının adı (<see cref="PersonInvoice.OwnerFullName"/>; spec 2026-12-23 §8 örneği: form Instagram'dan,
+    /// alışveriş telefonla gruba düşmüş adsız TikTok hesabından).</summary>
+    private static string? FullNameOf(Func<Func<PeriodAccountRow, string?>, string?> pick, PersonInvoice? invoice)
+        => pick(r => r.FullName) ?? invoice?.OwnerFullName;
+
+    private static PeriodCustomerRow BuildPerson(IGrouping<string, PeriodAccountRow> g, PersonInvoice? invoice)
     {
         var pick = PickerFor(g);
-        var fullName = pick(r => r.FullName);
+        var fullName = FullNameOf(pick, invoice);
+        var shipping = ShippingAddressOf(g, pick, invoice?.Block);
 
         // "Platform/handle": hesap sütunu yalnız gösterimdir (kişi anahtarı GroupId/CustomerId'dir).
         // YouTube kanal kimliği yerine handle yazılır (CustomerIdentity.HandleOf).
@@ -191,9 +315,9 @@ public static class PeriodReportBuilder
             FullName:     fullName,
             Tckn:         pick(r => r.Tckn),
             Phone:        pick(r => r.Phone),
-            Address:      pick(r => r.Address),
-            City:         pick(r => r.City),
-            District:     pick(r => r.District),
+            Address:      shipping.Address,
+            City:         shipping.City,
+            District:     shipping.District,
             Email:        pick(r => r.Email),
             Accounts:     string.Join(", ", accounts),
             DisplayLabel: fullName
@@ -203,7 +327,8 @@ public static class PeriodReportBuilder
             AccountCount: g.Select(r => r.CustomerId).Distinct(StringComparer.Ordinal).Count(),
             DayCount:     g.Select(r => r.Day).Distinct(StringComparer.Ordinal).Count(),
             OrderCount:   g.Sum(r => r.OrderCount),
-            TotalAmount:  g.Sum(r => r.TotalAmount));
+            TotalAmount:  g.Sum(r => r.TotalAmount),
+            Invoice:      invoice?.Block);
     }
 
     /// <summary>Adı da görünen adı da olmayan kişinin etiketi: en son görülen hesabının tanıtıcısı
@@ -215,27 +340,30 @@ public static class PeriodReportBuilder
         return CustomerIdentity.HandleOf(latest.Platform, latest.Username, latest.DisplayName, latest.FullName);
     }
 
-    private static PeriodInvoiceRow? BuildInvoice(IGrouping<(string Person, string Day), PeriodAccountRow> g)
+    private static PeriodInvoiceRow? BuildInvoice(
+        IGrouping<(string Person, string Day), PeriodAccountRow> g, PersonInvoice? invoice)
     {
         var pick = PickerFor(g);
-        var fullName = pick(r => r.FullName);
-        if (string.IsNullOrWhiteSpace(fullName)) return null;
+        var fullName = FullNameOf(pick, invoice);
+        if (!CanInvoice(fullName, invoice?.Block)) return null;
 
         // Fatura saati: o gün basılan son etiketin anı — satış o an tamamlanmış
         // sayılır. Yerel saate çevrilir, şablon yerel tarih/saat bekliyor.
         var lastPrinted = g.Max(r => r.LastPrintedAt);
+        var shipping = ShippingAddressOf(g, pick, invoice?.Block);
 
         return new PeriodInvoiceRow(
             PersonKey:   g.Key.Person,
             Day:         g.Key.Day,
             IssuedAt:    DateTimeOffset.FromUnixTimeSeconds(lastPrinted).ToLocalTime(),
-            FullName:    fullName,
+            FullName:    fullName ?? "",
             Tckn:        pick(r => r.Tckn),
             OrderCount:  g.Sum(r => r.OrderCount),
             TotalAmount: g.Sum(r => r.TotalAmount),
-            Address:     pick(r => r.Address),
-            City:        pick(r => r.City),
-            District:    pick(r => r.District),
-            Email:       pick(r => r.Email));
+            Address:     shipping.Address,
+            City:        shipping.City,
+            District:    shipping.District,
+            Email:       pick(r => r.Email),
+            Invoice:     invoice?.Block);
     }
 }

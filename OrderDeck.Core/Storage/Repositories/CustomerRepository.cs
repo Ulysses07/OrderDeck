@@ -1117,7 +1117,10 @@ public sealed class CustomerRepository
             r.InvoiceCity, r.InvoiceDistrict, r.InvoiceAddress),
         InvoiceChangedAt: r.InvoiceChangedAt);
 
-    private static bool? Flag(long? value) => value is null ? null : value != 0;
+    /// <summary>Fatura bloğu bayrağının okunuşu (göç 056'nın damga ölçütü buna göre: sıfırdan farklı her değer doğru;
+    /// NULL <see cref="InvoiceBlock.FromColumns"/>'un varsayılanına kalır). Bloğu okuyan her sorgu bunu kullanır
+    /// (<see cref="LabelRepository.GetPeriodInvoiceCandidates"/>).</summary>
+    internal static bool? Flag(long? value) => value is null ? null : value != 0;
 
     private sealed class Row
     {
