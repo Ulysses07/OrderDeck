@@ -46,12 +46,19 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// sağlayıcıları tutar" ifadesi çıktı; banka bölümü (1.4) sistemin bugünkü
 /// davranışına göre düzeltildi (havale soruları, bildirimler, saklama
 /// süreleri, çalışan kayıtları), Bölüm 1.5 (sunucu, sağlayıcılar ve yurt
-/// dışına aktarım; Meta akışları ve YouTube profil resmi dahil) eklendi,
-/// haklar ve başvuru yolları (Bölüm 6) yeniden yazıldı; 1.2 yorumların
-/// sunucudan geçmediğini söylüyor; 1.3 ve form paragrafı yayıncı adına
-/// işlemeyi ve OrderDeck'in kendi adına yaptığı doğruluk ölçümünü iki ayrı
-/// amaç olarak yazıyor; Bölüm 5'e fatura kayıtları, yayıncının kendi IBAN'ı,
-/// masaüstü yedekleri, dekontlar ve silme talebinde siparişler eklendi.
+/// dışına aktarım; Meta akışları, YouTube profil resmi ve R2'den doğrudan
+/// açılan dosyalar dahil) ve Bölüm 1.6 (müşteri kayıtlarının sunucudaki
+/// kopyası) eklendi, haklar ve başvuru yolları (Bölüm 6) yeniden yazıldı;
+/// 1.2 yorumların sunucudan geçmediğini, siparişe dönüşen yorumların ve
+/// çekiliş katılımcılarının kayıtlarının sunucuya gittiğini söylüyor; 2.1
+/// ve 2.2 sunucuya giden ve yönetim sayfalarında görünen bilgileri
+/// yazıyor; 1.3 ve form paragrafı yayıncı adına işlemeyi ve OrderDeck'in
+/// kendi adına yaptığı doğruluk ölçümünü iki ayrı amaç olarak yazıyor,
+/// Google ve Facebook ile bağlanmada alınan ve kayda giren alanları
+/// sayıyor; Bölüm 5'e fatura kayıtları, form kaydı, müşteri kayıtlarının
+/// kopyası, yayıncının kendi IBAN'ı, başvuru kayıtları, yedekler (silinen
+/// bilginin eski yedeklerde kalması dahil), dekontlar, ürün fotoğrafları,
+/// yayın paylaşımları ve silme talebinde siparişler eklendi.
 /// Tarih yer tutucu: birleşme günü gerçek tarihe çekilir (yürürlük
 /// tarihleriyle birlikte) ve bu cümle silinir.</para>
 /// </summary>

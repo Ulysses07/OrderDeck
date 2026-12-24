@@ -31,11 +31,11 @@ export default function PrivacyEn() {
         prevails.
       </p>
       <p>
-        This Privacy Policy describes how the <strong>{BRAND}</strong> Windows desktop
-        application and the <strong>orderdeckapp.com</strong> website collect, use,
-        store and share personal data. Bank-transfer processing in the broadcaster panel and the customer app is
-        described in Section 1.4; notifications sent to these apps, files uploaded to the server and where the server is
-        located are described in Section 1.5.
+        This Privacy Policy describes how the <strong>{BRAND}</strong> Windows desktop application and
+        the <strong>orderdeckapp.com</strong> website collect, use, store and share personal data. Bank-transfer
+        processing in the broadcaster panel and the customer app is described in Section 1.4; notifications sent to
+        these apps, files uploaded to the server and where the server is located are described in Section 1.5. The copy
+        of the broadcaster&apos;s customer records on the server is described in Section 1.6.
       </p>
       <p>
         <strong>Data controller:</strong> {LEGAL_NAME}, a limited liability company registered in Türkiye. Postal
@@ -58,9 +58,9 @@ export default function PrivacyEn() {
         <li>IP address and login timestamp (for security logs, deleted within 90 days)</li>
       </ul>
       <p>
-        Invoice and payment records for the license fee are kept in the company&apos;s accounting records. They are kept
-        for the period required by tax and commercial law (Tax Procedure Law Art. 253: 5 years; Turkish Commercial Code
-        Art. 82: 10 years). These records are not deleted when the account is deleted.
+        Invoice and payment records for the license fee are kept in accounting records for the period required by tax
+        and commercial law. These periods are 5 years under the Tax Procedure Law (Art. 253) and 10 years under the
+        Turkish Commercial Code (Art. 82). These records are not deleted when the account is deleted.
       </p>
 
       <h3>1.2. Live-stream chat data</h3>
@@ -76,14 +76,16 @@ export default function PrivacyEn() {
         <li><strong>Never sent to {BRAND} servers</strong> and never shared with third parties</li>
       </ul>
       <p>
-        <strong>The one exception:</strong> comments the broadcaster{' '}
-        <strong>converts into an order/label</strong>. The text of such a
-        comment is kept as part of the order record on the broadcaster&apos;s
-        computer and is transferred to {BRAND} servers together with the order
-        data, so the broadcaster can run their business (orders, shipping,
-        dispute tracking). The raw chat stream itself is never sent to our
-        servers in bulk. See the <a href="/en/data-deletion">Data Deletion</a>{' '}
-        page for details.
+        <strong>Exceptions:</strong> comments the broadcaster <strong>converts into an order/label</strong>, and viewers
+        who join a giveaway. The text of a comment converted into an order is kept as part of the order record, so the
+        broadcaster can run their business (orders, shipping, dispute tracking). A customer record is also created for
+        the viewer who wrote the comment or joined the giveaway: their platform, username or ID (on YouTube, the channel
+        ID), display name and, if available, the address of their profile picture. The comment of a viewer who joins a
+        giveaway is not kept; their participation (when they joined and whether they won) is recorded on the
+        broadcaster&apos;s computer. Order and customer records are kept on the broadcaster&apos;s computer and are also
+        transferred to the {BRAND} server (Section 1.6); the address of the profile picture is not included in the
+        customer copy on the server. The raw chat stream itself is never sent to our servers in bulk. See
+        the <a href="/en/data-deletion">Data Deletion</a> page for details.
       </p>
       <p>
         On Instagram there is also a feature that sends the broadcaster&apos;s registration form link by private message
@@ -101,14 +103,19 @@ export default function PrivacyEn() {
       <ul>
         <li>Platform usernames (Instagram, YouTube, Facebook, TikTok — as declared by the buyer)</li>
         <li>
-          If the buyer chooses the optional &quot;Sign in with Google&quot; or
-          &quot;Sign in with Facebook&quot; button on the form: the verified identity of
-          their own account — for YouTube the channel title, handle and channel ID; for
-          Facebook the display name (see Section 2 for details of the YouTube flow and Section 1.5 for the Facebook flow)
+          If the buyer chooses the optional &quot;Sign in with Google&quot; or &quot;Sign in with Facebook&quot; button
+          on the form: the verified identity of their own account. For YouTube, the channel title, username (handle) and
+          channel ID are received; the username and channel ID are recorded, and the channel title is only shown on the
+          form. For Facebook, the ID and display name are received; only the display name is recorded. Details:
+          Section 2.2 for YouTube and Section 1.5 for Facebook
         </li>
         <li>Full name, email, phone (WhatsApp) number, and shipping address</li>
         <li>Optional Turkish national ID (T.C. Kimlik No) for invoicing (only if the buyer chooses to provide it)</li>
         <li>Explicit consent to receive informational messages via WhatsApp and/or SMS (checkboxes)</li>
+        <li>
+          The IP address and browser information at the time the form is submitted (for security and audit; deleted
+          after 90 days)
+        </li>
       </ul>
       <p>This data is processed for two separate purposes:</p>
       <ul>
@@ -169,10 +176,10 @@ export default function PrivacyEn() {
           right person (KVKK Art. 5/2-f)
         </li>
         <li>
-          Records of decisions and of viewing the lists (including those of the broadcaster&apos;s employees): proof in a
-          possible dispute, that is, the establishment, exercise or protection of a right (KVKK Art. 5/2-e), and the
-          broadcaster&apos;s legitimate interest in keeping account of its payment approvals and in security (KVKK Art.
-          5/2-f)
+          Records of decisions and of viewing the lists (including those of the broadcaster&apos;s employees): proof in
+          a possible dispute, that is, the establishment, exercise or protection of a right (KVKK Art. 5/2-e). Also the
+          broadcaster&apos;s legitimate interest in keeping account of its payment approvals and in security (KVKK
+          Art. 5/2-f)
         </li>
         <li>
           Measuring the accuracy of the matching: {BRAND}&apos;s legitimate interest in providing the service accurately
@@ -252,10 +259,12 @@ export default function PrivacyEn() {
       <p>
         The accuracy of the estimate is measured by comparing it with the decision the broadcaster makes when approving
         receipts in the panel, with the answers the broadcaster or an authorised employee gives to bank-transfer
-        questions, and with the manual matches made by an {BRAND} administrator. {BRAND} carries out this measurement on its
-        own behalf: the purpose is to see how accurately the matching works and to decide whether to enable automatic
-        approval. The result of the measurement consists only of numbers; for this, an {BRAND} administrator sees the
-        estimates, description texts and decisions on an administration page. Automatic approval is currently not enabled
+        questions, and with the manual matches made by an {BRAND} administrator. {BRAND} carries out this measurement on
+        its own behalf: the purpose is to see how accurately the matching works and to decide whether to enable
+        automatic approval. The result of the measurement consists only of numbers; for this, an {BRAND} administrator
+        sees the estimates, description texts and decisions on an administration page. This page also shows the username
+        or display name of the suggested and the matched customer. For a manual match, customers can be searched by full
+        name, display name or username; these names appear in the results. Automatic approval is currently not enabled
         for any broadcaster; this text will be updated before it is enabled.
       </p>
       <p>
@@ -344,22 +353,24 @@ export default function PrivacyEn() {
 
       <h3>1.5. Server and transfers abroad</h3>
       <p>
-        The {BRAND} server is hosted on a virtual server provided by Hostinger International Ltd. (Cyprus) and running in
-        a data center in Germany (Frankfurt). All data this policy says is kept on the server (for example, account and
-        license data, registration form data, order records and bank transactions) is therefore stored abroad. In
-        addition, data is transferred abroad through the following service providers; the contracting company and its
-        country are given in parentheses:
+        The {BRAND} server is hosted on a virtual server provided by Hostinger International Ltd. (Cyprus) and running
+        in a data center in Germany (Frankfurt). All data this policy says is kept on the server (for example, account
+        and license data, registration form data, the copy of the broadcaster&apos;s customer and order records, and
+        bank transactions) is therefore stored abroad. In addition, data is transferred abroad through the following
+        service providers; the contracting company and its country are given in parentheses:
       </p>
       <ul>
         <li>
-          Cloudflare R2 (Cloudflare, Inc., USA), cloud storage. The encrypted nightly backups of the server database, the
-          encrypted backups uploaded to the server by the desktop application and uploaded files (for example, product
-          and live-stream photos, receipts uploaded by customers) are stored here. Retention periods are given in Section
-          5. The files are stored in Cloudflare&apos;s Eastern Europe (EEUR) region. Cloudflare&apos;s data processing
-          addendum provides that data may also be processed outside Europe, including in the USA. The broadcaster panel
-          and the customer app open these files directly from Cloudflare R2; the panel also uploads photos directly there.
-          In doing so, the user&apos;s IP address and browser information go to Cloudflare. The purpose is backing up data
-          and storing files.
+          Cloudflare R2 (Cloudflare, Inc., USA), cloud storage. The encrypted nightly backups of the server database,
+          the encrypted backups uploaded to the server by the desktop application and uploaded files are stored here.
+          The uploaded files are product photos, the photos and videos of live-stream posts, and receipts uploaded by
+          customers. Retention periods are given in Section 5. The backups and files are stored in Cloudflare&apos;s
+          Eastern Europe (EEUR) region. Cloudflare&apos;s data processing addendum provides that data may also be
+          processed outside Europe, including in the USA. The broadcaster panel and the customer app open these files
+          directly from Cloudflare R2; the panel also uploads photos directly there. The desktop application also
+          downloads the cover photos of catalog products directly from Cloudflare R2 through a signed address. In doing
+          so, the user&apos;s IP address goes to Cloudflare; in the panel and the customer app, browser information goes
+          there too. The purpose is backing up data and storing files.
         </li>
         <li>
           Firebase Cloud Messaging (Google LLC, USA), notifications in the broadcaster panel and the customer app: the
@@ -397,6 +408,41 @@ export default function PrivacyEn() {
         </li>
       </ul>
 
+      <h3>1.6. The broadcaster&apos;s customer records (copy on the server)</h3>
+      <p>
+        A copy of the customer records in the broadcaster&apos;s desktop application is also kept on the {BRAND} server.
+        The purpose is to keep the records the same on all of the broadcaster&apos;s computers and in the broadcaster
+        panel (synchronisation). The copy is also used to link a customer app account to the broadcaster&apos;s record
+        and for bank-transfer matching (Section 1.4). Records are created, for example, from a comment converted into an
+        order, from a giveaway, from the registration form or from the customer app.
+      </p>
+      <p>The copy contains:</p>
+      <ul>
+        <li>The platform and username (on YouTube, the channel ID), and the display name</li>
+        <li>Full name, phone, email and address (including province and district)</li>
+        <li>Turkish national ID number (stored encrypted on the server)</li>
+        <li>WhatsApp and SMS consent</li>
+        <li>Blacklist status and reason, and the broadcaster&apos;s notes</li>
+        <li>
+          A group key linking the same person&apos;s records on different platforms, and the recipient-pays shipping
+          mark
+        </li>
+      </ul>
+      <p>
+        The broadcaster is the data controller for this data; {BRAND} keeps the records on the broadcaster&apos;s
+        behalf. The records are seen by the broadcaster and its authorised employees. For broadcasters with a bank
+        connection, an {BRAND} administrator sees customers&apos; usernames and names on the bank-transfer matching page
+        (Section 1.4). An {BRAND} administrator can also open the backups uploaded to the server by the desktop
+        application on an administration page and see the customer, order, live-stream and giveaway records in them;
+        each opening is recorded.
+      </p>
+      <p>
+        If more than one record is created for the same person (for example, on two computers), the records are merged
+        into one. The personal data of the merged record is deleted. Its username remains so that data later arriving
+        for the old record is routed to the right record; the broadcaster&apos;s note and blacklist status are not
+        deleted either. The retention period is given in Section 5.
+      </p>
+
       <h2>2. YouTube API usage</h2>
       <p>
         {BRAND} uses the YouTube Data API v3 in two separate flows. {BRAND}'s use
@@ -421,8 +467,18 @@ export default function PrivacyEn() {
       </ul>
       <p>Data obtained via the YouTube API in the desktop flow:</p>
       <ul>
-        <li>Is processed only on the user's own machine</li>
-        <li>Is never transmitted to {BRAND} servers</li>
+        <li>Is processed on the user&apos;s own machine</li>
+        <li>
+          Except as described in Section 1.2, is not transmitted to {BRAND} servers. The text of comments converted into
+          orders, and the channel ID and display name of the viewer who wrote the comment or joined a giveaway, are
+          transferred to the server with the order and customer records (Section 1.6). The encrypted backups that the
+          desktop application uploads to the server also contain these records (Section 5)
+        </li>
+        <li>
+          This data on the server is seen by the broadcaster and its authorised employees; an {BRAND} administrator can
+          also see it on the bank-transfer matching page and on the administration page used to open desktop backups
+          (Sections 1.4 and 1.6)
+        </li>
         <li>Is not used for advertising, profiling, or training machine-learning models</li>
         <li>Is not sold or transferred to third parties</li>
       </ul>
@@ -457,9 +513,11 @@ export default function PrivacyEn() {
           we store <strong>no</strong> access or refresh tokens
         </li>
         <li>
-          The retrieved channel title, handle and channel ID are stored solely as part of
-          that buyer&apos;s own registration and are visible only to the broadcaster the
-          buyer is registering with (retention: Section 5, &quot;Buyer information&quot;)
+          The retrieved handle and channel ID are stored as part of that buyer&apos;s own registration; the channel
+          title is only shown on the form. They are seen by the broadcaster the buyer is registering with and its
+          authorised employees; an {BRAND} administrator can also see them on administration pages (Sections 1.4 and
+          1.6). Retention: Section 5, &quot;Buyer information from the registration form&quot; and
+          &quot;The copy of the broadcaster&apos;s customer records on the server&quot;
         </li>
         <li>The data is not used for advertising, profiling, or training machine-learning models, and is not sold or transferred to third parties</li>
         <li>
@@ -502,18 +560,33 @@ export default function PrivacyEn() {
       <h2>5. Data retention</h2>
       <ul>
         <li>
-          Account data (email, license): until the account is deleted. Invoice and payment records for the license fee,
-          however, are kept in the company&apos;s accounting records. They are kept for the period required by tax and
-          commercial law (Tax Procedure Law Art. 253: 5 years; Turkish Commercial Code Art. 82: 10 years). These records
+          Account data (email, license): until the account is deleted. Invoice and payment records for the license fee
+          are kept in accounting records for the period required by tax and commercial law. These periods are 5 years
+          under the Tax Procedure Law (Art. 253) and 10 years under the Turkish Commercial Code (Art. 82). These records
           are not deleted when the account is deleted
         </li>
-        <li>Buyer information from the registration form: until deleted by the relevant broadcaster</li>
+        <li>
+          Buyer information from the registration form (the form record on the server): until the broadcaster&apos;s
+          account is deleted. The submitter&apos;s IP address and browser information are deleted after 90 days. A
+          deletion request from the customer app does not delete this record. The form data is also entered into the
+          broadcaster&apos;s customer record (next item)
+        </li>
+        <li>
+          The copy of the broadcaster&apos;s customer records on the server (Section 1.6): until the broadcaster&apos;s
+          account is deleted. When a deletion request from the customer app is carried out, the full name, display name,
+          phone, email, address, Turkish national ID number and consents are deleted in the records linked to the
+          person&apos;s account. The username, the broadcaster&apos;s notes, the blacklist status, the group key and the
+          recipient-pays mark remain. The deletion decision is also passed on to the broadcaster&apos;s computers. The
+          personal data of a merged record is deleted when it is merged
+        </li>
         <li>
           Order and payment records (the copy on the server): until the broadcaster&apos;s account is deleted. When a
           deletion request from the customer app is carried out, the display name (nickname) and comment text in the
-          orders are deleted. In the payment records, the payer&apos;s name, the payment recipient&apos;s details read from
-          the receipt (name and IBAN) and the receipt file are also deleted. The username, product code, price, amount,
-          date and bank reference remain as financial records
+          orders are deleted. In the payment records, the payer&apos;s name, the payment recipient&apos;s details read
+          from the receipt (name and IBAN) and the receipt file are also deleted. The username, product code, price,
+          amount, date and bank reference remain as financial records. A one-way hash of the receipt remains, to prevent
+          the same receipt from being uploaded again. Deleted information remains in backups taken earlier until that
+          backup is deleted (see the backup items below)
         </li>
         <li>
           Bank account transactions (Section 1.4): the copy of the record sent by the bank is kept for 30 days. The
@@ -553,9 +626,10 @@ export default function PrivacyEn() {
         </li>
         <li>
           The broadcaster&apos;s own IBAN and account holder name entered in the desktop application&apos;s payment
-          settings (in plain form): until the broadcaster changes or deletes this setting, or until the broadcaster&apos;s
-          account is deleted. This information is used to check that a receipt uploaded by a customer was paid to the
-          broadcaster&apos;s account
+          settings (in plain form): until the broadcaster changes or deletes this setting, or until the
+          broadcaster&apos;s account is deleted. The IBAN is used to check that a receipt uploaded by a customer was
+          paid to the broadcaster&apos;s account. The account holder name is only recorded; it is not used for anything
+          else on the server
         </li>
         <li>
           The account record in the bank connection (bank, currency and masked IBAN; for an approved account also the IBAN
@@ -572,20 +646,52 @@ export default function PrivacyEn() {
           records are deleted at the end of the 24-month period above. Deletion of the copy held by Obifin is requested
           from Obifin in writing
         </li>
-        <li>Encrypted nightly backups of the server database: 30 days (Section 1.5)</li>
+        <li>
+          Requests about bank transactions (Section 6): the IBAN hash in the request is deleted when the request is
+          closed, and the shortened IBAN 30 days after closing. The record of the request (its type, dates, verification
+          method and outcome) is kept as proof that the request was handled. The applicant&apos;s name is not kept in
+          this record
+        </li>
+        <li>
+          Encrypted nightly backups of the server database: 30 days (Section 1.5). Information deleted on the server
+          remains in backups taken earlier until that backup is deleted
+        </li>
         <li>
           Backups uploaded to the server by the desktop application (an encrypted copy of the application&apos;s local
-          database; it contains the broadcaster&apos;s customer, order, payment, shipping and giveaway records): the last 5
-          backups are kept. In addition, the first backup of each month is kept for 12 months; the broadcaster&apos;s newest
-          backup is not deleted by this rule. The copy in Cloudflare R2 is synchronised with the server every night; a
-          backup deleted from the server is also deleted from R2 in this synchronisation. When the broadcaster&apos;s
-          account is deleted, all of its backups are deleted
+          database; it contains the broadcaster&apos;s customer, order, payment, shipping and giveaway records): as new
+          backups arrive, the last 5 backups are kept and older ones are deleted. In addition, the first backup of each
+          month is kept for 12 months; the broadcaster&apos;s newest backup is not deleted by this rule. If the
+          broadcaster stops uploading backups, its last 5 backups remain until its account is deleted. The copy in
+          Cloudflare R2 is synchronised with the server every night; a backup deleted from the server is also deleted
+          from R2 in this synchronisation. If many backups are deleted at once (for example, when an account is
+          deleted), the synchronisation stops as a safeguard; the deletion in R2 is completed with an
+          administrator&apos;s manual approval. When the broadcaster&apos;s account is deleted, all of its backups are
+          deleted. Information deleted through a deletion request remains in backups taken earlier until that backup is
+          deleted
         </li>
         <li>
           Receipts uploaded by customers from the customer app (PDF file; may contain the names of the payer and the payment
           recipient, IBANs, amount, date and bank reference): until the customer&apos;s deletion request is carried out or
           the broadcaster&apos;s account is deleted. The files are stored in Cloudflare R2. The full text read from the
           receipt is deleted 30 days after submission
+        </li>
+        <li>
+          Product photos (uploaded by the broadcaster in the panel; Cloudflare R2): until the broadcaster deletes the
+          photo or the product. A photo left without being added to a product is deleted in the daily clean-up, at least
+          24 hours after it was uploaded. Photos are deleted at the latest when the broadcaster&apos;s account is
+          deleted
+        </li>
+        <li>
+          Photos and videos of live-stream posts (Cloudflare R2): until the broadcaster deletes the post. The file of a
+          post that is not pinned is deleted automatically 30 days after the post was created. The file of a pinned post
+          stays while it is pinned; when it is unpinned, the same 30-day period applies, and if that period has passed,
+          the file stays for 1 more day. The text of the post remains on the server until the broadcaster&apos;s account
+          is deleted. The files are deleted at the latest when the broadcaster&apos;s account is deleted
+        </li>
+        <li>
+          Deletion requests from the customer app: the phone number in the request is deleted 30 days after the request
+          is processed. The record of the request (its dates and a summary of the deletion carried out) is kept as proof
+          that the request was handled
         </li>
         <li>Server access logs: 30 days</li>
         <li>Security logs: 90 days</li>
@@ -607,11 +713,12 @@ export default function PrivacyEn() {
         request its correction or deletion (including full account closure).
       </p>
       <p>
-        You may submit a request in writing to the postal address above, to our registered electronic mail (KEP)
-        address, with a secure electronic signature or mobile signature, or by email to{' '}
-        <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> from an email address that you have previously given
-        us and that is registered in our system. We conclude requests within 30 days at the latest and reply in
-        writing or by email.
+        You may submit your request in writing to our postal address, Gazi Mah. Yeşilırmak Cad. No:172/A Kepez/ANTALYA,
+        Türkiye. You may also submit it to our registered electronic mail (KEP) address, emarglobal@hs01.kep.tr, or with
+        a secure electronic signature or mobile signature. Alternatively, you may write
+        to <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> from an email address that you have previously given
+        us and that is registered in our system. We conclude requests within 30 days at the latest and reply in writing
+        or by email.
       </p>
       <p>
         You may submit requests about bank account transactions (Section 1.4) to the broadcaster you paid or work for, or
