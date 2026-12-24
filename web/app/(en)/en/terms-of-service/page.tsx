@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   description: `${BRAND} terms of service, license and liability terms.`,
 };
 
-const EFFECTIVE_DATE = '2026-05-02';
+const EFFECTIVE_DATE = '2026-12-25';
 
 export default function TermsEn() {
   return (
@@ -88,10 +88,9 @@ export default function TermsEn() {
 
       <h2>4. Intellectual property</h2>
       <p>
-        The {BRAND} brand, logo, design, source code and documentation are owned by{' '}
-        {LEGAL_NAME}. Your license grants you the right to use the application within
-        the scope of your license — it does not transfer ownership of the
-        underlying source code.
+        All intellectual property rights in the {BRAND} brand, logo, design, source code
+        and documentation are reserved. Your license only grants you the right to use the
+        application within the scope of your license.
       </p>
 
       <h2>5. Third-party services</h2>

@@ -10,9 +10,10 @@ export const metadata: Metadata = {
 const EFFECTIVE_DATE = '2026-12-25';
 
 /**
- * Effective date of the Turkish policy (web/app/(tr)/gizlilik-politikasi/page.tsx). While this translation lags behind, the note
- * below says the Turkish text prevails; PolicyEffectiveDateParityTests (server tests) keeps this equal to the Turkish date.
- * When the full translation is published with the Turkish effective date, delete this constant and the note.
+ * Effective date of the Turkish policy (web/app/(tr)/gizlilik-politikasi/page.tsx). The note below says the Turkish text
+ * prevails; PolicyEffectiveDateParityTests (server tests) keeps this equal to the Turkish date. This page is a full
+ * translation of the Turkish text: change both together. If this translation ever lags behind again, the note must name
+ * the sections that are not yet reflected here.
  */
 const TURKISH_EFFECTIVE_DATE = '2026-12-25';
 
@@ -27,14 +28,14 @@ export default function PrivacyEn() {
       <p>
         <strong>Note:</strong> This English text is a convenience translation. The Turkish version at{' '}
         <a href="/gizlilik-politikasi/">orderdeckapp.com/gizlilik-politikasi</a>, effective {TURKISH_EFFECTIVE_DATE},
-        prevails. It currently contains sections not yet reflected here, including Section 1.4 on the processing of
-        broadcasters&apos; bank account transactions, Section 1.5 on where the server is hosted and on transfers of
-        personal data abroad, and the related retention periods and rights.
+        prevails.
       </p>
       <p>
         This Privacy Policy describes how the <strong>{BRAND}</strong> Windows desktop
         application and the <strong>orderdeckapp.com</strong> website collect, use,
-        store and share personal data.
+        store and share personal data. Bank-transfer processing in the broadcaster panel and the customer app is
+        described in Section 1.4; notifications sent to these apps, files uploaded to the server and where the server is
+        located are described in Section 1.5.
       </p>
       <p>
         <strong>Data controller:</strong> {LEGAL_NAME}, a limited liability company registered in Türkiye. Postal
@@ -47,7 +48,7 @@ export default function PrivacyEn() {
       </p>
 
       <h2>1. Data we collect</h2>
-      <p>The {BRAND} desktop application processes two kinds of data:</p>
+      <p>{BRAND} works with the following kinds of data:</p>
 
       <h3>1.1. Account and license data</h3>
       <ul>
@@ -56,11 +57,18 @@ export default function PrivacyEn() {
         <li>Payment amount, license and update-pack status</li>
         <li>IP address and login timestamp (for security logs, deleted within 90 days)</li>
       </ul>
+      <p>
+        Invoice and payment records for the license fee are kept in the company&apos;s accounting records. They are kept
+        for the period required by tax and commercial law (Tax Procedure Law Art. 253: 5 years; Turkish Commercial Code
+        Art. 82: 10 years). These records are not deleted when the account is deleted.
+      </p>
 
       <h3>1.2. Live-stream chat data</h3>
       <p>
         The application reads live-stream chat from the platforms you connect (Instagram,
-        TikTok, Facebook, YouTube). These messages are:
+        TikTok, Facebook, YouTube). YouTube, Instagram and Facebook comments come from the platforms&apos; official APIs,
+        and TikTok comments from the browser extension (Section 3), directly to the broadcaster&apos;s computer; they do
+        not pass through the {BRAND} server. These messages are:
       </p>
       <ul>
         <li><strong>Stored only on your own computer</strong> in a memory ring buffer (max 500 messages)</li>
@@ -77,6 +85,12 @@ export default function PrivacyEn() {
         servers in bulk. See the <a href="/en/data-deletion">Data Deletion</a>{' '}
         page for details.
       </p>
+      <p>
+        On Instagram there is also a feature that sends the broadcaster&apos;s registration form link by private message
+        to a viewer who writes &quot;!kayıt&quot; in a comment. If this feature is turned on, Meta also forwards all
+        comments written on the broadcaster&apos;s Instagram live streams to the {BRAND} server. The feature is currently
+        not enabled for any broadcaster; this text will be updated before it is turned on.
+      </p>
 
       <h3>1.3. Buyer information collected via the registration form</h3>
       <p>
@@ -90,20 +104,298 @@ export default function PrivacyEn() {
           If the buyer chooses the optional &quot;Sign in with Google&quot; or
           &quot;Sign in with Facebook&quot; button on the form: the verified identity of
           their own account — for YouTube the channel title, handle and channel ID; for
-          Facebook the display name (see Section 2 for details of the YouTube flow)
+          Facebook the display name (see Section 2 for details of the YouTube flow and Section 1.5 for the Facebook flow)
         </li>
         <li>Full name, email, phone (WhatsApp) number, and shipping address</li>
         <li>Optional Turkish national ID (T.C. Kimlik No) for invoicing (only if the buyer chooses to provide it)</li>
         <li>Explicit consent to receive informational messages via WhatsApp and/or SMS (checkboxes)</li>
       </ul>
+      <p>This data is processed for two separate purposes:</p>
+      <ul>
+        <li>
+          On behalf of the broadcaster: for the relevant broadcaster&apos;s order, payment, shipping and invoicing
+          processes (including identifying whose payment a bank transfer is, see Section 1.4). For this purpose, the
+          broadcaster who created the form is the data controller; {BRAND} hosts the data on the broadcaster&apos;s behalf
+          and delivers it to the broadcaster&apos;s application.
+        </li>
+        <li>
+          On {BRAND}&apos;s own behalf: to measure how accurately bank-transfer matching works (Section 1.4). For this
+          purpose, {BRAND} is the data controller.
+        </li>
+      </ul>
       <p>
-        This data is processed solely for the relevant broadcaster&apos;s order, shipping,
-        and invoicing purposes; it is never shared or sold to third parties for marketing.
-        Messages are only sent through channels the buyer has explicitly consented to, and
-        the buyer may withdraw consent at any time. The broadcaster who created the form is
-        the data controller for this information; {BRAND} hosts it on the broadcaster&apos;s
-        behalf and delivers it to the broadcaster&apos;s application.
+        The data is never shared with or sold to third parties for marketing. Messages are only sent through channels the
+        buyer has explicitly consented to, and the buyer may withdraw consent at any time.
       </p>
+
+      <h3>1.4. Broadcasters&apos; bank account transactions (bank transfer/EFT matching)</h3>
+      <p>
+        For broadcasters with a bank connection, {BRAND} reads the transactions on the broadcaster&apos;s bank account
+        through Obifin, a service provider that collects bank account transactions. This data comes from the
+        broadcaster&apos;s bank, not from the data subjects (for example, the buyer who sends a transfer). The purpose is
+        to estimate which of the broadcaster&apos;s customers an incoming transfer belongs to and, if the broadcaster
+        approves, to record it as that customer&apos;s payment and apply it to their payment requests and orders. No
+        payment is approved automatically: the decision is made by the broadcaster or by an employee to whom the
+        broadcaster has given access to the payments section. This feature is currently in a pilot phase and works only
+        for broadcasters for whom {BRAND} has enabled it.
+      </p>
+      <p>
+        Only incoming transactions are recorded; outgoing transactions are not recorded, and the sender&apos;s name is not
+        stored as a separate field. The counterparty&apos;s IBAN is not stored in plain form. TR IBANs and 11-digit numbers
+        (for example, a Turkish national ID number) in the description are masked before being recorded; numbers written
+        in other forms may not be masked, and foreign IBANs and tax ID numbers are not masked. Decisions are recorded
+        together with who made them. Bank transactions are kept for 180 days, the link between an IBAN and a customer for
+        12 months and the decision records for 24 months (details in Section 5). The payment record created for an
+        approved transfer remains in the broadcaster&apos;s payment records, together with who approved it.
+      </p>
+      <p>
+        The data controller for this data is the broadcaster who owns the bank account; {BRAND} processes the data on the
+        broadcaster&apos;s behalf and on the broadcaster&apos;s instructions. For measuring the accuracy of the matching and
+        for deciding whether to enable automatic approval, however, {BRAND} is the data controller. Legal grounds
+        (explicit consent is not relied on for this processing):
+      </p>
+      <ul>
+        <li>
+          Buyers who send transfers: performance of the sales contract between the buyer and the broadcaster, to identify
+          which order a payment belongs to, to record the approved payment and apply it to payment requests, and to send
+          the customer a confirmation notification (KVKK Art. 5/2-c)
+        </li>
+        <li>
+          The broadcaster&apos;s own account information: performance of the service contract between the broadcaster
+          and {BRAND} (KVKK Art. 5/2-c)
+        </li>
+        <li>
+          Counterparties who are not buyers: the broadcaster&apos;s legitimate interest in linking incoming payments to the
+          right person (KVKK Art. 5/2-f)
+        </li>
+        <li>
+          Records of decisions and of viewing the lists (including those of the broadcaster&apos;s employees): proof in a
+          possible dispute, that is, the establishment, exercise or protection of a right (KVKK Art. 5/2-e), and the
+          broadcaster&apos;s legitimate interest in keeping account of its payment approvals and in security (KVKK Art.
+          5/2-f)
+        </li>
+        <li>
+          Measuring the accuracy of the matching: {BRAND}&apos;s legitimate interest in providing the service accurately
+          and securely (KVKK Art. 5/2-f)
+        </li>
+      </ul>
+      <p>
+        Transactions reach {BRAND} from the broadcaster&apos;s bank through Obifin; in this service Obifin is a service
+        provider used by {BRAND} (sub-processor). To deliver bank-transfer notifications, the device&apos;s notification
+        token, the notification&apos;s title and text and the registration identifiers used by the app are transferred to a
+        notification service provider abroad (Google, Firebase Cloud Messaging). The purpose is to deliver the
+        notification to the device. These notifications do not contain the amount, IBAN, description text or customer
+        name; the title of a notification sent to a customer contains the broadcaster&apos;s name. The data is kept on our
+        server abroad and, together with the other data on the server, is included in the encrypted nightly backups
+        stored in Cloudflare R2; backups are kept for 30 days (Section 1.5). {BRAND} does not sell this data or use it for
+        marketing or advertising.
+      </p>
+      <p><strong>Details</strong></p>
+      <p>
+        Collection is automatic: the {BRAND} server queries Obifin about every 5 minutes. When the connection is first set
+        up, only the transactions of the day it is set up and of the two days before are retrieved from the past; older
+        transactions are not retrieved. Of the broadcaster&apos;s accounts, only transactions on accounts approved by an{' '}
+        {BRAND} administrator are recorded; transactions on unapproved accounts are discarded without being recorded and
+        are not retrieved retroactively even if the account is approved later. The connection is set up by an{' '}
+        {BRAND} administrator at the broadcaster&apos;s request. The bank&apos;s web service password is not stored by {BRAND}; it
+        is passed to Obifin when the connection is set up. {BRAND}&apos;s access credentials for Obifin are stored
+        encrypted on the server.
+      </p>
+      <p>Information processed:</p>
+      <ul>
+        <li>
+          The broadcaster&apos;s accounts: bank, currency and the masked IBAN. For an account approved by an{' '}
+          {BRAND} administrator, the keyed hash of the IBAN and the notification note Obifin sends for that account are also kept.
+          The account number and balance are not stored.
+        </li>
+        <li>The amount, currency and transaction time of each incoming transaction</li>
+        <li>The bank&apos;s description text: it contains the description written by the sender and, at most banks, the sender&apos;s name</li>
+        <li>Transaction code, transaction type and bank reference number</li>
+        <li>
+          The counterparty&apos;s IBAN: the IBAN itself is not stored. Only a keyed hash (HMAC) used to recognise the same
+          IBAN again and a masked form showing the first 4 and last 3 characters are stored. If the value is not a valid
+          IBAN, no hash is created and none of its characters are stored.
+        </li>
+        <li>
+          The copy of the record the bank sends for the transaction, kept for investigating technical faults. Only the
+          description, transaction description, sending bank, transaction code, reference number and receipt number fields
+          remain in this copy. The descriptions are masked as described below; names appearing in the description remain.
+          All other fields, including name fields, branch, account balance, IBAN, tax ID and Turkish national ID number,
+          are discarded without being stored.
+        </li>
+      </ul>
+      <p>
+        IBANs and ID numbers are not stored in plain form in a separate field; the counterparty&apos;s tax ID and Turkish
+        national ID number are not read. TR IBANs in the description text are masked before being recorded if they are
+        written without spaces or grouped with single spaces. 11-digit numbers not written directly next to a digit or a
+        letter are also masked. Turkish national ID numbers are masked even if written directly next to a letter. Numbers
+        written in other forms may not be masked. For example, a mistyped IBAN, or one split with hyphens or dots, may not
+        be masked. A phone number with 10 digits, with a country code, split with spaces or written directly next to a
+        letter may not be masked either. Foreign IBANs and 10-digit tax ID numbers are not masked. These are stored
+        together with the description text until the period in Section 5 expires.
+      </p>
+      <p>
+        The transactions read do not belong only to the broadcaster&apos;s buyers: the transactions of everyone who sends
+        money to the broadcaster&apos;s account (for example, transfers between the broadcaster&apos;s own accounts,
+        marketplace payments and refunds) are read and stored in the same way. Outgoing transactions and transactions with
+        an amount of zero are not recorded.
+      </p>
+      <p>
+        For the estimate, the description of the incoming transfer is compared with the usernames and full names in the
+        broadcaster&apos;s customer records; it is also checked whether the transfer comes from an IBAN previously linked to
+        the same customer. If a transfer is linked to a customer in a verified way, it is recorded that the IBAN (only its
+        hash and masked form) belongs to that customer. A verified link is created by approving a receipt, by the
+        broadcaster or an authorised employee linking the transfer to one of their customers (approving the suggestion or
+        choosing another customer), or by a manual match made by an {BRAND} administrator. If the same IBAN is linked to
+        more than one customer, this is also recorded with the IBAN hash.
+      </p>
+      <p>
+        The accuracy of the estimate is measured by comparing it with the decision the broadcaster makes when approving
+        receipts in the panel, with the answers the broadcaster or an authorised employee gives to bank-transfer
+        questions, and with the manual matches made by an {BRAND} administrator. {BRAND} carries out this measurement on its
+        own behalf: the purpose is to see how accurately the matching works and to decide whether to enable automatic
+        approval. The result of the measurement consists only of numbers; for this, an {BRAND} administrator sees the
+        estimates, description texts and decisions on an administration page. Automatic approval is currently not enabled
+        for any broadcaster; this text will be updated before it is enabled.
+      </p>
+      <p>
+        If bank-transfer questions are enabled on the broadcaster&apos;s account, the estimate for transfers made after
+        they were enabled is shown as an approval question. The question is seen by the broadcaster and by the employees
+        to whom the broadcaster has given access to the payments section, in the broadcaster panel and in the desktop
+        application. When a new question is created, a notification is sent to these people&apos;s devices; it contains no
+        names or amounts and only reports the number of new questions.
+      </p>
+      <p>What the question shows:</p>
+      <ul>
+        <li>The amount and transaction time of the transfer</li>
+        <li>The masked IBAN of the counterparty</li>
+        <li>The description text (masked as described above; names appearing in the description are visible)</li>
+        <li>
+          The suggested customer&apos;s username or display name (for some YouTube customers, their full name) and
+          platform; if there is no suggestion, the possible customers
+        </li>
+        <li>
+          Short notes explaining why the question is asked (for example, that more than one customer has paid from the
+          same IBAN, or that the amount is the same as another customer&apos;s receipt)
+        </li>
+        <li>The suggested customer&apos;s payment requests and receipts for the same amount</li>
+      </ul>
+      <p>
+        The IBAN hash and the copy of the record sent by the bank are not shown. If bank-transfer questions are not
+        enabled, estimates are not shown in the broadcaster panel or the desktop application; they are never shown in the
+        customer app.
+      </p>
+      <p>
+        The broadcaster or an authorised employee may approve the suggestion (&quot;Yes&quot;) or link the transfer to
+        another of their customers. In that case a payment record is created for that customer (the sender&apos;s name is
+        not written) or the customer&apos;s pending receipt for this transfer is approved. The payment is applied to the
+        selected payment requests. The orders in these requests are linked to the customer&apos;s shipment; the
+        broadcaster is asked first when needed. If the transfer is linked to a receipt of the customer that was already
+        approved, no new payment record is created.
+      </p>
+      <p>
+        If the customer has a single customer app account linked to this broadcaster, the payment record appears in that
+        account without the payer&apos;s name and the bank reference. If payment notifications are enabled, a confirmation
+        notification without the amount is sent to the customer (&quot;Ödemen alındı.&quot;, that is, &quot;Your payment
+        has been received.&quot;, or for an approved receipt &quot;Dekontun onaylandı.&quot;, that is, &quot;Your receipt
+        has been approved.&quot;). The broadcaster may mark a receipt as a duplicate of a payment for the same amount that
+        was already approved by bank transfer. In that case the receipt is rejected with the reason &quot;Bu ödeme banka
+        havalesiyle zaten onaylandı&quot; (&quot;This payment has already been approved by bank transfer&quot;). The
+        customer can see this reason in the customer app; no notification is sent.
+      </p>
+      <p>
+        A transfer answered &quot;No&quot; is not asked again automatically. If the suggestion was based on an IBAN link, a
+        dispute marker is recorded for that IBAN and shown in later questions. A transfer that is not a customer payment
+        can be closed by choosing a reason (with a short note if needed) and reopened later. The following transfers
+        appear, with their description text and masked IBAN, in the list of unmatched transfers: those with no
+        suggestion, possible customer or receipt for the same amount; those answered &quot;No&quot;; and those whose
+        approval was undone. These transfers can also be linked to a customer from that list.
+      </p>
+      <p>
+        An approval can be undone later. When it is undone, the payment record is rejected with the reason &quot;Ödeme
+        doğrulanamadı&quot; (&quot;Payment could not be verified&quot;) or the approved receipt goes back to review.
+        Receipts rejected as duplicates of this payment also go back to review, and the amount applied to payment requests
+        is reversed. If the shipment has not yet been handed to the carrier, the linking of the orders to the shipment
+        through this payment is also undone. The IBAN link created by this transfer is deleted; if the transfer only
+        refreshed a link created earlier, the link returns to its previous verification. A dispute marker is recorded for
+        that IBAN. No notification is sent to the customer when an approval is undone. The rejected payment record appears
+        in the customer app with the reason &quot;Ödeme doğrulanamadı&quot;; if the approval was undone because it was the
+        wrong customer, the record disappears from that customer&apos;s app.
+      </p>
+      <p>
+        While bank-transfer questions are enabled, the system&apos;s evaluation of each transfer made after they were
+        enabled is recorded. It is also recorded whether each decision was made by the broadcaster or by which employee,
+        when and from which application. These records also include the suggested or selected customer, the related
+        payment and payment request, the approved amount and the selected reason. Who viewed the bank-transfer lists and
+        when is also recorded. These records contain no names, IBANs, description texts or notes.
+      </p>
+      <p>
+        The broadcaster&apos;s employees: which decision an employee with access to the payments section made for which
+        transfer, when and from which application, and which bank-transfer lists they viewed, are kept in the records
+        above. The broadcaster is the data controller for this data; {BRAND} keeps the records on the broadcaster&apos;s
+        behalf and uses them only as numbers in the accuracy measurement. The purpose is to keep account of payment
+        approvals, proof in a possible dispute, and security; the legal grounds are KVKK Art. 5/2-e and Art. 5/2-f, and
+        explicit consent is not relied on. Decision records are kept for 24 months; the approval records of a payment that
+        was approved by bank transfer and remains approved are kept as long as the payment remains approved. The employee
+        who approved the transfer and the time of approval also appear in the payment record created or approved; the
+        payment record is kept until the broadcaster&apos;s account is deleted (Section 5). Employees may submit requests
+        under KVKK Art. 11 to the broadcaster or to us (Section 6).
+      </p>
+
+      <h3>1.5. Server and transfers abroad</h3>
+      <p>
+        The {BRAND} server is hosted on a virtual server provided by Hostinger International Ltd. (Cyprus) and running in
+        a data center in Germany (Frankfurt). All data this policy says is kept on the server (for example, account and
+        license data, registration form data, order records and bank transactions) is therefore stored abroad. In
+        addition, data is transferred abroad through the following service providers; the contracting company and its
+        country are given in parentheses:
+      </p>
+      <ul>
+        <li>
+          Cloudflare R2 (Cloudflare, Inc., USA), cloud storage. The encrypted nightly backups of the server database, the
+          encrypted backups uploaded to the server by the desktop application and uploaded files (for example, product
+          and live-stream photos, receipts uploaded by customers) are stored here. Retention periods are given in Section
+          5. The files are stored in Cloudflare&apos;s Eastern Europe (EEUR) region. Cloudflare&apos;s data processing
+          addendum provides that data may also be processed outside Europe, including in the USA. The broadcaster panel
+          and the customer app open these files directly from Cloudflare R2; the panel also uploads photos directly there.
+          In doing so, the user&apos;s IP address and browser information go to Cloudflare. The purpose is backing up data
+          and storing files.
+        </li>
+        <li>
+          Firebase Cloud Messaging (Google LLC, USA), notifications in the broadcaster panel and the customer app: the
+          notification token of the receiving device, the notification&apos;s title and text and the registration
+          identifiers used by the app. Google runs this service on its global infrastructure; the data is not limited to a
+          particular country. The data may be processed in countries where Google or its sub-processors have facilities,
+          including the USA. The purpose is to deliver the notification to the device. Bank-transfer notifications do not
+          contain the amount, IBAN, description text or customer name. Order notifications contain the amount. The
+          notification sent to the broadcaster about a customer&apos;s password reset request contains the
+          customer&apos;s name. A live-stream post notification contains the post&apos;s text (its first 140 characters),
+          and a &quot;live stream started&quot; notification contains the stream&apos;s title. The title of notifications
+          sent to customers contains the broadcaster&apos;s name.
+        </li>
+        <li>
+          Brevo (Brevo SAS, France), email delivery: the recipient address and content of the account, password and
+          license emails sent to broadcasters. Brevo hosts data in data centers in France and Belgium; its sub-processors
+          include companies located in the USA. The purpose is delivering the email.
+        </li>
+        <li>
+          YouTube Data API (YouTube LLC, USA): the YouTube username entered in the registration form is looked up with
+          YouTube by our server to verify the channel; the &quot;Sign in with Google&quot; flow is described in Section
+          2.2. If the channel is found, the channel&apos;s profile picture is loaded into the buyer&apos;s browser directly
+          from Google&apos;s server. In doing so, the buyer&apos;s IP address and browser information go to Google. The
+          purpose is for the buyer to see that they have selected the right channel.
+        </li>
+        <li>
+          Instagram and Facebook Graph API (Meta Platforms Ireland Limited, Ireland, and Meta Platforms, Inc., USA). When a
+          broadcaster connects the desktop application to an Instagram or Facebook account, the one-time authorization
+          code issued by Meta is sent to Meta through our server. The access token received in return is passed to the
+          broadcaster&apos;s computer; the server does not store it. If a buyer uses the &quot;Sign in with
+          Facebook&quot; button on the registration form, the buyer&apos;s authorization code is also sent from our server
+          to Meta. The buyer&apos;s Facebook ID and display name are received from Meta; only the name is recorded, and the
+          access token is discarded immediately. The data is processed in Meta&apos;s data centers abroad, including in
+          the USA. The purpose is connecting the account and verifying the buyer&apos;s name.
+        </li>
+      </ul>
 
       <h2>2. YouTube API usage</h2>
       <p>
@@ -209,8 +501,92 @@ export default function PrivacyEn() {
 
       <h2>5. Data retention</h2>
       <ul>
-        <li>Account data (email, license): until the account is deleted</li>
+        <li>
+          Account data (email, license): until the account is deleted. Invoice and payment records for the license fee,
+          however, are kept in the company&apos;s accounting records. They are kept for the period required by tax and
+          commercial law (Tax Procedure Law Art. 253: 5 years; Turkish Commercial Code Art. 82: 10 years). These records
+          are not deleted when the account is deleted
+        </li>
         <li>Buyer information from the registration form: until deleted by the relevant broadcaster</li>
+        <li>
+          Order and payment records (the copy on the server): until the broadcaster&apos;s account is deleted. When a
+          deletion request from the customer app is carried out, the display name (nickname) and comment text in the
+          orders are deleted. In the payment records, the payer&apos;s name, the payment recipient&apos;s details read from
+          the receipt (name and IBAN) and the receipt file are also deleted. The username, product code, price, amount,
+          date and bank reference remain as financial records
+        </li>
+        <li>
+          Bank account transactions (Section 1.4): the copy of the record sent by the bank is kept for 30 days. The
+          description text of a transfer not linked to a customer (including a question awaiting an answer) and the
+          reasoning text of the matching are also kept for 30 days. The rest of the transaction and the matching result
+          are kept for 180 days. The rest consists of the amount, date, transaction code and type, bank reference number,
+          masked IBAN and IBAN hash, and the description and reasoning text of a transfer linked to a customer. The
+          matching result includes the closing reason and note. The periods run from the transaction date. A transaction
+          that reaches {BRAND} late is kept for at least 7 days after it is received. Deletion runs automatically every
+          day
+        </li>
+        <li>
+          The payment record created for an approved transfer (including who approved it and when) and the amount applied
+          to payment requests: part of the broadcaster&apos;s order and payment records. It remains even if the bank
+          transaction is deleted and is kept until the broadcaster&apos;s account is deleted
+        </li>
+        <li>
+          A learned link between an IBAN and a customer (only the IBAN hash and masked form): 12 months from the
+          transaction date of the last transfer that verified the link. If the link is removed earlier (for example, if an
+          approval is undone), if the data subject&apos;s deletion request is carried out or if the broadcaster&apos;s
+          account is deleted, it is deleted at that moment
+        </li>
+        <li>
+          The decision status of an IBAN (only with the IBAN hash; that it was linked to more than one customer, that it
+          was disputed, and the date of the last transfer from that IBAN): 12 months from the transaction date of the last
+          transfer. If that IBAN&apos;s link to a customer lasts longer, until the link is deleted
+        </li>
+        <li>
+          The record of evaluations and decisions on transfers (including the related shipment decisions) and the record
+          of viewing the bank-transfer lists: 24 months from the day they were recorded; these records remain even if the
+          transaction is deleted on day 180. The record contains who carried out the action, when and from which
+          application. It also contains the suggested or selected customer, the related payment and payment request, the
+          approved amount and the selected reason. The record contains no names, IBANs, description texts or notes. The
+          records relating to the approval of a payment that was approved by bank transfer and remains approved are kept
+          after 24 months as well, as long as the payment remains approved. Customer information is deleted from these
+          records; who approved it and when remains
+        </li>
+        <li>
+          The broadcaster&apos;s own IBAN and account holder name entered in the desktop application&apos;s payment
+          settings (in plain form): until the broadcaster changes or deletes this setting, or until the broadcaster&apos;s
+          account is deleted. This information is used to check that a receipt uploaded by a customer was paid to the
+          broadcaster&apos;s account
+        </li>
+        <li>
+          The account record in the bank connection (bank, currency and masked IBAN; for an approved account also the IBAN
+          hash and Obifin&apos;s notification note): as long as the bank connection lasts. When the connection ends, the
+          masked IBAN, hash and note are deleted 30 days later, together with the bank data below. The remaining record
+          (bank, currency, the account&apos;s ID at Obifin and the approval information) stays until the connection is
+          removed. When the connection is removed or the broadcaster&apos;s account is deleted, the record is deleted
+          entirely
+        </li>
+        <li>
+          When the bank connection ends (the license expires or the connection is stopped): the bank data held by{' '}
+          {BRAND} (transactions, matching results, IBAN links and IBAN status) is deleted 30 days later. For a connection
+          stopped because the license expired, it is not deleted if the license is renewed within this period. Decision
+          records are deleted at the end of the 24-month period above. Deletion of the copy held by Obifin is requested
+          from Obifin in writing
+        </li>
+        <li>Encrypted nightly backups of the server database: 30 days (Section 1.5)</li>
+        <li>
+          Backups uploaded to the server by the desktop application (an encrypted copy of the application&apos;s local
+          database; it contains the broadcaster&apos;s customer, order, payment, shipping and giveaway records): the last 5
+          backups are kept. In addition, the first backup of each month is kept for 12 months; the broadcaster&apos;s newest
+          backup is not deleted by this rule. The copy in Cloudflare R2 is synchronised with the server every night; a
+          backup deleted from the server is also deleted from R2 in this synchronisation. When the broadcaster&apos;s
+          account is deleted, all of its backups are deleted
+        </li>
+        <li>
+          Receipts uploaded by customers from the customer app (PDF file; may contain the names of the payer and the payment
+          recipient, IBANs, amount, date and bank reference): until the customer&apos;s deletion request is carried out or
+          the broadcaster&apos;s account is deleted. The files are stored in Cloudflare R2. The full text read from the
+          receipt is deleted 30 days after submission
+        </li>
         <li>Server access logs: 30 days</li>
         <li>Security logs: 90 days</li>
         <li>
@@ -236,6 +612,11 @@ export default function PrivacyEn() {
         <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> from an email address that you have previously given
         us and that is registered in our system. We conclude requests within 30 days at the latest and reply in
         writing or by email.
+      </p>
+      <p>
+        You may submit requests about bank account transactions (Section 1.4) to the broadcaster you paid or work for, or
+        directly to us; we conclude requests we receive together with the broadcaster. Banks&apos; own records are the
+        banks&apos; responsibility; {BRAND} cannot change or delete them.
       </p>
 
       <h2>7. Data security</h2>

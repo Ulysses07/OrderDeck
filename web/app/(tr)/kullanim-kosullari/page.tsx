@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   description: `${BRAND} hizmet koşulları, lisans ve sorumluluk şartları.`,
 };
 
-const EFFECTIVE_DATE = '2026-05-02';
+const EFFECTIVE_DATE = '2026-12-25';
 
 export default function TermsTr() {
   return (
@@ -85,16 +85,16 @@ export default function TermsTr() {
 
       <h2>4. Fikri mülkiyet</h2>
       <p>
-        {BRAND} markası, logosu, tasarımı, kaynak kodu ve dökümantasyonu {LEGAL_NAME}'nin
-        mülkiyetindedir. Lisans, size lisans kapsamı içinde uygulamayı kullanma
-        hakkı verir; kaynak kod sahipliğini değil.
+        {BRAND} markası, logosu, tasarımı, kaynak kodu ve dokümantasyonu üzerindeki fikri
+        mülkiyet hakları saklıdır. Lisans size yalnızca, lisans kapsamında uygulamayı
+        kullanma hakkı verir.
       </p>
 
       <h2>5. Üçüncü taraf hizmetler</h2>
       <p>
         Uygulama, çalışmak için bağımsız üçüncü taraf hizmetlere bağlanır: YouTube Data
         API (Google), Instagram ve Facebook için Graph API (Meta) ve tarayıcı eklentisi
-        aracılığıyla TikTok ortamı. Bu hizmetlerin kendi koşulları ve gizlilik politikaları geçerlidir.
+        aracılığıyla TikTok ortamı. Bu hizmetlerin kendi koşulları ve gizlilik politikaları geçerlidir.{' '}
         {BRAND}, bu hizmetlerin kesintisiz çalışacağını garanti etmez.
       </p>
       <p>
