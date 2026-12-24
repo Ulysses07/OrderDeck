@@ -849,9 +849,13 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
     /// (akıştan ya da gönderimin yanıtından) SONRA gelir ve taşıma ertelenir: T gönderilmemiş ya da partiden sonra değişmiş (S7, M-7)
     /// ya da ödeme akışında (U13). Silinmiş asıl kayda bağlanan kopya bağlandığı işlemde boşalır (madde 31'in kuralı yerel hedefte de):
     /// kişisel alanlar, ayar açıkken etiket metni; <c>PurgedAt</c> R'ninki, T'nin yazımına mezar taşı yazılmaz. Boşaltma çağırana
-    /// sayılır. Kopya silinmiş sayılır: gönderim onu eler (C6), silinmiş kişinin verisi tele çıkmaz; bekleyen satır kalır, taşıma sonra.
-    /// Kural aynı yerde olduğu için T'yi yerel silinmiş R'ye zincirle bağlayan yönlendirme de (T, yerelde olmayan X'i bekler; X → R
-    /// iner, T ödeme akışında olduğu için taşınamaz) T'yi aynı işlemde boşaltır.
+    /// sayılır. Kopya silinmiş sayılır: gönderim onu eler (C6), silinmiş kişinin verisi tele çıkmaz. Kural aynı yerde olduğu için T'yi
+    /// yerel silinmiş R'ye zincirle bağlayan yönlendirme de (T, yerelde olmayan X'i bekler; X → R iner, T ödeme akışında olduğu için
+    /// taşınamaz) T'yi aynı işlemde boşaltır.
+    /// <para>Taşıma aynı oturumda (bütün dal düzeltmesi W9D madde 19, W8D inceleme K1, S1). Meşgul olmayan ertelenen dallarda
+    /// (gönderilmemiş, partiden sonra değişmiş) ertelemenin gerekçesi boşaltmayla kalkar: boşalan T aynı işlemde silinmiş R'ye taşınır,
+    /// bekleyen satır silinir; taşıma boşaltmayı ikinci kez saymaz. Meşgul dalda bekleyen satır kalır: yerel bakım kira sürerken hedefi
+    /// tutar, kira bitince sonraki turda yalnız tutulan hedefi yeniden dener ve T'yi taşır.</para>
     /// </summary>
     [Theory]
     [InlineData("akis-gonderilmemis")]
@@ -871,6 +875,7 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
         Personal(wrong);
         SeedRefs(wrong);
         Stamp(wrong, "PurgedAt").Should().BeNull("ön koşul: karar inişinde T R'ye bağlı değildi");
+        var phone = Text(wrong, "Phone");
         var middle = NewId();
         if (mode.StartsWith("zincir", StringComparison.Ordinal))
             _sync.ApplyFeedRedirect(wrong, middle, Pushed, Now).Should().Be(FeedApplyResult.Ignored, "ön koşul: T, yerelde olmayan X'i bekler");
@@ -885,32 +890,161 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
                 break;
             case "akis-gonderilmemis":
                 _sync.ApplyFeedRedirect(wrong, real, Seq(wrong) - 1, Now, out copies, out labelTexts)
-                    .Should().Be(FeedApplyResult.Deferred);
+                    .Should().Be(FeedApplyResult.Rekeyed, "boşalan kopya aynı işlemde taşınır (W9D madde 19)");
                 break;
             case "akis-odeme-akisinda":
                 _sync.ApplyFeedRedirect(wrong, real, Pushed, Now, out copies, out labelTexts).Should().Be(FeedApplyResult.Deferred);
                 break;
             case "yanit-partiden-sonra-degisti":
-                _sync.RekeyToLocal(wrong, real, Seq(wrong) - 1, Now, out copies, out labelTexts).Should().Be(RekeyResult.Deferred);
+                _sync.RekeyToLocal(wrong, real, Seq(wrong) - 1, Now, out copies, out labelTexts)
+                    .Should().Be(RekeyResult.Rekeyed, "boşalan kopya aynı işlemde taşınır (W9D madde 19)");
                 break;
             default:
                 _sync.RekeyToLocal(wrong, real, Pushed, Now, out copies, out labelTexts).Should().Be(RekeyResult.Busy);
                 break;
         }
 
-        (copies, labelTexts).Should().Be((1, 1), "kopya ve etiketinin metni bağlandığı işlemde boşaldı, çağırana sayıldı");
+        (copies, labelTexts).Should().Be((1, 1),
+            "kopya ve etiketinin metni bağlandığı işlemde boşaldı, çağırana sayıldı; aynı işlemdeki taşıma ikinci kez saymaz");
+        Count("SELECT COUNT(*) FROM Customer WHERE Phone = @phone", new { phone }).Should().Be(0, "T'nin kişisel verisi yerelde kalmaz");
+        Count("SELECT COUNT(*) FROM CustomerPurgeTombstone WHERE Username = @name", new { name = WrongName })
+            .Should().Be(0, "T'nin yazımına mezar taşı yazılmaz");
+        _sync.GetForPush(0, 1000).Should().NotContain(r => r.Id == wrong && r.Fields.PurgedAt == null,
+            "silinmiş sayılır: gönderim satırı eler (C6), kişisel verisi tele çıkmaz");
+        if (lease is null)
+        {
+            // Meşgul olmayan ertelenen dal (W9D madde 19): taşıma oturum içinde, bağlandığı işlemde.
+            Exists(wrong).Should().BeFalse("boşalan kopya aynı işlemde silinmiş R'ye taşındı");
+            PendingOf(wrong).Should().BeNull("bekleyen satır silindi");
+            RedirectOf(wrong).Should().Be(real);
+            Refs(real).Should().Be(4, "T'nin etiketi, dosyası, çekiliş katılımı ve ödeme işi R'de");
+            Count("SELECT COUNT(*) FROM Label WHERE CustomerId = @real AND MessageText = ''", new { real }).Should().Be(1,
+                "ayar açıkken taşınan etiketin metni boş");
+            Text(real, "Phone").Should().BeNull("silinmiş asıl kayda kişisel veri taşınmaz");
+            return;
+        }
+
         Stamp(wrong, "PurgedAt").Should().Be(purgedAt, "PurgedAt olarak R'ninki yazılır");
         foreach (var column in new[] { "FullName", "Phone", "Email", "Tckn", "Address" })
             Text(wrong, column).Should().BeNull($"{column}: T'nin kişisel alanı silme kuralıyla boşalır");
         Text(wrong, "DisplayName").Should().Be("[Silindi]");
         Count("SELECT COUNT(*) FROM Label WHERE CustomerId = @wrong AND MessageText = ''", new { wrong }).Should().Be(1,
             "ayar açıkken kopyanın etiket metni de");
-        Count("SELECT COUNT(*) FROM CustomerPurgeTombstone WHERE Username = @name", new { name = WrongName })
-            .Should().Be(0, "T'nin yazımına mezar taşı yazılmaz");
-        _sync.GetForPush(0, 1000).Should().NotContain(r => r.Id == wrong && r.Fields.PurgedAt == null,
-            "silinmiş sayılır: gönderim satırı eler (C6), kişisel verisi tele çıkmaz");
         Exists(wrong).Should().BeTrue();
-        PendingOf(wrong).Should().Be(real, "bekleyen satır kalır: taşıma sonra");
+        PendingOf(wrong).Should().Be(real, "meşgul dal: bekleyen satır kalır");
+
+        // Meşgul dal (W9D madde 19, 22a): silinmiş kopyayı gönderimin yanıtı taşıyamaz (C6). Yerel bakım kira sürerken hedefi tutar;
+        // kira bitince sonraki turda yalnız tutulan hedef yeniden denenir (aday taraması yinelenmez: arada takılan başka satıra
+        // dokunulmaz) ve kopya taşınır, boşaltma ikinci kez sayılmaz.
+        var first = _sync.ApplyStrandedPending(Pushed, Now);
+        first.Moved.Should().Be(0, "kira sürüyor");
+        first.HeldBusy.Should().Equal(new[] { real }, "kira sürüyor: hedef tutulur");
+        Exists(wrong).Should().BeTrue();
+        lease.Dispose();
+        var strandedTarget = Local(ThirdName);
+        var strandedCopy = Local(WrongName + "2");
+        PendingRow(strandedCopy, strandedTarget);
+
+        var retry = _sync.ApplyStrandedPending(Pushed, Now, first.HeldBusy);
+
+        (retry.Moved, retry.CopiesScrubbed, retry.LabelTextsScrubbed, retry.Skipped).Should().Be((1, 0, 0, 0),
+            "tutulan hedefin kopyası taşındı; boşaltması bağlanırken sayılmıştı");
+        retry.HeldBusy.Should().BeEmpty("tutulan hedef kalmadı");
+        Exists(wrong).Should().BeFalse("kira bitti: kopya silinmiş R'ye taşındı");
+        PendingOf(wrong).Should().BeNull();
+        Refs(real).Should().Be(4);
+        Text(real, "Phone").Should().BeNull("silinmiş asıl kayda kişisel veri taşınmaz");
+        (Exists(strandedCopy), PendingOf(strandedCopy)).Should().Be((true, strandedTarget),
+            "yalnız tutulan hedef yeniden denendi: arada takılan satır bakımın taramasına kalır");
+    }
+
+    /// <summary>
+    /// Bütün dal düzeltmesi W9D madde 20 (W8D inceleme K2; R4-2 bütün yollarda): yerel bakımın hedef senaryosu — eski sürüm R'yi
+    /// bekleyen satırı uygulamadan açtı ve silmeyi yalnız ad ve anahtarla uyguladı, karar emekli kopyaya ulaşmadı. Hedef yerelde
+    /// silinmiş, kaynak silinmemiş; kaynak gönderilmemiş ya da ödeme akışında. Kaynak tutma kararından ÖNCE silme kuralıyla boşalır
+    /// (kişisel alanlar, ayar açıkken etiket metni; <c>PurgedAt</c> hedefinki) ve sayılır. Böylece silinmiş sayılır: ödeme akışındaysa
+    /// Bump'sız tutulur (yeniden gönderime konmaz), değilse filigrana bakılmadan taşınır. Gönderilecek yükte kaynağın kişisel verisi yok.
+    /// </summary>
+    [Theory]
+    [InlineData("gonderilmemis")]
+    [InlineData("mesgul")]
+    public async Task Yerel_bakimda_silinmis_hedefin_silinmemis_kaynagi_tutma_kararindan_once_bosalir_gonderilmez(string mode)
+    {
+        var wrong = Local(WrongName);
+        Personal(wrong);
+        SeedRefs(wrong);
+        ScrubOrderTextOn();
+        var (phone, fullName) = (Text(wrong, "Phone"), Text(wrong, "FullName"));
+        var real = NewId();
+        _sync.ApplyFeedRedirect(wrong, real, Pushed, Now).Should().Be(FeedApplyResult.Ignored, "ön koşul: R yerelde yok, T bekler");
+        Local(RealName, real);
+        const long purgedAt = Now - 60;
+        _customers.RecordPurge(Platform, RealName, purgedAt);
+        Stamp(real, "PurgedAt").Should().Be(purgedAt, "ön koşul: R yerelde silinmiş");
+        Stamp(wrong, "PurgedAt").Should().BeNull("ön koşul: karar emekli kopyaya ulaşmadı");
+        var before = Seq(wrong);
+        using var lease = mode == "mesgul" ? await _busy.EnterAsync(wrong) : null;
+
+        var result = _sync.ApplyStrandedPending(mode == "gonderilmemis" ? before - 1 : Pushed, Now);
+
+        (result.CopiesScrubbed, result.LabelTextsScrubbed).Should().Be((1, 1),
+            "kaynak ve etiketinin metni tutma kararından önce silme kuralıyla boşaldı, bir kez sayıldı");
+        _sync.GetForPush(0, 1000).Should().NotContain(r => r.Fields.Phone == phone || r.Fields.FullName == fullName,
+            "gönderilecek yükte kaynağın kişisel verisi yok");
+        Count("SELECT COUNT(*) FROM Customer WHERE Phone = @phone", new { phone }).Should().Be(0);
+        if (lease is null)
+        {
+            result.Moved.Should().Be(1, "silinmiş sayılan kaynak filigrana bakılmadan taşınır");
+            result.HeldBusy.Should().BeEmpty();
+            Exists(wrong).Should().BeFalse();
+            PendingCount().Should().Be(0);
+            Refs(real).Should().Be(4);
+            Count("SELECT COUNT(*) FROM Label WHERE CustomerId = @real AND MessageText = ''", new { real }).Should().Be(1);
+            return;
+        }
+        result.Moved.Should().Be(0, "ödeme akışındaki kaynak taşınmaz");
+        result.HeldBusy.Should().Equal(new[] { real }, "kira bitince hedef yeniden denenir");
+        Stamp(wrong, "PurgedAt").Should().Be(purgedAt, "PurgedAt olarak R'ninki yazılır");
+        foreach (var column in new[] { "FullName", "Phone", "Email", "Tckn", "Address" })
+            Text(wrong, column).Should().BeNull($"{column}: kaynağın kişisel alanı silme kuralıyla boşalır");
+        Text(wrong, "DisplayName").Should().Be("[Silindi]");
+        Count("SELECT COUNT(*) FROM Label WHERE CustomerId = @wrong AND MessageText = ''", new { wrong }).Should().Be(1,
+            "ayar açıkken kaynağın etiket metni de");
+        Seq(wrong).Should().Be(before, "silinmiş kaynak Bump'sız tutulur: yeniden gönderime konmaz");
+        PendingOf(wrong).Should().Be(real, "kira bitince taşınır");
+    }
+
+    /// <summary>
+    /// Bütün dal düzeltmesi W9D madde 22(b) (W8D inceleme K5 b): yerel bakımın hedefi yerelde (eski sürüm R'yi bekleyen satırı
+    /// uygulamadan açtı); kaynak gönderilmemiş (filigranın üstünde) ya da ödeme akışında. Kaynak taşınmaz, satırı bekler ve yeniden
+    /// gönderime konur (SyncSeq artar); sonraki gönderim kaynağı götürür, yanıtı hedefi yerelde bulur ve taşır.
+    /// </summary>
+    [Theory]
+    [InlineData("gonderilmemis")]
+    [InlineData("mesgul")]
+    public async Task Yerel_bakim_gonderilmemis_ya_da_odeme_akisindaki_kaynagi_tutar_yeniden_gonderime_koyar_yanit_tasir(string mode)
+    {
+        var (wrong, real, _) = PendingCopy();
+        Local(RealName, real);
+        var before = Seq(wrong);
+        var lease = mode == "mesgul" ? await _busy.EnterAsync(wrong) : null;
+
+        var result = _sync.ApplyStrandedPending(mode == "gonderilmemis" ? before - 1 : Pushed, Now);
+
+        result.Moved.Should().Be(0, "kaynak tutulur");
+        result.HeldBusy.Should().Equal(mode == "mesgul" ? new[] { real } : Array.Empty<string>(),
+            "yalnız ödeme akışı yüzünden tutulan hedef sonraki turlarda yeniden denenir");
+        Exists(wrong).Should().BeTrue();
+        PendingOf(wrong).Should().Be(real, "satır bekler");
+        Seq(wrong).Should().BeGreaterThan(before, "tutulan kaynak yeniden gönderime konur");
+        lease?.Dispose();
+        var next = _sync.GetForPush(before, 100);
+        next.Should().Contain(r => r.Id == wrong, "sonraki gönderim kaynağı götürür");
+        _sync.RekeyToLocal(wrong, real, next.Max(r => r.SyncSeq), Now).Should().Be(RekeyResult.Rekeyed,
+            "yanıt hedefi yerelde bulur ve taşır");
+        Exists(wrong).Should().BeFalse();
+        Refs(real).Should().Be(4);
+        PendingCount().Should().Be(0);
     }
 
     /// <summary>
@@ -1483,10 +1617,10 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
 
     private static string NewId() => Guid.NewGuid().ToString("N");
 
-    /// <summary>Yerel bir müşteri satırı (asıl kayıt), verilen adla.</summary>
-    private string Local(string username)
+    /// <summary>Yerel bir müşteri satırı (asıl kayıt), verilen adla (ve verildiyse o Id'yle).</summary>
+    private string Local(string username, string? id = null)
     {
-        var id = NewId();
+        id ??= NewId();
         _customers.Insert(new Customer(id, Platform, username, DisplayName: null, AvatarUrl: null,
             FirstSeenAt: 100, LastSeenAt: 200, IsBlacklisted: false, BlacklistReason: null, Notes: null,
             TotalLabelsPrinted: 0, TotalAmount: 0m, BlacklistedAt: null, Address: null, Phone: null));

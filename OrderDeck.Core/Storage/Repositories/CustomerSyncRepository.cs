@@ -34,7 +34,8 @@ public enum FeedApplyResult
     /// <summary>Geçici Id'li miras satırı yeni yerel Id'ye dönüştürüldü (U9).</summary>
     Converted,
     /// <summary>Yerel kopya gönderilmemiş ya da ödeme akışında — gönderimi yönlendirmeyi
-    /// döndürecek (U5, U13). Hedef yerelde silinmişse kopya aynı işlemde boşalır ve gönderilmez (W8D madde 32).</summary>
+    /// döndürecek (U5, U13). Hedef yerelde silinmişse kopya aynı işlemde boşalır ve gönderilmez (W8D madde 32); ödeme akışında
+    /// değilse aynı işlemde taşınır ve sonuç <see cref="Rekeyed"/> olur (W9D madde 19).</summary>
     Deferred,
     /// <summary>Yerel kimlik sahibi gönderilmemiş — akış bu öğede durur, gönderim koşar (U5).</summary>
     Stalled,
@@ -66,15 +67,32 @@ public enum RekeyResult
     Rekeyed,
     /// <summary>Kaynak ya da hedef ödeme akışında (U13): taşınmadı, kaynak aynı işlemde yeniden
     /// gönderime kondu — sonraki gönderimin yanıtı yönlendirmeyi yeniden getirir (S7). Hedef yerelde
-    /// silinmişse kopya aynı işlemde boşalır ve gönderilmez (W8D madde 32).</summary>
+    /// silinmişse kopya aynı işlemde boşalır ve gönderilmez (W8D madde 32). Silinmiş kopyayı yanıt taşıyamaz: taşımayı yerel bakım
+    /// yapar (<see cref="CustomerSyncRepository.ApplyStrandedPending"/>; kira o an sürüyorsa hedef sonraki turlarda yalnız kendisi
+    /// için yeniden denenir, W9D madde 19). Kalan takılma: bakım bu süreçte bittikten sonra bağlanan kopyanın birleşmesi bir sonraki
+    /// süreç açılışına kalır (kopya boş ve gönderilmez).</summary>
     Busy,
     /// <summary>Kaynak, gönderilen partinin okunmasından SONRA değişti (M-7): taşınmadı. Zaten
     /// gönderim imlecinin üstünde — sonraki gönderim yeni hâlini götürür, sunucu yönlendirmeyi
     /// yeniden söyler. Hedef yerelde olsun olmasın yönlendirme bekletildi ve kopyanın yerel kimliği
     /// emekliye ayrıldı (göç 055, madde 73; W7I inceleme S1); hedef yerelde kopyanın kendisine
-    /// çözülüyorsa yazım yok. Hedef yerelde silinmişse kopya aynı işlemde boşalır ve gönderilmez (W8D madde 32).</summary>
+    /// çözülüyorsa yazım yok. Hedef yerelde silinmişse kopya aynı işlemde boşalır ve gönderilmez (W8D madde 32); ödeme akışında
+    /// değilse aynı işlemde taşınır ve sonuç <see cref="Rekeyed"/> olur (W9D madde 19).</summary>
     Deferred,
 }
+
+/// <summary><see cref="CustomerSyncRepository.ApplyStrandedPending"/>'ın sonucu (göç 055; bütün dal düzeltmesi W8D madde 31, W9D madde
+/// 19–21).</summary>
+/// <param name="Moved">Taşınan kopya sayısı.</param>
+/// <param name="CopiesScrubbed">Silinmiş hedefin silinmemiş kopyası: tutma kararından önce silme kuralıyla boşalan (W9D madde 20) ya
+/// da taşınırken kişisel verisi düşen (W8D madde 34) kopya sayısı.</param>
+/// <param name="LabelTextsScrubbed">Aynı boşaltmalarda metni boşalan etiket sayısı (ayar kapalıyken 0).</param>
+/// <param name="HeldBusy">Kaynağı ödeme akışında (U13) kaldığı için tutulan hedefler, güncel Id'leriyle: çağıran sonraki turlarda
+/// yalnız onları yeniden dener (W9D madde 19).</param>
+/// <param name="Skipped">Uygulaması fırlatıp geri alınan ve atlanan hedef sayısı (W9D madde 21).</param>
+/// <param name="FirstError">Atlanan hedeflerin ilk hatası (yığın izi için); atlanan yoksa null.</param>
+public sealed record StrandedPendingResult(
+    int Moved, int CopiesScrubbed, int LabelTextsScrubbed, IReadOnlyList<string> HeldBusy, int Skipped, Exception? FirstError);
 
 /// <summary>
 /// Çoklu bilgisayar senkronunun müşteri tarafı (Bölüm C). CustomerRepository ekran ve
@@ -202,8 +220,9 @@ public sealed class CustomerSyncRepository
             if (holders.Count == 0)
             {
                 InsertFromServer(conn, tx, c, firstSeenAt: nowUnix, lastSeenAt: nowUnix);
-                // Boşaltma sayıları atılır: asıl kayıt ancak eklenirken mezar taşıyla boşaldıysa (silinmiş kimlik dirilmez) taşıma
-                // kopyanın kişisel verisini düşürür ve metin boşaltır; bu yolun sayımı yok (W7I inceleme S2, "gerekirse": dar durum).
+                // Boşaltma sayıları atılır: asıl kayıt ancak eklenirken mezar taşıyla boşaldıysa (silinmiş kimlik dirilmez) bekleyen
+                // kopya tutma kararından önce silme kuralıyla boşalır (W9D madde 20), taşıma da kişisel veriyi düşürür; bu yolun sayımı
+                // yok (W7I inceleme S2, "gerekirse": dar durum).
                 var moved = ApplyPending(conn, tx, c.Id, isBusy, pushWatermark, nowUnix, out _, out _, out _);
                 scope.Commit();
                 return moved > 0 ? FeedApplyResult.Rekeyed : FeedApplyResult.Inserted;
@@ -286,7 +305,9 @@ public sealed class CustomerSyncRepository
     /// <list type="bullet">
     /// <item>Yerel kopya gönderilmemişse ertelenir (gönderimi yönlendirmeyi zaten döndürür — S7); hedef yerelde
     /// olsun olmasın bekletilir: gönderimin yanıtı hedefi bulamazsa (<see cref="RekeyResult.TargetMissing"/>)
-    /// karar kaybolmasın, bulursa taşır.</item>
+    /// karar kaybolmasın, bulursa taşır. Hedef yerelde silinmişse kopya boşalır ve ertelemenin gerekçesi kalkar (silinmiş kopya
+    /// gönderilmez, C6: yanıt gelmez): boşalan kopya aynı işlemde taşınır, ödeme akışında değilse (<see cref="FeedApplyResult.Rekeyed"/>,
+    /// W9D madde 19).</item>
     /// <item>Hedef yerelde yoksa bekletilir ve akış durmaz. Asıl kayıt sunucu Id'siyle yerelde açılınca (akıştan
     /// ekleme, kimlik sahibi taşıma, silinmiş asıl kaydın açılması) bekleyen yönlendirme aynı işlemde olağan yolla
     /// uygulanır (<see cref="ApplyPending"/>); kopya o an da gönderilmemiş ya da ödeme akışındaysa satır kalır ve
@@ -348,7 +369,19 @@ public sealed class CustomerSyncRepository
                 if (to is null || to.Id != from.Id)
                 {
                     scrubbed = UpsertPending(conn, tx, from, targetId, nowUnix);
+                    // W9D madde 19 (W8D inceleme K1): hedef yerelde silinmişse kopya az önce boşaldı; ertelemenin gerekçesi (gönderimi
+                    // yönlendirmeyi getirir, S7) kalmadı: silinmiş kopya gönderilmez (C6). Silinmiş kaynak filigrana bakılmadan aynı işlemde
+                    // taşınır; ödeme akışındaysa bekler.
+                    var moved = 0;
+                    if (to is { PurgedAt: not null })
+                    {
+                        moved = ApplyPending(conn, tx, to.Id, isBusy, pushWatermark, nowUnix, out _, out var movedRows,
+                            out var movedLabels);
+                        scrubbed.Rows += movedRows;
+                        scrubbed.Labels += movedLabels;
+                    }
                     scope.Commit();
+                    if (moved > 0) return FeedApplyResult.Rekeyed;
                 }
                 return FeedApplyResult.Deferred;
             }
@@ -403,8 +436,9 @@ public sealed class CustomerSyncRepository
     /// <para>Hedef yerelde ama kopya taşınamıyorsa (<see cref="RekeyResult.Busy"/>, <see cref="RekeyResult.Deferred"/>)
     /// yönlendirme aynı işlemde bekletilir (göç 055): asıl kaydın sonraki yanıttan önce inen silme kararı kopyayı
     /// bekleyen satırından bulur; kopyanın yerel kimliği emekliye ayrılır (<see cref="UpsertPending"/>, madde 30). Hedef yerelde
-    /// zaten silinmişse kopya aynı işlemde silme kuralıyla boşalır ve gönderilmez (W8D madde 32). Taşıyan yol satırı siler
-    /// (<see cref="RekeyCore"/>).</para>
+    /// zaten silinmişse kopya aynı işlemde silme kuralıyla boşalır ve gönderilmez (W8D madde 32); partiden sonra değişmiş (ödeme
+    /// akışında olmayan) kopya boşalınca ertelemenin gerekçesi kalkar, aynı işlemde taşınır: sonuç <see cref="RekeyResult.Rekeyed"/>
+    /// (W9D madde 19). Taşıyan yol satırı siler (<see cref="RekeyCore"/>).</para>
     /// </summary>
     /// <param name="pushedThroughSeq">Yanıtı gelen gönderim partisinin en büyük SyncSeq'i (M-7).
     /// Kaynağın SyncSeq'i bundan büyükse satır parti okunduktan SONRA değişti — yeni hâli sunucuya
@@ -442,7 +476,19 @@ public sealed class CustomerSyncRepository
                 if (to is null || to.Id != from.Id)
                 {
                     scrubbed = UpsertPending(conn, tx, from, toId, nowUnix);
+                    // W9D madde 19 (W8D inceleme K1): hedef yerelde silinmişse kopya az önce boşaldı; ertelemenin gerekçesi (M-7: yeni hâli
+                    // gitmeden taşınırsa birimleri kaybolurdu) kalmadı: silinmiş kopya gönderilmez (C6), silinmiş hedefe birim yazılmaz.
+                    // Silinmiş kaynak filigrana bakılmadan aynı işlemde taşınır; ödeme akışındaysa bekler.
+                    var moved = 0;
+                    if (to is { PurgedAt: not null })
+                    {
+                        moved = ApplyPending(conn, tx, to.Id, isBusy, pushedThroughSeq, nowUnix, out _, out var movedRows,
+                            out var movedLabels);
+                        scrubbed.Rows += movedRows;
+                        scrubbed.Labels += movedLabels;
+                    }
                     scope.Commit();
+                    if (moved > 0) return RekeyResult.Rekeyed;
                 }
                 return RekeyResult.Deferred;
             }
@@ -569,45 +615,94 @@ public sealed class CustomerSyncRepository
     /// <summary>
     /// Göç 055, bütün dal düzeltmesi W8D madde 31 (w8 inceleme R4-1; T19W kaygı 2 (iii)): hedefi yerelde çözülen (U12) bekleyen
     /// yönlendirmeleri uygular (<see cref="ApplyPending"/>, asıl kaydı açan yollarla aynı kural). Asıl kaydı yerelde açan her yol
-    /// bekleyenleri aynı işlemde uygular, tuttuğu kaynağı yeniden gönderime koyar ve taşımayı yanıt yapar. Kalan takılmalar: silinmiş
-    /// kaynak gönderilmez (C6) — ör. yerelde silinmiş hedefe ödeme akışındayken bağlanıp boşalan kopya (madde 32) kira bitince
-    /// kendiliğinden taşınmaz; önceki sürüme dönüşte o sürüm hedefi bekleyen satırı uygulamadan açmış olabilir. Akış servisi süreç
-    /// başına bir kez, kalmış kilit satırı temizliğinden sonra çağırır; kendi bağlantısını açar, hiçbir kapsamın içinden çağrılmaz.
-    /// Silinmiş hedefe taşıma kopyanın kişisel verisini düşürür (<see cref="RekeyCore"/>).
+    /// bekleyenleri aynı işlemde uygular, tuttuğu kaynağı yeniden gönderime koyar ve taşımayı yanıt yapar; yerelde silinmiş hedefe
+    /// ertelenip boşalan kopyayı ödeme akışında değilse aynı işlemde taşır (W9D madde 19). Akış servisi süreç başına bir kez, kalmış
+    /// kilit satırı temizliğinden sonra çağırır; kendi bağlantısını açar, hiçbir kapsamın içinden çağrılmaz. Silinmiş hedefin silinmemiş
+    /// kaynağı tutulmadan ya da taşınmadan önce silme kuralıyla boşalır (<see cref="ApplyPending"/>, W9D madde 20).
+    /// <para><b>Ödeme akışı (W9D madde 19, W8D inceleme K1).</b> Kaynağı ödeme akışında kalan hedefler sonuçta döner
+    /// (<see cref="StrandedPendingResult.HeldBusy"/>): çağıran sonraki turlarda yalnız onları yeniden dener
+    /// (<paramref name="heldTargets"/>; aday taraması yinelenmez) ve süreç başına bakımı tutulan hedef kalmayınca bitmiş sayar.
+    /// Silinmiş kaynak gönderilmez (C6), taşımayı yanıt yapamaz: yerelde silinmiş hedefe ödeme akışındayken bağlanıp boşalan kopyayı
+    /// (W8D madde 32) kira bitince bu adım taşır. Kalan takılmalar (veri sızmaz, yalnız birleşme gecikir): bakım bu süreçte bittikten
+    /// sonra ödeme akışındayken bağlanıp boşalan kopya ve uygulanamayıp atlanan hedef bir sonraki süreç açılışındaki bakıma kalır;
+    /// önceki sürüme dönüşte o sürüm hedefi bekleyen satırı uygulamadan açmış olabilir (bu adım onu toparlar).</para>
+    /// <para><b>Hedef başına yalıtım (W9D madde 21, W8D inceleme K3).</b> Her hedef kendi SAVEPOINT'inde uygulanır: uygulaması
+    /// fırlatan hedef (ör. etiket metni boşaltmasının okuduğu bozuk bir belirsiz gönderim kaydı) geri alınır ve atlanır, öbürleri
+    /// uygulanır; atlanan sayısı ve ilk hata sonuçta döner. SQLite işlemi kendiliğinden geri aldıysa (ör. disk dolu, G/Ç) SAVEPOINT'e
+    /// dönülemez: adım bütünüyle fırlatır, çağıran sonraki turda yeniden dener.</para>
     /// <para>Adaylar kilitsiz okunur: bekleyen tablo lisansa katılan bilgisayarda binlerce satır olabilir ve hedefleri çoğunlukla
     /// yerelde değildir (asıl kayıt akışla gelince uygulanır); okuma yazma kilidini tutmaz. Uygulama tek işlemde ve kilit altında;
-    /// <see cref="ApplyPending"/> her satırı yeniden okur, arada taşınan hedefe çözülmeyen satır kendiliğinden atlanır.</para>
+    /// her hedef yeniden çözülür (tutulan hedef arada taşınmış olabilir), <see cref="ApplyPending"/> her satırı yeniden okur, arada
+    /// taşınan hedefe çözülmeyen satır kendiliğinden atlanır.</para>
     /// </summary>
     /// <param name="pushWatermark">Gönderim filigranı: gönderilmiş ya da silinmiş kaynak taşınır; gönderilmemiş ya da ödeme
-    /// akışındaki kaynak tutulur ve yeniden gönderime konur (yanıtı taşır).</param>
-    /// <param name="copiesScrubbed">Silinmiş hedefe taşınan silinmemiş kopya sayısı: kişisel verisi düştü (W8D madde 34).</param>
-    /// <param name="labelTextsScrubbed">Aynı taşımalarda metni boşalan etiket sayısı (ayar kapalıyken 0).</param>
-    /// <returns>Taşınan kopya sayısı.</returns>
-    public int ApplyStrandedPending(long pushWatermark, long nowUnix, out int copiesScrubbed, out int labelTextsScrubbed)
+    /// akışındaki silinmemiş kaynak tutulur ve yeniden gönderime konur (yanıtı taşır); ödeme akışındaki silinmiş kaynak Bump'sız
+    /// tutulur.</param>
+    /// <param name="heldTargets">Önceki bakımın tuttuğu hedefler (<see cref="StrandedPendingResult.HeldBusy"/>): yalnız bunlar
+    /// uygulanır. Null: bütün adaylar taranır.</param>
+    public StrandedPendingResult ApplyStrandedPending(long pushWatermark, long nowUnix, IReadOnlyCollection<string>? heldTargets = null)
     {
         var targets = new SortedSet<string>(StringComparer.Ordinal);
-        using (var conn = _factory.Open())
-            foreach (var toId in conn.Query<string>("SELECT DISTINCT ToId FROM CustomerPendingRedirect").ToList())
-                if (conn.ExecuteScalar<string?>($"SELECT Id FROM Customer WHERE Id = {CustomerIdSql.Resolve("@id")}",
-                        new { id = toId }) is { } local)
-                    targets.Add(local);
-        var counts = (Rows: 0, Labels: 0);
-        var moved = targets.Count == 0 ? 0 : Locked(isBusy =>
+        if (heldTargets is not null)
+            targets.UnionWith(heldTargets);
+        else
+            using (var conn = _factory.Open())
+                foreach (var toId in conn.Query<string>("SELECT DISTINCT ToId FROM CustomerPendingRedirect").ToList())
+                    if (conn.ExecuteScalar<string?>($"SELECT Id FROM Customer WHERE Id = {CustomerIdSql.Resolve("@id")}",
+                            new { id = toId }) is { } local)
+                        targets.Add(local);
+        if (targets.Count == 0) return new StrandedPendingResult(0, 0, 0, [], 0, null);
+        return Locked(isBusy =>
         {
             using var scope = SyncApplyScope.Begin(_factory);
-            var total = 0;
-            foreach (var target in targets)
+            var conn = scope.Connection;
+            var tx = scope.Transaction;
+            int moved = 0, copies = 0, labels = 0, skipped = 0;
+            var held = new List<string>();
+            var applied = new HashSet<string>(StringComparer.Ordinal);
+            Exception? firstError = null;
+            foreach (var id in targets)
             {
-                total += ApplyPending(scope.Connection, scope.Transaction, target, isBusy, pushWatermark, nowUnix,
-                    out _, out var rows, out var labels);
-                counts.Rows += rows;
-                counts.Labels += labels;
+                if (ReadResolved(conn, tx, id) is not { } target || !applied.Add(target.Id)) continue;
+                conn.Execute("SAVEPOINT " + StrandedTargetSavepoint, transaction: tx);
+                try
+                {
+                    var n = ApplyPending(conn, tx, target.Id, isBusy, pushWatermark, nowUnix, out var busy, out var rows,
+                        out var texts);
+                    conn.Execute("RELEASE " + StrandedTargetSavepoint, transaction: tx);
+                    (moved, copies, labels) = (moved + n, copies + rows, labels + texts);
+                    if (busy) held.Add(target.Id);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    if (!RolledBackToSavepoint(conn, tx, StrandedTargetSavepoint)) throw;
+                    skipped++;
+                    firstError ??= ex;
+                }
             }
             scope.Commit();
-            return total;
+            return new StrandedPendingResult(moved, copies, labels, held, skipped, firstError);
         });
-        (copiesScrubbed, labelTextsScrubbed) = counts;
-        return moved;
+    }
+
+    /// <summary><see cref="ApplyStrandedPending"/>'ın hedef başına SAVEPOINT'i (W9D madde 21). Sabit ad: her hedefte açılır ve
+    /// bırakılır, iç içe girmez.</summary>
+    private const string StrandedTargetSavepoint = "stranded_target";
+
+    /// <summary>SAVEPOINT'e geri döner ve onu bırakır: yalnız o hedefin yazımları geri alınır, işlem sürer. SQLite işlemi
+    /// kendiliğinden geri aldıysa (SAVEPOINT yok) false: çağıran asıl hatayı yeniden fırlatır.</summary>
+    private static bool RolledBackToSavepoint(IDbConnection conn, IDbTransaction tx, string savepoint)
+    {
+        try
+        {
+            conn.Execute("ROLLBACK TO " + savepoint, transaction: tx);
+            conn.Execute("RELEASE " + savepoint, transaction: tx);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return false;
+        }
     }
 
     /// <summary>U8: anahtarlı açık miras ödeme işinin ölçütü (<c>PaymentJob</c> üzerinde WHERE
@@ -692,7 +787,8 @@ public sealed class CustomerSyncRepository
     /// kaydının silinmesi. Taslak sunucuda silinmiş diyorsa (<paramref name="purgedAt"/>) satır aynı işlemde boşaltılır
     /// (<see cref="CustomerRepository.ScrubAsPurgedSql"/>). Taslağı bekleyen yönlendirmeler (göç 055) aynı işlemde ele
     /// alınır (<see cref="ApplyPending"/>); bu yol gönderim filigranını bilmez: silinmemiş kopya taşınmaz, yeniden
-    /// gönderime konur — gönderimin yanıtı yönlendirmeyi getirir ve taşır (S7). Silinmiş kopya hemen taşınır.</item>
+    /// gönderime konur — gönderimin yanıtı yönlendirmeyi getirir ve taşır (S7). Silinmiş kopya hemen taşınır; taslak silinmişse
+    /// silinmemiş kopya önce silme kuralıyla boşalır, sonra o da hemen taşınır (W9D madde 20).</item>
     /// </list>
     /// Taslak yalnız kimlik ve takma ad taşır; kişisel alan yazılmaz.
     /// </summary>
@@ -772,6 +868,12 @@ public sealed class CustomerSyncRepository
     /// <item>Silinmiş (PurgedAt) kaynak hiç gönderilmez (C6): filigrana bakılmadan taşınır; meşgulse satır kalır ve
     /// <paramref name="heldBusy"/> bunu söyler — taşımayı gönderimin yanıtı yapamayacağı için çağıran
     /// (<see cref="ApplyPurgedCanonical"/>) öğeyi sonraki tura bırakır.</item>
+    /// <item>Hedef silinmişse (bütün dal düzeltmesi W9D madde 20, W8D inceleme K2; R4-2 bütün yollarda): hedefin silinmişliği bir kez
+    /// okunur, silinmemiş kaynak tutma kararından ÖNCE silme kuralıyla boşalır (<see cref="CustomerRepository.ScrubPendingCopiesOf"/>:
+    /// hedefin bekleyen kopyaları zinciriyle; kişisel alanlar, ayar açıkken etiket metni, <c>PurgedAt</c> hedefinki) ve sayılır.
+    /// Tutulsaydı silinmiş kişinin kopyası kişisel verisiyle yeniden gönderilirdi: yerel bakımın hedefi, asıl kaydın eklenirken
+    /// mezar taşıyla boşalması (<see cref="ApplyServerCustomer"/>), satış akışının silinmiş taslağı (<see cref="EnsureSalesDraft"/>).
+    /// Kaynak böylece silinmiş sayılır: meşgul değilse filigrana bakılmadan taşınır, meşgulse Bump'sız tutulur.</item>
     /// </list>
     /// <para><b>Kalan dar durumlar (T19W kaygı 2, bütün dal düzeltmesi madde 33, 73).</b> (iii)'ün eski sürüme dönüş kolu ve sonuncusu
     /// dışında hepsi KVKK açısından güvenlidir: kopyanın kişisel verisi silme kuralıyla boşalır ya da asıl kaydın kişisinde kalır,
@@ -803,10 +905,10 @@ public sealed class CustomerSyncRepository
     /// </list>
     /// </summary>
     /// <param name="heldBusy">Bir kaynak ödeme akışı yüzünden (U13) taşınamadı.</param>
-    /// <param name="copiesScrubbed">Hedef silinmişse taşınan silinmemiş kaynak sayısı: kişisel verisi düştü (<see cref="RekeyCore"/>,
-    /// W8D madde 34).</param>
-    /// <param name="labelTextsScrubbed">Hedef silinmişse taşımalarda metni boşalan etiket sayısı (<see cref="RekeyCore"/>, W7I
-    /// inceleme S2, K4).</param>
+    /// <param name="copiesScrubbed">Hedef silinmişse silme kuralıyla boşalan (tutma kararından önce, W9D madde 20) ya da taşınırken
+    /// kişisel verisi düşen (<see cref="RekeyCore"/>, W8D madde 34) silinmemiş kaynak sayısı; aynı kaynak bir kez sayılır.</param>
+    /// <param name="labelTextsScrubbed">Hedef silinmişse aynı boşaltmalarda ve taşımalarda metni boşalan etiket sayısı
+    /// (<see cref="RekeyCore"/>, W7I inceleme S2, K4).</param>
     /// <returns>Taşınan kaynak sayısı.</returns>
     /// <remarks><b>Bekleyen tablo taranmaz (W7I inceleme K1):</b> her geçiş yalnız hedefi <paramref name="targetId"/>'ye
     /// çözülebilen satırları dizinle okur (<see cref="CustomerIdSql.PendingResolvingTo"/>), kesin eşleşmeyi ileri çözüm süzer: sonuç
@@ -821,6 +923,9 @@ public sealed class CustomerSyncRepository
         heldBusy = false;
         copiesScrubbed = 0;
         labelTextsScrubbed = 0;
+        // W9D madde 20 (W8D inceleme K2): hedefin silinmişliği bir kez okunur. Taşıma yine her kaynakta hedefin taze hâlini okur
+        // (RekeyCore, damga kuralı).
+        var targetPurgedAt = ReadById(conn, tx, targetId)?.PurgedAt;
         var held = new HashSet<string>(StringComparer.Ordinal);
         while (true)
         {
@@ -834,6 +939,15 @@ public sealed class CustomerSyncRepository
                 else due.Add(from);
             }
             if (due.Count == 0) return moved;
+            if (targetPurgedAt is { } purgedAt && due.Any(r => r.PurgedAt is null))
+            {
+                // W9D madde 20 (R4-2 bütün yollarda): silinmiş hedefin silinmemiş kaynağı tutma kararından ÖNCE silme kuralıyla boşalır
+                // (ScrubIfPurgedTarget'ın yerel hedef kuralı, zinciriyle); tutulsaydı kişisel verisiyle yeniden gönderilirdi.
+                var (scrubbedRows, scrubbedLabels) = CustomerRepository.ScrubPendingCopiesOf(conn, tx, targetId, purgedAt);
+                copiesScrubbed += scrubbedRows;
+                labelTextsScrubbed += scrubbedLabels;
+                due = due.Select(r => ReadById(conn, tx, r.Id)!).ToList();
+            }
 
             foreach (var from in due.OrderBy(r => r.SyncSeq).ThenBy(r => r.Id, StringComparer.Ordinal))
             {
@@ -919,8 +1033,11 @@ public sealed class CustomerSyncRepository
     /// değişmiş ya da ödeme akışında; <see cref="UpsertPending"/>): taşımayı gönderimin yanıtı ya da kiranın bitişi yapacaktı, o arada
     /// silinmiş kişinin verisi yerelde durur, meşgul dalında her gönderimle yeniden tele çıkardı. Bekleyenleri yerel hedefe yönelten
     /// zincir yönlendirmesi de gelir (<see cref="ApplyFeedRedirect(string, string, long, long, out int, out int)"/>): hemen ardından
-    /// taşınamayanlar da boş kalır. Boşalan kopya silinmiş sayılır, gönderilmez (C6); bekleyen satırı kalır, silinmiş kaynak filigrana
-    /// bakılmadan taşınır (<see cref="ApplyPending"/>; ör. süreç başına yerel bakım, <see cref="ApplyStrandedPending"/>). Hemen
+    /// taşınamayanlar da boş kalır. Boşalan kopya silinmiş sayılır, gönderilmez (C6); silinmiş kaynak filigrana bakılmadan taşınır
+    /// (<see cref="ApplyPending"/>). Meşgul olmayan ertelenen dallar (gönderilmemiş, partiden sonra değişmiş) onu boşalttıkları
+    /// işlemde taşır (W9D madde 19). Meşgul dalda bekleyen satırı kalır, taşımayı yerel bakım yapar (<see cref="ApplyStrandedPending"/>;
+    /// kira bakım anında sürüyorsa hedef sonraki turlarda yalnız kendisi için yeniden denenir). Kalan takılma: bakım bu süreçte
+    /// bittikten sonra meşgul dalda bağlanan kopyanın birleşmesi bir sonraki süreç açılışına kalır (kopya boş ve gönderilmez). Hemen
     /// taşınan kopya buraya gelmez: taşıma silinmiş asıl kayda kişisel veri taşımaz (<see cref="RekeyCore"/>).</para>
     /// </summary>
     /// <returns>Bu çağrıyla boşalan kopya sayısı (zaten silinmiş kopya sayılmaz) ve metni boşalan etiket sayısı; hiçbir şey
