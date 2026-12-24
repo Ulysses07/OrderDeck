@@ -90,7 +90,8 @@ public enum RekeyResult
 /// <param name="HeldBusy">Kaynağı ödeme akışında (U13) kaldığı için tutulan hedefler, güncel Id'leriyle: çağıran sonraki turlarda
 /// yalnız onları yeniden dener (W9D madde 19).</param>
 /// <param name="Skipped">Uygulaması fırlatıp geri alınan ve atlanan hedef sayısı (W9D madde 21).</param>
-/// <param name="FirstError">Atlanan hedeflerin ilk hatası (yığın izi için); atlanan yoksa null.</param>
+/// <param name="FirstError">Atlanan hedeflerin ilk hatası; atlanan yoksa null. Çağıran türünü her atlama uyarısına, yığın izini atlama
+/// serisinin ilk uyarısına yazar (W10D madde 8).</param>
 public sealed record StrandedPendingResult(
     int Moved, int CopiesScrubbed, int LabelTextsScrubbed, IReadOnlyList<string> HeldBusy, int Skipped, Exception? FirstError);
 
@@ -372,16 +373,19 @@ public sealed class CustomerSyncRepository
                     // W9D madde 19 (W8D inceleme K1): hedef yerelde silinmişse kopya az önce boşaldı; ertelemenin gerekçesi (gönderimi
                     // yönlendirmeyi getirir, S7) kalmadı: silinmiş kopya gönderilmez (C6). Silinmiş kaynak filigrana bakılmadan aynı işlemde
                     // taşınır; ödeme akışındaysa bekler.
-                    var moved = 0;
+                    var fromMoved = false;
                     if (to is { PurgedAt: not null })
                     {
-                        moved = ApplyPending(conn, tx, to.Id, isBusy, pushWatermark, nowUnix, out _, out var movedRows,
+                        ApplyPending(conn, tx, to.Id, isBusy, pushWatermark, nowUnix, out _, out var movedRows,
                             out var movedLabels);
                         scrubbed.Rows += movedRows;
                         scrubbed.Labels += movedLabels;
+                        // W10D madde 7 (W9D inceleme S2, K6): sonuç öğenin kendi kopyasına bağlı; aynı hedefi bekleyen başka bir kopyanın
+                        // taşınması tutulan kopyayı taşınmış saydırmaz.
+                        fromMoved = ReadById(conn, tx, from.Id) is null;
                     }
                     scope.Commit();
-                    if (moved > 0) return FeedApplyResult.Rekeyed;
+                    if (fromMoved) return FeedApplyResult.Rekeyed;
                 }
                 return FeedApplyResult.Deferred;
             }
@@ -479,16 +483,18 @@ public sealed class CustomerSyncRepository
                     // W9D madde 19 (W8D inceleme K1): hedef yerelde silinmişse kopya az önce boşaldı; ertelemenin gerekçesi (M-7: yeni hâli
                     // gitmeden taşınırsa birimleri kaybolurdu) kalmadı: silinmiş kopya gönderilmez (C6), silinmiş hedefe birim yazılmaz.
                     // Silinmiş kaynak filigrana bakılmadan aynı işlemde taşınır; ödeme akışındaysa bekler.
-                    var moved = 0;
+                    var fromMoved = false;
                     if (to is { PurgedAt: not null })
                     {
-                        moved = ApplyPending(conn, tx, to.Id, isBusy, pushedThroughSeq, nowUnix, out _, out var movedRows,
+                        ApplyPending(conn, tx, to.Id, isBusy, pushedThroughSeq, nowUnix, out _, out var movedRows,
                             out var movedLabels);
                         scrubbed.Rows += movedRows;
                         scrubbed.Labels += movedLabels;
+                        // W10D madde 7 (W9D inceleme S2, K6): sonuç öğenin kendi kopyasına bağlı (akıştaki ertelenen dalla aynı).
+                        fromMoved = ReadById(conn, tx, from.Id) is null;
                     }
                     scope.Commit();
-                    if (moved > 0) return RekeyResult.Rekeyed;
+                    if (fromMoved) return RekeyResult.Rekeyed;
                 }
                 return RekeyResult.Deferred;
             }
