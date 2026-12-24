@@ -169,6 +169,9 @@ public sealed class CaddyWriteGate : IAsyncDisposable
         if (result.ExitCode != 0) throw new InvalidOperationException($"İşaret komutu başarısız: {result.Stderr}");
     }
 
+    /// <summary>Konteynerdeki bir dosya (ör. <c>/var/log/caddy/web-access.log</c>); yoksa Testcontainers hata atar.</summary>
+    public async Task<string> ReadFileAsync(string path) => Encoding.UTF8.GetString(await _caddy.ReadFileAsync(path));
+
     /// <summary>Caddy üzerinden giden, <c>Host</c> başlığı lisans sunucusu olan istemci.</summary>
     public HttpClient CreateClient(string host = LicenseHost)
     {
