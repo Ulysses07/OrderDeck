@@ -191,6 +191,45 @@ public sealed class SalesCommandPanelEntryTests : IClassFixture<SalesCommandPane
     }
 
     /// <summary>
+    /// Kapının nedeni (kartın <c>offBroadcastReason</c>'ı): kapı kapalıyken açılış sırasında İLK tutmayan koşulun kodu,
+    /// açıkken null; <see cref="OffBroadcastGate.IsReadyAsync"/> aynı hükmü verir. Sıra: satış senkronu On değil
+    /// <c>sales-sync-off</c>; <c>OffBroadcast:MinClientVersion</c> boş ya da bozuk <c>desktop-version-pending</c> (damga da
+    /// boşken: alt sınır yazılmadan açılış yapılamaz, bugünkü prod hâli); damga boş <c>not-enabled-for-license</c>.
+    /// Lisans yoksa kapı kapalı kalır.
+    /// </summary>
+    [Fact]
+    public async Task KapiNedeni_IlkTutmayanKosul()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        using var scope = _factory.Services.CreateScope();
+        var db = Db(scope.ServiceProvider);
+
+        var cases = new (SalesSyncMode Mode, string? Min, bool Stamped, string? Reason)[]
+        {
+            (SalesSyncMode.Off, OffBroadcastMin, true, "sales-sync-off"),
+            (SalesSyncMode.Off, null, false, "sales-sync-off"),
+            (SalesSyncMode.On, null, false, "desktop-version-pending"),
+            (SalesSyncMode.On, "0.9.x", true, "desktop-version-pending"),
+            (SalesSyncMode.On, OffBroadcastMin, false, "not-enabled-for-license"),
+            (SalesSyncMode.On, OffBroadcastMin, true, null),
+        };
+        foreach (var (mode, min, stamped, reason) in cases)
+        {
+            var license = await kit.SecondLicenseAsync(mode);
+            if (stamped) await OpenOffBroadcastAsync(license);
+            var because = $"mod {mode}, alt sürüm '{min}', damga {(stamped ? "dolu" : "boş")}";
+
+            (await OffBroadcastGate.NotReadyReasonAsync(db, license.LicenseId, GateOptions(min), default))
+                .Should().Be(reason, because);
+            (await OffBroadcastGate.IsReadyAsync(db, license.LicenseId, GateOptions(min), default))
+                .Should().Be(reason is null, because);
+        }
+
+        (await OffBroadcastGate.NotReadyReasonAsync(db, Guid.NewGuid(), GateOptions(OffBroadcastMin), default))
+            .Should().NotBeNull("lisans yoksa kapı kapalı");
+    }
+
+    /// <summary>
     /// Masaüstünden (<c>POST sales/commands</c>) gelen <c>add-sale</c>, <c>User-Agent</c> sürümü
     /// <c>OffBroadcast:MinClientVersion</c>'ın altındaysa 409 <c>client-update-required</c> alır ve yazılmaz; o sürüm ve
     /// üstü geçer. <c>SalesSync:MinClientVersion</c> kapısı ve öbür türler değişmez: 0.9.11'in <c>cancel</c>'ı uygulanır,

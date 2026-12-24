@@ -18,17 +18,22 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 
 /// <summary>Müşteri kartının satış işlemleri okuması. Mod Off'ta <c>ModeOn=false</c> ve boş liste.</summary>
 /// <param name="ModeOn">Lisansın satış senkronu On: sunucu satırların yazıcısıdır.</param>
-/// <param name="OffBroadcastReady">"Ürün ekle" açık (<see cref="OffBroadcastGate"/>).</param>
+/// <param name="OffBroadcastReady">"Ürün ekle" açık (<see cref="OffBroadcastGate"/>). Nedeni okumayan eski panel için
+/// kalır.</param>
 /// <param name="Orders">İptal edilebilir satırlar, en yenisi önde; en çok <see cref="UnshippedCancellation.MaxOrders"/>.</param>
 /// <param name="LiveOrderCount">Canlı ya da devrediliyor yayındaki, aksi hâlde iptal edilebilir satır sayısı; bunlar
 /// listede değil, masaüstünden iptal edilir.</param>
 /// <param name="Truncated">Uygun satır <see cref="UnshippedCancellation.MaxOrders"/>'ı aşıyor; liste en yenileri.</param>
+/// <param name="OffBroadcastReason">"Ürün ekle" kapalıyken nedeni (<see cref="OffBroadcastGate.NotReadyReasonAsync"/>:
+/// <c>sales-sync-off</c>, <c>desktop-version-pending</c>, <c>not-enabled-for-license</c>); açıkken null. Eklemeli ve
+/// sonda: panel cümleyi bu koddan seçer, bilinmeyen kodu nötr cümleyle gösterir.</param>
 public sealed record SalesActionsDto(
     bool ModeOn,
     bool OffBroadcastReady,
     IReadOnlyList<CancellableOrderDto> Orders,
     int LiveOrderCount,
-    bool Truncated);
+    bool Truncated,
+    string? OffBroadcastReason);
 
 /// <summary>Kargoya çıkmamış, devredilmiş yayındaki satır. <c>Version</c> toplu iptalde aynen geri gönderilir.</summary>
 /// <param name="ShipmentStatus">Bağlı dosyanın durumu küçük harfle (<c>pending</c>, <c>held</c>,
@@ -153,8 +158,8 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
     /// <summary>
     /// Kişinin (asıl ve kopya kayıtları) iptal edilebilir BÜTÜN satırları (<see cref="UnshippedCancellation.IsEligible"/>;
     /// kartın son 20 siparişi yetmez), en yenisi önde, en çok <see cref="UnshippedCancellation.MaxOrders"/>; canlı ve
-    /// devrediliyor yayındakiler yalnız sayılır. "Ürün ekle" hazırlığı da buradan okunur. Sürümler iptalde geri
-    /// gönderildiği için yanıt önbelleğe alınmaz.
+    /// devrediliyor yayındakiler yalnız sayılır. "Ürün ekle" hazırlığı ve kapalıysa nedeni de buradan okunur. Sürümler
+    /// iptalde geri gönderildiği için yanıt önbelleğe alınmaz.
     /// </summary>
     [HttpGet("{customerId}/sales-actions")]
     [PanelAccess(PanelSection.Orders)]
@@ -176,9 +181,9 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
             .Select(l => l.SalesSyncMode)
             .SingleAsync(ct);
         if (mode != SalesSyncMode.On)
-            return Ok(new SalesActionsDto(false, false, [], 0, false));
+            return Ok(new SalesActionsDto(false, false, [], 0, false, OffBroadcastGate.SalesSyncOff));
 
-        var ready = await OffBroadcastGate.IsReadyAsync(_db, licenseId, _offBroadcast, ct);
+        var notReady = await OffBroadcastGate.NotReadyReasonAsync(_db, licenseId, _offBroadcast, ct);
 
         var copies = await _customerIds.CopiesOfAsync(licenseId, [canonicalId], ct);
         var person = copies.Prepend(canonicalId).Select(id => id.ToString("N")).ToList();
@@ -224,10 +229,11 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
 
         return Ok(new SalesActionsDto(
             ModeOn: true,
-            OffBroadcastReady: ready,
+            OffBroadcastReady: notReady is null,
             Orders: orders,
             LiveOrderCount: liveOrderCount,
-            Truncated: eligible.Count > UnshippedCancellation.MaxOrders));
+            Truncated: eligible.Count > UnshippedCancellation.MaxOrders,
+            OffBroadcastReason: notReady));
     }
 
     /// <summary>
