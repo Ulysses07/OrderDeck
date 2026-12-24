@@ -58,6 +58,8 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
 
     private sealed record ResetRequest(string Phone, string Code, string NewPassword);
 
+    private sealed record LoginRequest(string Phone, string Password);
+
     private sealed record OrderItem(Guid Id, string MessageText);
 
     private sealed record OrdersResponse(OrderItem[] Items, string? NextCursor);
@@ -252,6 +254,32 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
         (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0, "anahtarda aday var");
     }
 
+    /// <summary>Kaydın yolunda eşitlikte olağan aday kazanır (spec §9 #3, S5 kural 5): telefonu doğrulanmış, var olan Shopper
+    /// aynı telefon ve giriş sözcüğüyle ikinci bir lisansa eski yazımla kaydolur (kanıt kayıt anında vardır). O lisansta R ve
+    /// eski yazımın asıl kaydı X aynı telefonu, Shopper'ınkini taşır. İkisi de kanıtlanır; olağan adaylar yedekten önce
+    /// geldiği için bağ kayıtta X'e kurulur, R'nin siparişleri açılmaz, geçici satır açılmaz.</summary>
+    [Fact]
+    public async Task Dogrulanmis_shopperin_kaydinda_asil_kayit_ve_R_ayni_telefonu_tasiyorsa_olagan_kayit_kazanir()
+    {
+        var phone = TestPhone.NewE164();
+        var phrase = $"kayit-{Guid.NewGuid():N}";
+        var first = await SeedLicenseAsync();
+        var (client, shopperId) = await RegisterAsync(first.Code, phone, $"u{Guid.NewGuid():N}", phrase);
+        await VerifyPhoneAsync(client, phone);
+        var license = await SeedLicenseAsync();
+        await SeedFixedAsync(license, phone);
+        var otherId = await SeedCanonicalAsync(license.LicenseId, WrongUsername, phone);
+
+        var (_, again) = await RegisterAsync(license.Code, phone, WrongUsername, phrase);
+
+        again.Should().Be(shopperId, "ön koşul: kayıt var olan, doğrulanmış Shopper'ı yeniden kullandı");
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().Be(otherId,
+            "olağan eşleşme önce: takma ad yalnız yedektir");
+        // Siparişlerim yalnız bağlı satırın kendi siparişlerini okur (kopya zinciri ya da grup yok); X'in siparişi yok.
+        (await OrderTextsAsync(client, license.LicenseId)).Should().BeEmpty("R'nin siparişleri açılmaz");
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0, "anahtarda aday var");
+    }
+
     /// <summary>Katılmada önce olağan eşleşme, sonra takma ad yedeği (spec §9 #4, S5 kural 5): doğrulanmış telefonu R'yi
     /// kanıtlayan Shopper eski yazımla katılır, eski yazımla bir asıl kayıt (X) da var. X'in telefonu Shopper'ınkiyse olağan
     /// eşleşme kazanır: bağ X'e kurulur, R'nin siparişleri açılmaz. X telefonsuzsa takma ad yedeği bağı R'ye kurar,
@@ -272,6 +300,36 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
         (await LinkTargetAsync(shopperId, license.LicenseId)).Should().Be(otherHasPhone ? otherId : pair.RealId,
             "olağan eşleşme öbür kaydı kanıtlarsa o kazanır; kanıtlamazsa takma ad yedeği R'yi kanıtlar");
         var orders = await OrderTextsAsync(client, license.LicenseId);
+        if (otherHasPhone) orders.Should().BeEmpty("R'nin siparişleri açılmaz");
+        else orders.Should().ContainSingle().Which.Should().Be(pair.OrderText, "Siparişlerim R'den okunur");
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0);
+    }
+
+    /// <summary>Parola sıfırlamasında önce olağan eşleşme, sonra takma ad yedeği (spec §9 #5, S5 kural 5): telefonu R'yi
+    /// kanıtlayan Shopper eski yazımla kaydolur, eski yazımla canlı bir asıl kayıt (X) da var. Telefon kayıtta doğrulanmadığı
+    /// için bağ beklemede; Shopper OTP yerine parolasını SMS koduyla sıfırlar, sıfırlama telefonu doğrular ve bekleyen bağı
+    /// bağlar (ResetPassword → bekleyen bağlar). X'in telefonu Shopper'ınkiyse olağan eşleşme kazanır: bağ X'e kurulur, R'nin
+    /// siparişleri açılmaz. X telefonsuzsa takma ad yedeği bağı R'ye kurar, Siparişlerim R'nin siparişini gösterir. İkisinde
+    /// de geçici satır açılmaz. Sıfırlama eski erişim anahtarını geçersiz kıldığı için Siparişlerim yeniden girişle okunur.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Eski_yazimda_asil_kayit_varken_sifirlama_once_olagan_eslesmeyi_sonra_takma_adi_dener(bool otherHasPhone)
+    {
+        var phone = TestPhone.NewE164();
+        var license = await SeedLicenseAsync();
+        var pair = await SeedFixedAsync(license, phone);
+        var otherId = await SeedCanonicalAsync(license.LicenseId, WrongUsername, otherHasPhone ? phone : null);
+        var (_, shopperId) = await RegisterAsync(license.Code, phone, WrongUsername);
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().BeNull(
+            "ön koşul: kayıtta telefon doğrulanmadı, bağ beklemede");
+
+        var phrase = await ResetViaSmsAsync(phone);
+
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().Be(otherHasPhone ? otherId : pair.RealId,
+            "olağan eşleşme öbür kaydı kanıtlarsa o kazanır; kanıtlamazsa takma ad yedeği R'yi kanıtlar");
+        var orders = await OrderTextsAsync(await LoginAsync(phone, phrase), license.LicenseId);
         if (otherHasPhone) orders.Should().BeEmpty("R'nin siparişleri açılmaz");
         else orders.Should().ContainSingle().Which.Should().Be(pair.OrderText, "Siparişlerim R'den okunur");
         (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0);
@@ -671,16 +729,29 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
         await db.SaveChangesAsync();
     }
 
-    /// <summary>Parola sıfırlaması (SMS kodu, sonra yeni parola, üretilmiş): bekleyen bağları da bağlamayı dener.</summary>
-    private async Task ResetViaSmsAsync(string phone)
+    /// <summary>Parola sıfırlaması (SMS kodu, sonra yeni parola, üretilmiş): bekleyen bağları da bağlamayı dener. Yeni giriş
+    /// sözcüğünü döner: sıfırlama eski erişim anahtarlarını geçersiz kılar, sonraki okuma yeniden girişle yapılır.</summary>
+    private async Task<string> ResetViaSmsAsync(string phone)
     {
         using var anonymous = _factory.CreateClient();
         (await anonymous.PostAsJsonAsync("/api/v1/shopper/auth/forgot-password", new ForgotRequest(phone)))
             .StatusCode.Should().Be(HttpStatusCode.Accepted);
         var code = Regex.Match(_factory.Sms.Sent.Last(m => m.Phone == phone).Text, @"\d{6}").Value;
-        (await anonymous.PostAsJsonAsync("/api/v1/shopper/auth/reset-password",
-                new ResetRequest(phone, code, $"yeni-{Guid.NewGuid():N}")))
+        var phrase = $"yeni-{Guid.NewGuid():N}";
+        (await anonymous.PostAsJsonAsync("/api/v1/shopper/auth/reset-password", new ResetRequest(phone, code, phrase)))
             .StatusCode.Should().Be(HttpStatusCode.NoContent);
+        return phrase;
+    }
+
+    /// <summary>Giriş (telefon ve giriş sözcüğü); dönen istemci Shopper'ın yeni erişim anahtarını taşır.</summary>
+    private async Task<HttpClient> LoginAsync(string phone, string phrase)
+    {
+        var client = _factory.CreateClient();
+        var resp = await client.PostAsJsonAsync("/api/v1/shopper/auth/login", new LoginRequest(phone, phrase));
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        var auth = await resp.Content.ReadFromJsonAsync<AuthResponse>();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", auth!.AccessToken);
+        return client;
     }
 
     /// <summary>Siparişlerim: Shopper'ın o lisansta gördüğü siparişlerin metinleri.</summary>
