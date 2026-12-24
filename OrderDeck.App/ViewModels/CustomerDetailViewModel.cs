@@ -27,6 +27,8 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     private const string BankScopeChangedMessage = "Banka kapsamı değişti. Müşteri kartını yeniden açın.";
     private const string RecipientPaysChangedMessage =
         "Bağlı hesaplar veya alıcı ödemeli işareti değişti. İşaret görünüyorsa işlemi yeniden onaylayın.";
+    private const string InvoiceChangedMessage =
+        "Bağlı hesaplar veya fatura bilgisi değişti. Bilgi görünüyorsa işlemi yeniden onaylayın.";
 
     private readonly CustomerRepository _customers;
     private readonly LabelRepository _labels;
@@ -145,6 +147,23 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))] private string? _address;
     [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))] private string? _tckn;
 
+    /// <summary>Şirket adına fatura satırı (<see cref="InvoiceText.CardLine"/>; spec 2026-12-23 §8): kişinin silinmemiş
+    /// üyelerinden <see cref="InvoiceBlockRule.PickForPerson"/>, kart ve Dönem Raporu'nun tek kuralı. Silinmiş üye aday
+    /// değildir: boşaltılmış satırın kalan damgası kaldırma okunur, canlı satırlardaki bloğu gizlerdi. Blok yoksa ya da
+    /// kaldırılmışsa null, satır hiç yok ("Bireysel" yazılmaz). Salt okunur; masaüstünde tek düzenleme kaldırmadır
+    /// (<see cref="RemoveInvoiceCommand"/>).</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasContactInfo))]
+    [NotifyCanExecuteChangedFor(nameof(RemoveInvoiceCommand))]
+    private string? _invoiceLine;
+
+    /// <summary>"Şirket faturasını kaldır"ın satır içi sonucu; sorun yoksa null.</summary>
+    [ObservableProperty] private string? _invoiceMessage;
+
+    /// <summary>Gösterilen satırın dayanağı: kişinin canlı üyelerinin (Id, blok damgası) kümesi. Kaldırma bu kümeyle
+    /// onaylanır (<see cref="CustomerRepository.TryClearInvoiceForPerson"/>).</summary>
+    private IReadOnlyList<(string Id, long? InvoiceChangedAt)> _invoiceMembers = [];
+
     // Alan kaynağı (spec 2026-12-21 §6): değer açılan satırda boş olup kişinin başka (canlı) hesabından geldiyse
     // "(@hesap kaydından)", açılan satırdansa null. TCKN'nin kaynağı yok: başka hesaptan hiç gösterilmez (KVKK).
     [ObservableProperty] private string? _fullNameSource;
@@ -160,11 +179,11 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     [ObservableProperty] private string? _otherMemberBalances;
 
     /// <summary>Form üzerinden en az bir iletişim alanı toplandıysa true —
-    /// detay dialog'unda "İletişim" bölümünü göstermek için.</summary>
+    /// detay dialog'unda "İletişim" bölümünü göstermek için. Fatura satırı da sayılır.</summary>
     public bool HasContactInfo =>
         !string.IsNullOrWhiteSpace(Phone) || !string.IsNullOrWhiteSpace(Email) ||
         !string.IsNullOrWhiteSpace(Address) || !string.IsNullOrWhiteSpace(FullName) ||
-        !string.IsNullOrWhiteSpace(Tckn);
+        !string.IsNullOrWhiteSpace(Tckn) || !string.IsNullOrWhiteSpace(InvoiceLine);
 
     /// <summary>Header for the labels section. Reflects whether we're scoped to
     /// the active stream session (most common path) or the full lifetime
@@ -278,6 +297,8 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
         RecipientPaysMessage = null;
         ShowPerson(card);
+        InvoiceMessage = null;
+        ShowInvoice(card);
         RefreshOffBroadcastSaleAvailability();
 
         if (!CheckBankScope()) return false;
@@ -313,6 +334,18 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         foreach (var identity in identities) Identities.Add(identity);
     }
 
+    /// <summary>Fatura satırı kişi düzeyinde (<see cref="InvoiceLine"/>): adaylar kişinin silinmemiş üyeleri
+    /// (<c>card.Person.Members[].Purged</c>). Gösterilen kümeyi de tutar (kaldırma onayı bununla doğrulanır).</summary>
+    private void ShowInvoice((PaymentPerson Person, IReadOnlyList<Customer> Members) card)
+    {
+        var purged = card.Person.Members.Where(m => m.Purged).Select(m => m.Id).ToHashSet(StringComparer.Ordinal);
+        var live = card.Members.Where(m => !purged.Contains(m.Id)).ToList();
+        _invoiceMembers = live.Select(m => (m.Id, m.InvoiceChangedAt)).ToList();
+        var block = InvoiceBlockRule.PickForPerson(
+            live.Select(m => new InvoiceBlockCandidate(m.Id, m.GroupId, m.Invoice, m.InvoiceChangedAt)));
+        InvoiceLine = block is null ? null : InvoiceText.CardLine(block);
+    }
+
     /// <summary>İletişim alanı ve kaynağı (<see cref="PersonFieldRule"/>): başka hesaptan geldiyse "(@hesap kaydından)".</summary>
     private static (string? Value, string? Source) ContactField(
         (PaymentPerson Person, IReadOnlyList<Customer> Members) card, Func<Customer, string?> field)
@@ -342,7 +375,8 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
     internal void RefreshRecipientPays()
     {
-        if (_customerId is null || ClearRecipientPaysCommand.IsRunning) return;
+        // Onay açıkken kişi tazelenmez: onayın kişisi gösterilen kişidir (iki kaldırma komutu da bunu denetler).
+        if (_customerId is null || ClearRecipientPaysCommand.IsRunning || RemoveInvoiceCommand.IsRunning) return;
         try
         {
             if (!CheckBankScope()) return;
@@ -423,6 +457,88 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
             _log?.LogWarning("Alıcı ödemeli işareti kaldırılamadı ({ErrorType})", ex.GetType().Name);
             RecipientPaysMessage = "İşaretin güncel durumu doğrulanamadı. Müşteri kartını yeniden açın.";
         }
+    }
+
+    private bool CanRemoveInvoice() => _drawers is not null && InvoiceLine is not null;
+
+    /// <summary>
+    /// "Şirket faturasını kaldır" (spec 2026-12-23 §8): onaydan sonra kişinin bütün canlı satırlarında bloğu damgalı boş
+    /// yapar, senkronla bütün bilgisayarlara yayılır. Kart önce yeniden okunur: canlı üyelerin (Id, blok damgası) kümesi
+    /// gösterilenden farklıysa onay açılmaz, kart güncel hâliyle gösterilir. Onaydan sonra küme yazma kilidi altında yeniden
+    /// doğrulanır (<see cref="CustomerRepository.TryClearInvoiceForPerson"/>), sonra kart yeniden okunur. Banka kapsamı
+    /// denetimi <see cref="ClearRecipientPaysAsync"/> gibi; kapsam düşünce ileti düğmenin yanında da görünür
+    /// (<see cref="CheckInvoiceBankScope"/>). Form kaydı silinmez.
+    /// </summary>
+    [RelayCommand(CanExecute = nameof(CanRemoveInvoice))]
+    private async Task RemoveInvoiceAsync()
+    {
+        if (_drawers is null || _customerId is null || InvoiceLine is null) return;
+
+        try
+        {
+            if (!CheckInvoiceBankScope()) return;
+            var displayed = _invoiceMembers;
+            var card = _customers.GetPaymentPersonForCard(_customerId);
+            if (!CheckInvoiceBankScope()) return;
+            ShowPerson(card);
+            ShowInvoice(card);
+            var expected = _invoiceMembers;
+            // Hesaplar ya da blok değiştiyse operatör önce güncel kartı görsün, bu tıklamayla onay açılmasın.
+            if (displayed.Count != expected.Count || !displayed.ToHashSet().SetEquals(expected))
+            {
+                InvoiceMessage = InvoiceChangedMessage;
+                return;
+            }
+
+            if (InvoiceLine is null)
+            {
+                InvoiceMessage = null;
+                return;
+            }
+
+            var person = card.Person;
+            var confirmed = await ShowDrawerAsync("Şirket faturasını kaldır",
+                drawer => Views.Drawers.MessageDrawer.ForConfirm(drawer,
+                    "Bu kişinin şirket adına fatura bilgisi bütün hesaplarından kaldırılsın mı? "
+                    + "Bundan sonraki faturalar kişinin kendi bilgileriyle kesilir.", "Kaldır"));
+            if (!confirmed || !ReferenceEquals(_paymentPerson, person) || !CheckInvoiceBankScope()) return;
+
+            var scopeCurrent = true;
+            var writeGuard = _isBankScopeCurrentOnWrite;
+            var cleared = _customers.TryClearInvoiceForPerson(person.LeasedId, expected,
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                writeGuard is null ? null : write => scopeCurrent = writeGuard(write));
+            if (!scopeCurrent)
+            {
+                MarkBankScopeChanged();
+                InvoiceMessage = BankScopeChangedMessage;
+                return;
+            }
+
+            if (cleared)
+                _log?.LogInformation("Şirket faturası kaldırıldı.");
+
+            var current = _customers.GetPaymentPersonForCard(person.LeasedId);
+            ShowPerson(current);
+            ShowInvoice(current);
+            InvoiceMessage = cleared ? null : InvoiceChangedMessage;
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning("Şirket faturası kaldırılamadı ({ErrorType})", ex.GetType().Name);
+            InvoiceMessage = "Fatura bilgisinin güncel durumu doğrulanamadı. Müşteri kartını yeniden açın.";
+        }
+    }
+
+    /// <summary>Kaldırmanın banka kapsamı denetimi (<see cref="CheckBankScope"/>): kapsam düşünce ileti
+    /// "Şirket faturasını kaldır" düğmesinin yanında da görünür (<see cref="InvoiceMessage"/>). Düğme İletişim
+    /// sekmesinde, <see cref="RecipientPaysMessage"/> özet alanının sonunda; ileti yalnız orada kalsaydı operatör
+    /// tıklamanın sonucunu görmeyebilirdi.</summary>
+    private bool CheckInvoiceBankScope()
+    {
+        if (CheckBankScope()) return true;
+        InvoiceMessage = BankScopeChangedMessage;
+        return false;
     }
 
     /// <summary>Kartın bakiye kimliği (server WpfCustomerProjection.Id): her zaman kişinin temsil satırı (spec 2026-12-21 §5,

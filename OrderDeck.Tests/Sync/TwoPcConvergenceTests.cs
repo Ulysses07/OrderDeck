@@ -177,11 +177,57 @@ public sealed class TwoPcConvergenceTests
         /// <summary>Aynı formu (aynı form Id'si ve SubmittedAt) bu bilgisayarda damgalı kipte uygular —
         /// form senkronunun çağırdığı gerçek imza (form Id'si ve gönderim anı zorunlu).</summary>
         public void Form(Guid formId, long submittedAtMs, params (string Platform, string Username)[] identities)
+            => FormWithInvoice(formId, submittedAtMs, invoice: null, identities);
+
+        /// <summary><see cref="Form"/>, şirket adına fatura bloğuyla (Kurumsal form; null = Bireysel): blok formdaki her
+        /// kimlik satırına formun damgasıyla bütün yazılır (plan 2026-12-23 Görev 7).</summary>
+        public void FormWithInvoice(Guid formId, long submittedAtMs, InvoiceBlock? invoice,
+            params (string Platform, string Username)[] identities)
             => Customers.UpsertPersonFromIntake(
                 identities.Select(i => (i.Platform, i.Username, (string?)null)).ToArray(),
                 "Örnek Müşteri", "Örnek Sk. No 1", phone: null, email: null, tckn: null,
                 whatsAppConsent: false, smsConsent: false, nowUnix: submittedAtMs / 1000,
-                formId: formId, submittedAtMs: submittedAtMs);
+                formId: formId, submittedAtMs: submittedAtMs, invoice: invoice);
+
+        /// <summary>"Şirket faturasını kaldır"ın bıraktığı hâl, düz SQL'le: kimliklerin satırlarında bloğun sekiz kolonu
+        /// NULL ve açık, daha yeni damga. Açık damgayı göç 056'nın damga tetikleyicisi ezmez; SyncSeq ilerler, satırlar
+        /// gönderilir.</summary>
+        public void RemoveInvoice(long removedAtMs, params (string Platform, string Username)[] identities)
+        {
+            using var c = Db.Open();
+            foreach (var (platform, username) in identities)
+                c.Execute(@"UPDATE Customer SET InvoiceTitle = NULL, InvoiceTaxNumber = NULL, InvoiceTaxOffice = NULL,
+                                InvoiceEInvoiceDeclared = NULL, InvoiceAddressSameAsShipping = NULL,
+                                InvoiceCity = NULL, InvoiceDistrict = NULL, InvoiceAddress = NULL,
+                                InvoiceChangedAt = @removedAtMs
+                            WHERE Platform = @platform AND IdentityKey = @key",
+                    new { removedAtMs, platform, key = CustomerIdentity.KeyOrNull(username) });
+        }
+
+        /// <summary>"Şirket faturasını kaldır"ın üretim yolu: kartın çağırdığı depo yöntemi
+        /// (<see cref="CustomerRepository.TryClearInvoiceForPerson"/>), beklenen küme kartın okumasıyla (kişinin silinmemiş
+        /// üyelerinin Id ve blok damgası, <see cref="CustomerRepository.GetPaymentPersonForCard"/>). Dönen: yazıldı mı.</summary>
+        public bool ClearInvoiceForPerson(string platform, string username, long nowMs)
+        {
+            var id = RowOf(platform, username).Id;
+            var (person, members) = Customers.GetPaymentPersonForCard(id);
+            var purged = person.Members.Where(m => m.Purged).Select(m => m.Id).ToHashSet(StringComparer.Ordinal);
+            var expected = members.Where(m => !purged.Contains(m.Id)).Select(m => (m.Id, m.InvoiceChangedAt)).ToList();
+            return Customers.TryClearInvoiceForPerson(id, expected, nowMs);
+        }
+
+        /// <summary>Kimliğin yerel satırı (bloğu ve damgasıyla).</summary>
+        public Customer RowOf(string platform, string username) => Customers.FindByPlatformAndUsername(platform, username)!;
+
+        /// <summary>Kartın kuralıyla kişinin fatura bloğu: kişinin silinmemiş üyelerinden
+        /// <see cref="InvoiceBlockRule.PickForPerson"/> (null: blok yok ya da kaldırılmış).</summary>
+        public InvoiceBlock? PersonInvoice(string platform, string username)
+        {
+            var (person, members) = Customers.GetPaymentPersonForCard(RowOf(platform, username).Id);
+            var purged = person.Members.Where(m => m.Purged).Select(m => m.Id).ToHashSet(StringComparer.Ordinal);
+            return InvoiceBlockRule.PickForPerson(members.Where(m => !purged.Contains(m.Id))
+                .Select(m => new InvoiceBlockCandidate(m.Id, m.GroupId, m.Invoice, m.InvoiceChangedAt)));
+        }
 
         public string? GroupOf(string platform, string username)
         {
@@ -697,5 +743,176 @@ public sealed class TwoPcConvergenceTests
 
         server.CanonicalOf("tiktok", "ornek_kisi")!.Notes.Should().Be("yedekten sonra");
         a.Identity("ornek_kisi").Single().Notes.Should().Be("yedekten sonra", "sunucunun eski hâli yerel damgalı notu ezmez");
+    }
+
+    // ── fatura bloğu (şirket adına fatura, plan 2026-12-23 Görev 8) ─────
+
+    /// <summary>Ayrı fatura adresli, e-fatura beyanlı şirket bloğu (vergi no üretilir).</summary>
+    private static InvoiceBlock SeparateAddressBlock(string title = "Örnek Tekstil Ltd. Şti.") => new(
+        title, TestVkn.NewValid(), "Kadıköy", EInvoiceDeclared: true, AddressSameAsShipping: false,
+        City: "İzmir", District: "Bornova", Address: "Fatura Cd. 1");
+
+    [Fact]
+    public async Task Bir_bilgisayarin_formdan_yazdigi_blok_otekine_iner_kaldirma_da_yayilir()
+    {
+        using var server = new FakeCustomerServer();
+        using var a = new Pc(server);
+        using var b = new Pc(server);
+        var identities = new[] { ("instagram", "ornek_hesap"), ("tiktok", "ornek_kisi") };
+        var block = SeparateAddressBlock();
+        var formAt = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeMilliseconds();
+
+        a.FormWithInvoice(Guid.NewGuid(), formAt, block, identities);
+        await a.TourAsync();
+        await b.TourAsync();
+
+        foreach (var (platform, user) in identities)
+        {
+            var row = b.RowOf(platform, user);
+            row.Invoice.Should().Be(block, $"{platform}: blok sekiz parçasıyla öbür bilgisayara iner");
+            row.InvoiceChangedAt.Should().Be(formAt, "formun damgasıyla");
+            server.CanonicalOf(platform, user)!.InvoiceTaxNumber.Should().Be(block.TaxNumber);
+        }
+        b.PersonInvoice("tiktok", "ornek_kisi").Should().Be(block);
+
+        // "Şirket faturasını kaldır" (Görev 10'u beklemeden düz SQL'le): sekiz kolon NULL, açık ve daha yeni damga.
+        var removedAt = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeMilliseconds();
+        a.RemoveInvoice(removedAt, identities);
+        await a.TourAsync();
+        await b.TourAsync();
+
+        foreach (var pc in new[] { a, b })
+        {
+            foreach (var (platform, user) in identities)
+            {
+                var row = pc.RowOf(platform, user);
+                row.Invoice.Should().BeNull($"{platform}: kaldırma yayılır");
+                row.InvoiceChangedAt.Should().Be(removedAt, "damgalı boş blok bir değerdir (kaldırılmış)");
+            }
+            pc.PersonInvoice("instagram", "ornek_hesap").Should().BeNull();
+        }
+        var canonical = server.CanonicalOf("tiktok", "ornek_kisi")!;
+        canonical.InvoiceTaxNumber.Should().BeNull();
+        canonical.InvoiceChangedAt.Should().Be(DateTimeOffset.FromUnixTimeMilliseconds(removedAt));
+    }
+
+    /// <summary>
+    /// Review Focus 4: kaldırılan şirket faturası geri gelmez. A, Kurumsal formu işler ve bloğu kartın kaldırma yoluyla
+    /// (<see cref="Pc.ClearInvoiceForPerson"/>) kaldırır; geç işleyen B
+    /// aynı (kaldırmadan önce gönderilmiş) formu A'nın kaldırmasını çekmeden önce ya da çektikten sonra uygular. Turlardan
+    /// sonra iki bilgisayarda da kişinin bloğu yok (kartın kuralı, <see cref="InvoiceBlockRule.PickForPerson"/>);
+    /// kaldırmadan sonra gönderilmiş yeni Kurumsal form bloğu iki bilgisayara da getirir.
+    /// </summary>
+    [Theory]
+    [InlineData("kaldirmayi_cekmeden_once")]
+    [InlineData("kaldirmayi_cektikten_sonra")]
+    public async Task Kaldirma_eski_formu_iki_bilgisayarda_da_yener_yeni_form_geri_getirir(string order)
+    {
+        using var server = new FakeCustomerServer();
+        using var a = new Pc(server);
+        using var b = new Pc(server);
+        var identity = ("tiktok", "ornek_kisi");
+        var now = DateTimeOffset.UtcNow;
+        var oldAt = now.AddMinutes(-30).ToUnixTimeMilliseconds();
+        var removedAt = now.AddMinutes(-20).ToUnixTimeMilliseconds();
+        var newAt = now.AddMinutes(-10).ToUnixTimeMilliseconds();
+        var oldForm = Guid.NewGuid();
+        var oldBlock = SeparateAddressBlock();
+
+        a.FormWithInvoice(oldForm, oldAt, oldBlock, identity);
+        await a.TourAsync();
+        a.ClearInvoiceForPerson("tiktok", "ornek_kisi", removedAt).Should().BeTrue("ön koşul: kart kişinin bloğunu kaldırdı");
+        await a.TourAsync();
+
+        if (order == "kaldirmayi_cekmeden_once")
+        {
+            b.FormWithInvoice(oldForm, oldAt, oldBlock, identity);   // B henüz hiç çekmedi
+            b.RowOf("tiktok", "ornek_kisi").Invoice.Should().Be(oldBlock, "ön koşul: B'de eski form bloğu yazdı");
+            await b.TourAsync();
+        }
+        else
+        {
+            await b.TourAsync();                                     // kaldırma B'ye indi
+            b.FormWithInvoice(oldForm, oldAt, oldBlock, identity);
+            await b.TourAsync();
+        }
+        await a.TourAsync();
+
+        foreach (var pc in new[] { a, b })
+        {
+            pc.PersonInvoice("tiktok", "ornek_kisi").Should().BeNull($"{order}: kaldırma eski formu yener");
+            pc.RowOf("tiktok", "ornek_kisi").InvoiceChangedAt.Should().Be(removedAt);
+        }
+        server.CanonicalOf("tiktok", "ornek_kisi")!.InvoiceTaxNumber.Should().BeNull("eski form sunucuda da kaldırmayı yenmez");
+
+        var newBlock = SeparateAddressBlock("Örnek Tekstil 2 Ltd. Şti.") with
+        {
+            AddressSameAsShipping = true, City = null, District = null, Address = null,
+        };
+        b.FormWithInvoice(Guid.NewGuid(), newAt, newBlock, identity);
+        await b.TourAsync();
+        await a.TourAsync();
+
+        foreach (var pc in new[] { a, b })
+        {
+            pc.PersonInvoice("tiktok", "ornek_kisi").Should().Be(newBlock, $"{order}: kaldırmadan sonra gönderilmiş form bloğu getirir");
+            pc.RowOf("tiktok", "ornek_kisi").InvoiceChangedAt.Should().Be(newAt);
+        }
+    }
+
+    /// <summary>
+    /// Review Focus 5: sunucu vergi nosunu çözemez (anahtar kaybı) — akış o satırın bloğunu hiç göndermez, dokuz alan null,
+    /// damga dahil. Damgası sunucununkine eşit (A) ya da daha eski (B) bilgisayar bloğunu ve damgasını korur; bloğu hiç
+    /// olmayan satır damgalı boş (kaldırılmış) olmaz; kart yerel bloğu göstermeye devam eder, sunucunun bloğu bozulmaz.
+    /// </summary>
+    [Fact]
+    public async Task Vergi_nosu_cozulemeyince_iki_bilgisayar_da_blogu_korur()
+    {
+        using var server = new FakeCustomerServer();
+        using var a = new Pc(server);
+        using var b = new Pc(server);
+        var kisi = a.Chat("ornek_kisi");
+        var bloksuz = a.Chat("ornek_iki");
+        await a.TourAsync();
+        await b.TourAsync();                                   // iki satır iki bilgisayarda, bloksuz
+
+        var now = DateTimeOffset.UtcNow;
+        var olderAt = now.AddMinutes(-30).ToUnixTimeMilliseconds();
+        var newerAt = now.AddMinutes(-20).ToUnixTimeMilliseconds();
+        var otherAt = now.AddMinutes(-10).ToUnixTimeMilliseconds();
+        var older = SeparateAddressBlock();
+        var newer = SeparateAddressBlock("Örnek Tekstil 2 Ltd. Şti.");
+        var other = SeparateAddressBlock("Örnek Tekstil 3 Ltd. Şti.");
+        a.FormWithInvoice(Guid.NewGuid(), olderAt, older, ("tiktok", "ornek_kisi"));
+        await a.TourAsync();
+        await b.TourAsync();                                   // B'de eski blok
+        a.FormWithInvoice(Guid.NewGuid(), newerAt, newer, ("tiktok", "ornek_kisi"));
+        a.FormWithInvoice(Guid.NewGuid(), otherAt, other, ("tiktok", "ornek_iki"));
+        await a.TourAsync();                                   // sunucuda yeni bloklar; B onları henüz çekmedi
+        b.RowOf("tiktok", "ornek_kisi").InvoiceChangedAt.Should().Be(olderAt, "ön koşul: B'nin bloğu daha eski");
+        b.RowOf("tiktok", "ornek_iki").InvoiceChangedAt.Should().BeNull("ön koşul: B'de bu satırın bloğu yok");
+
+        server.InvoiceTaxNumberUnreadable = true;
+        a.Customers.UpdateNotes(kisi, "anahtar kaybından sonra");      // satırlar akışa yeniden girsin
+        a.Customers.UpdateNotes(bloksuz, "anahtar kaybından sonra");
+        await a.TourAsync();
+        await b.TourAsync();
+        await a.TourAsync();
+
+        var aKisi = a.RowOf("tiktok", "ornek_kisi");
+        aKisi.Invoice.Should().Be(newer, "damgası sunucununkine eşit bilgisayar bloğunu korur");
+        aKisi.InvoiceChangedAt.Should().Be(newerAt);
+        var bKisi = b.RowOf("tiktok", "ornek_kisi");
+        bKisi.Notes.Should().Be("anahtar kaybından sonra", "ön koşul: B satırı akıştan yeniden aldı");
+        bKisi.Invoice.Should().Be(older, "daha eski damgalı bilgisayar bloğunu silmez");
+        bKisi.InvoiceChangedAt.Should().Be(olderAt);
+        var bIki = b.RowOf("tiktok", "ornek_iki");
+        bIki.Notes.Should().Be("anahtar kaybından sonra", "ön koşul: B satırı akıştan yeniden aldı");
+        bIki.Invoice.Should().BeNull();
+        bIki.InvoiceChangedAt.Should().BeNull("bloğu olmayan satır damgalı boş (kaldırılmış) olmaz");
+        a.RowOf("tiktok", "ornek_iki").Invoice.Should().Be(other);
+        b.PersonInvoice("tiktok", "ornek_kisi").Should().Be(older, "kart yerel bloğu göstermeye devam eder");
+        server.CanonicalOf("tiktok", "ornek_kisi")!.InvoiceTaxNumber.Should().Be(newer.TaxNumber, "sunucunun bloğu bozulmaz");
+        server.CanonicalOf("tiktok", "ornek_iki")!.InvoiceTaxNumber.Should().Be(other.TaxNumber);
     }
 }

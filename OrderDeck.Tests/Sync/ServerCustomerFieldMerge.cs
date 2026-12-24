@@ -5,8 +5,9 @@ namespace OrderDeck.Tests.Sync;
 /// CustomerSyncFields.cs) BAĞIMSIZ kopyası — sahte sunucunun (<see cref="FakeCustomerServer"/>) gelen
 /// birimleri. İstemcinin <c>CustomerSyncState</c>'ini KULLANMAZ: sahte sunucu istemci kodunun
 /// yankısı değil, ayrı bir kâhin olmalı (C11 incelemesi M-6) — iki taraf ayrışırsa yakınsama
-/// testleri bunu yakalar. Tek fark: TCKN şifrelenmez (<see cref="Tckn"/> düz; üretimde
-/// <c>TcknProtected</c>, kuralı aynı — kırpılmaz).
+/// testleri bunu yakalar. Tek fark: TCKN ve fatura vergi nosu şifrelenmez (<see cref="Tckn"/>,
+/// <see cref="InvoiceTaxNumber"/> düz; üretimde <c>TcknProtected</c>, <c>InvoiceTaxNumberProtected</c>, kuralı aynı —
+/// kırpılmaz).
 /// </summary>
 internal sealed record ServerSyncFields
 {
@@ -43,6 +44,17 @@ internal sealed record ServerSyncFields
     public string? Notes { get; init; }
     public DateTimeOffset? NotesChangedAt { get; init; }
 
+    /// <summary>Fatura bloğu (sunucu <c>CustomerSyncFields</c>'ın dokuz alanı): sekiz parça, tek damga.</summary>
+    public string? InvoiceTitle { get; init; }
+    public string? InvoiceTaxNumber { get; init; }
+    public string? InvoiceTaxOffice { get; init; }
+    public bool? InvoiceEInvoiceDeclared { get; init; }
+    public bool? InvoiceAddressSameAsShipping { get; init; }
+    public string? InvoiceCity { get; init; }
+    public string? InvoiceDistrict { get; init; }
+    public string? InvoiceAddress { get; init; }
+    public DateTimeOffset? InvoiceChangedAt { get; init; }
+
     public static ServerSyncFields From(FakeCustomerServer.Row p) => new()
     {
         FullName = p.FullName, FullNameChangedAt = p.FullNameChangedAt,
@@ -58,9 +70,13 @@ internal sealed record ServerSyncFields
         IsBlacklisted = p.IsBlacklisted, BlacklistReason = p.BlacklistReason,
         BlacklistedAt = p.BlacklistedAt, BlacklistChangedAt = p.BlacklistChangedAt,
         Notes = p.Notes, NotesChangedAt = p.NotesChangedAt,
+        InvoiceTitle = p.InvoiceTitle, InvoiceTaxNumber = p.InvoiceTaxNumber, InvoiceTaxOffice = p.InvoiceTaxOffice,
+        InvoiceEInvoiceDeclared = p.InvoiceEInvoiceDeclared, InvoiceAddressSameAsShipping = p.InvoiceAddressSameAsShipping,
+        InvoiceCity = p.InvoiceCity, InvoiceDistrict = p.InvoiceDistrict, InvoiceAddress = p.InvoiceAddress,
+        InvoiceChangedAt = p.InvoiceChangedAt,
     };
 
-    /// <summary>Yalnız DAMGALI birimler (sunucu <c>StampedOnly</c>).</summary>
+    /// <summary>Yalnız DAMGALI birimler (sunucu <c>StampedOnly</c>); damgasız fatura bloğu bütün boşalır.</summary>
     public ServerSyncFields StampedOnly() => this with
     {
         FullName = FullNameChangedAt is null ? null : FullName,
@@ -79,9 +95,18 @@ internal sealed record ServerSyncFields
         BlacklistReason = BlacklistChangedAt is null ? null : BlacklistReason,
         BlacklistedAt = BlacklistChangedAt is null ? null : BlacklistedAt,
         Notes = NotesChangedAt is null ? null : Notes,
+        InvoiceTitle = InvoiceChangedAt is null ? null : InvoiceTitle,
+        InvoiceTaxNumber = InvoiceChangedAt is null ? null : InvoiceTaxNumber,
+        InvoiceTaxOffice = InvoiceChangedAt is null ? null : InvoiceTaxOffice,
+        InvoiceEInvoiceDeclared = InvoiceChangedAt is null ? null : InvoiceEInvoiceDeclared,
+        InvoiceAddressSameAsShipping = InvoiceChangedAt is null ? null : InvoiceAddressSameAsShipping,
+        InvoiceCity = InvoiceChangedAt is null ? null : InvoiceCity,
+        InvoiceDistrict = InvoiceChangedAt is null ? null : InvoiceDistrict,
+        InvoiceAddress = InvoiceChangedAt is null ? null : InvoiceAddress,
     };
 
-    /// <summary><c>ScrubPersonal</c>'ın boşalttığı birimler çıkarılır (sunucu <c>WithoutScrubbedUnits</c>).</summary>
+    /// <summary><c>ScrubPersonal</c>'ın boşalttığı birimler (fatura bloğu dahil) çıkarılır (sunucu
+    /// <c>WithoutScrubbedUnits</c>).</summary>
     public ServerSyncFields WithoutScrubbedUnits() => this with
     {
         FullName = null, FullNameChangedAt = null,
@@ -92,20 +117,26 @@ internal sealed record ServerSyncFields
         Tckn = null, TcknChangedAt = null,
         WhatsAppConsent = false, WhatsAppConsentChangedAt = null,
         SmsConsent = false, SmsConsentChangedAt = null,
+        InvoiceTitle = null, InvoiceTaxNumber = null, InvoiceTaxOffice = null,
+        InvoiceEInvoiceDeclared = null, InvoiceAddressSameAsShipping = null,
+        InvoiceCity = null, InvoiceDistrict = null, InvoiceAddress = null, InvoiceChangedAt = null,
     };
 }
 
 /// <summary>
-/// Sunucudaki <c>CustomerFieldMerge.Apply</c>'ın (origin/master) BİREBİR kopyası — kolon sınırına
+/// Sunucudaki <c>CustomerFieldMerge.Apply</c>'ın BİREBİR kopyası — kolon sınırına
 /// kırpma, sunucunun kendi FullName doldurması (istemcinin takma ad kuralı YOK; takma ad gibi duran
-/// ad boşa doldurulur, takma addan gerçek ada yükseltilir) ve eşit damgada "ilk gelen kalır" dahil.
-/// İstemcinin <c>CustomerUnitMerge</c>'ünden bağımsızdır (C11 incelemesi M-6): sunucu değişirse bu
+/// ad boşa doldurulur, takma addan gerçek ada yükseltilir), eşit damgada "ilk gelen kalır" ve fatura
+/// bloğu (şirket adına fatura, plan 2026-12-23 Görev 4: damgalı ve daha yeni blok BÜTÜN yazılır, vergi
+/// nosu boşsa sekiz parça boşalır; damgasız blok yalnız damgasız ve vergi nosu boş hedefi bütün doldurur)
+/// dahil. İstemcinin <c>CustomerUnitMerge</c>'ünden bağımsızdır (C11 incelemesi M-6): sunucu değişirse bu
 /// dosya ondan yenilenir. <c>ApplyLegacy</c> (biçim 1) taşınmadı — sahte sunucu biçim 1'i hata sayar.
 /// </summary>
 internal static class ServerCustomerFieldMerge
 {
     public const int NameMax = 200, GroupIdMax = 64, PhoneMax = 20, AddressMax = 500,
-        CityMax = 64, EmailMax = 254, NotesMax = 2000, ReasonMax = 500;
+        CityMax = 64, EmailMax = 254, NotesMax = 2000, ReasonMax = 500,
+        InvoiceTitleMax = 200, TaxOfficeMax = 100;
 
     public static bool Apply(FakeCustomerServer.Row t, ServerSyncFields f)
     {
@@ -157,7 +188,34 @@ internal static class ServerCustomerFieldMerge
                 fill: () => FillBlacklist(t, f))
           | Unit(f.NotesChangedAt, t.NotesChangedAt, at => t.NotesChangedAt = at,
                 write: () => t.Notes = Norm(f.Notes, NotesMax),
-                fill: () => Fill(t.Notes, f.Notes, NotesMax, v => t.Notes = v));
+                fill: () => Fill(t.Notes, f.Notes, NotesMax, v => t.Notes = v))
+          | Unit(f.InvoiceChangedAt, t.InvoiceChangedAt, at => t.InvoiceChangedAt = at,
+                write: () => WriteInvoiceBlock(t, f),
+                fill: () => FillInvoiceBlock(t, f));
+    }
+
+    /// <summary>Fatura bloğunu BÜTÜN yazar: vergi nosu boşsa sekiz parça boşalır, değilse parçalar kolon sınırına
+    /// kırpılır, vergi no kırpılmaz (üretimde şifreli metin).</summary>
+    private static void WriteInvoiceBlock(FakeCustomerServer.Row t, ServerSyncFields f)
+    {
+        var taxNumber = Norm(f.InvoiceTaxNumber);
+        var present = taxNumber is not null;
+        t.InvoiceTaxNumber = taxNumber;
+        t.InvoiceTitle = present ? Norm(f.InvoiceTitle, InvoiceTitleMax) : null;
+        t.InvoiceTaxOffice = present ? Norm(f.InvoiceTaxOffice, TaxOfficeMax) : null;
+        t.InvoiceEInvoiceDeclared = present ? f.InvoiceEInvoiceDeclared : null;
+        t.InvoiceAddressSameAsShipping = present ? f.InvoiceAddressSameAsShipping : null;
+        t.InvoiceCity = present ? Norm(f.InvoiceCity, CityMax) : null;
+        t.InvoiceDistrict = present ? Norm(f.InvoiceDistrict, CityMax) : null;
+        t.InvoiceAddress = present ? Norm(f.InvoiceAddress, AddressMax) : null;
+    }
+
+    /// <summary>Damgasız blok yalnız vergi nosu boş hedefi, yalnız kendi vergi nosu doluysa ve BÜTÜN doldurur.</summary>
+    private static bool FillInvoiceBlock(FakeCustomerServer.Row t, ServerSyncFields f)
+    {
+        if (!IsBlank(t.InvoiceTaxNumber) || IsBlank(f.InvoiceTaxNumber)) return false;
+        WriteInvoiceBlock(t, f);
+        return true;
     }
 
     private static bool Unit(DateTimeOffset? incomingAt, DateTimeOffset? targetAt,

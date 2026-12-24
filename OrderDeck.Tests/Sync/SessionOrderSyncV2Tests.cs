@@ -111,6 +111,22 @@ public sealed partial class SessionOrderSyncV2Tests : IDisposable
         c.Execute(sql, args);
     }
 
+    /// <summary>Göç 049 şemasındaki veritabanına ana veritabanının müşterisi, doğrudan SQL ile, eski şemanın kolonlarıyla
+    /// (öbür kolonlar varsayılan; bu müşteride hepsi boş ya da sıfır): bugünkü <see cref="CustomerRepository.Insert"/> eski
+    /// şemada koşamaz, mezar taşı boşaltması göç 056'nın fatura kolonlarını da yazar.</summary>
+    private void InsertCustomerOn049(InMemorySqlite db)
+    {
+        var c = new CustomerRepository(_db).GetById(_customerId)!;
+        using var conn = db.Open();
+        conn.Execute(@"INSERT INTO Customer (Id, Platform, Username, IdentityKey, DisplayName, FirstSeenAt, LastSeenAt)
+                       VALUES (@Id, @Platform, @Username, @IdentityKey, @DisplayName, @FirstSeenAt, @LastSeenAt)",
+            new
+            {
+                c.Id, c.Platform, c.Username, IdentityKey = CustomerIdentity.KeyOrNull(c.Username), c.DisplayName,
+                c.FirstSeenAt, c.LastSeenAt,
+            });
+    }
+
     private static JsonElement OrderJson(FakeSalesServer.PushCall call, string id) =>
         call.Json.GetProperty("orders").EnumerateArray().Single(o => o.GetProperty("id").GetGuid() == Guid.Parse(id));
 
@@ -171,7 +187,7 @@ public sealed partial class SessionOrderSyncV2Tests : IDisposable
             {
                 new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(49)).Run();
                 new SessionRepository(db).Insert(_sessions.GetById(_sessionId)!);
-                new CustomerRepository(db).Insert(new CustomerRepository(_db).GetById(_customerId)!);
+                InsertCustomerOn049(db);
                 new ShipmentRepository(db).Insert(new Shipment(file, _customerId, ShipmentStatus.Held,
                     100, 110, null, 0m, SyncedAt: 120));
                 using var conn = db.Open();
@@ -1149,7 +1165,7 @@ public sealed partial class SessionOrderSyncV2Tests : IDisposable
             {
                 new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(49)).Run();
                 new SessionRepository(db).Insert(_sessions.GetById(_sessionId)!);
-                new CustomerRepository(db).Insert(new CustomerRepository(_db).GetById(_customerId)!);
+                InsertCustomerOn049(db);
                 new StockBalanceRepository(db).ApplyPage([new CatalogStockBalance(pid, vid, 20)],
                     new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid()));
             }

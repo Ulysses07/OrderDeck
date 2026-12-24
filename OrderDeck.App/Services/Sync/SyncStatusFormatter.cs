@@ -22,8 +22,10 @@ namespace OrderDeck.App.Services.Sync;
 /// geri alındıysa eski başarı sonsuza dek "taze" kalmasın).</para>
 ///
 /// <para><see cref="SyncStatusTracker.LastPullOkAt"/> yalnız akışı boş sayfaya kadar DURMADAN
-/// uygulayan turda yazılır (C7: <c>CaughtUp</c>). Kalıcı durma ya da hata 3 dk sonra
-/// "Çevrimdışı — N değişiklik bekliyor" gösterir — doğru: o bilgisayar diğerlerine yetişmiyor.</para>
+/// uygulayan turda yazılır (C7: <c>CaughtUp</c>; fatura geri sarması bekliyorken imleç yazılamadığı için akışı 0'dan
+/// okumayan tur boş sayfaya varsa da yazmaz, yalnız ilerleme yazar — <see cref="CustomerChangesPullService"/>, F4D S1).
+/// Kalıcı durma ya da hata 3 dk sonra "Çevrimdışı — N değişiklik bekliyor" gösterir — doğru: o bilgisayar diğerlerine
+/// yetişmiyor.</para>
 ///
 /// <para><b>Kalıcı uyarılar</b> (D1) her durumun arkasına eklenir ve satırı sağlıksız (sarı)
 /// gösterir: atlanan akış öğesinin kaydı aynı Id'nin sonraki başarılı değişikliğinde silinir

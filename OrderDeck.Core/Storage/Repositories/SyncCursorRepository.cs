@@ -55,6 +55,18 @@ public sealed class SyncCursorRepository
         Upsert(conn, null, name, licenseKey, seq, updatedAt, lastId);
     }
 
+    /// <summary>Aynı lisansın iki sayaç imlecini tek bağlantıda TEK İŞLEMDE yazar: ya ikisi birden kalıcı olur ya hiçbiri (her biri
+    /// <see cref="Upsert(string, string, long?, DateTimeOffset?, Guid?)"/> gibi; <c>UpdatedAt</c> ve <c>LastId</c> boşalır). Müşteri
+    /// akışının fatura bloğu için geri sarması akış imlecini 0'a ve işaretini böyle yazar (plan 2026-12-23 Görev 9, F5D K4): "imleç 0,
+    /// işaret yok" yarım durumu oluşmaz. Hata çağırana çıkar; o zaman ikisi de yazılmamıştır.</summary>
+    public void UpsertSeqPair(string licenseKey, (string Name, long Seq) first, (string Name, long Seq) second)
+    {
+        using var write = DbWrite.Begin(_factory);
+        Upsert(write.Connection, write.Transaction, first.Name, licenseKey, seq: first.Seq);
+        Upsert(write.Connection, write.Transaction, second.Name, licenseKey, seq: second.Seq);
+        write.Commit();
+    }
+
     /// <summary><see cref="Upsert(string, string, long?, DateTimeOffset?, Guid?)"/>, çağıranın işleminde (imleç başka
     /// bir yazımla aynı işlemde değişmeli: mod On açılışı, §8.4-3).</summary>
     internal static void Upsert(System.Data.IDbConnection conn, System.Data.IDbTransaction? tx, string name,
