@@ -215,6 +215,14 @@ public sealed class CustomerChangesPullServiceTests
         return c.ExecuteScalar<long>("SELECT COALESCE(MAX(SyncSeq), 0) FROM Customer");
     }
 
+    /// <summary>Senkron deposunun bundan sonraki <paramref name="nth"/>'inci bağlantı açılışı bir kez fırlatır (1: bir sonraki).</summary>
+    private static void FailOpen(FaultyFactory faults, int nth, Exception ex)
+        => faults.OnNextOpen(() =>
+        {
+            if (nth == 1) faults.FailNextOpen(ex);
+            else FailOpen(faults, nth - 1, ex);
+        });
+
     // ── temel ───────────────────────────────────────────────────────────
 
     [Fact]
@@ -1009,6 +1017,125 @@ public sealed class CustomerChangesPullServiceTests
         (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
         Exists(fx, stuck).Should().BeTrue("bakım adımı süreç başına bir kez koşar");
         fx.Log.Entries.Count(e => e.Message.Contains("Yerel bakım")).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Yerel_bakim_odeme_akisi_yuzunden_tuttugu_hedefi_sonraki_turlarda_yalniz_onun_icin_yeniden_dener()
+    {
+        // Bütün dal düzeltmesi W9D madde 19, 24 (W8D inceleme K1, K7): yerel bakımın hedefi yerelde, ama kaynak ödeme akışında (U13):
+        // taşınamaz, hedef tutulur ve bayrak kurulmaz. Kira bitince sonraki turda yalnız tutulan hedef yeniden denenir, kopya taşınır;
+        // bütün aday taraması yinelenmez (arada takılan başka bir satır bu süreçte bakımda uygulanmaz). Tutulan hedef kalmayınca bayrak
+        // kurulur: bakım bu süreçte yeniden koşmaz.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var busy = new CustomerBusySet();
+        using var fx = Build(after => Page(after), busy: busy);
+        var local = LocalRow(fx, "ornekhesap", copy);
+        var real = canonical.ToString("N");
+        new CustomerSyncRepository(fx.Db).ApplyFeedRedirect(local, real, long.MaxValue, 1_791_000_000)
+            .Should().Be(FeedApplyResult.Ignored, "ön koşul: R yerelde yok, T bekler");
+        LocalRow(fx, "ornek_hesap", canonical);                  // eski sürüm R'yi bekleyen satırı uygulamadan açtı
+        await fx.Push.SyncOnceAsync(CancellationToken.None);     // T gönderilmiş: filigranın altında
+        var lease = await busy.EnterAsync(local);
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        Exists(fx, local).Should().BeTrue("ödeme akışındaki kaynak taşınmaz, hedef tutulur");
+
+        var stuck = LocalRow(fx, "ornekhesap2");
+        var other = LocalRow(fx, "baska_hesap");
+        using (var conn = fx.Db.Open())
+            conn.Execute("INSERT INTO CustomerPendingRedirect (FromId, ToId, At) VALUES (@stuck, @other, 1)", new { stuck, other });
+        await fx.Push.SyncOnceAsync(CancellationToken.None);
+        lease.Dispose();
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, local).Should().BeFalse("kira bitti: tutulan hedef yeniden denendi, T R'ye taşındı");
+        fx.Customers.GetById(local)!.Id.Should().Be(real);
+        Exists(fx, stuck).Should().BeTrue("yalnız tutulan hedef yeniden denenir: bütün aday taraması yinelenmez");
+        fx.Log.Entries.Should().ContainSingle(e => e.Message.Contains("Yerel bakım"))
+            .Which.Message.Should().Contain("1 bekleyen kopya");
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        Exists(fx, stuck).Should().BeTrue("tutulan hedef kalmadı: bayrak kuruldu, bakım bu süreçte yeniden koşmaz");
+        fx.Log.Entries.Count(e => e.Message.Contains("Yerel bakım")).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Yerel_bakimda_uygulanamayan_hedef_geri_alinir_atlanir_obur_hedef_tasinir_gunlukte_sayi_ve_yigin_izi()
+    {
+        // Bütün dal düzeltmesi W9D madde 21 (W8D inceleme K3): yerel bakımın hedefleri tek tek uygulanır (hedef başına SAVEPOINT). Bir
+        // hedefin uygulaması fırlatırsa — burada silinmiş hedefin kopyasının etiketine ait belirsiz gönderim kaydı bozuk JSON, ayar
+        // açıkken metin boşaltması onu okur — yalnız o hedef geri alınır ve atlanır, öbürü taşınır. Günlükte atlanan hedef sayısı ve
+        // serinin ilk hatasının yığın izi; Id yok.
+        using var fx = Build(after => Page(after));
+        SetScrubOrderText(fx, true);
+        var repo = new CustomerSyncRepository(fx.Db);
+        var goodCopy = LocalRow(fx, "ornekhesap");
+        var goodTarget = Guid.NewGuid();
+        repo.ApplyFeedRedirect(goodCopy, goodTarget.ToString("N"), long.MaxValue, 1_791_000_000)
+            .Should().Be(FeedApplyResult.Ignored, "ön koşul: R1 yerelde yok, T1 bekler");
+        LocalRow(fx, "ornek_hesap", goodTarget);                 // eski sürüm R1'i bekleyen satırı uygulamadan açtı
+        var badCopy = LocalRow(fx, "ornekhesap2");
+        var badTarget = Guid.NewGuid();
+        repo.ApplyFeedRedirect(badCopy, badTarget.ToString("N"), long.MaxValue, 1_791_000_000)
+            .Should().Be(FeedApplyResult.Ignored, "ön koşul: R2 yerelde yok, T2 bekler");
+        LocalRow(fx, "ornek_hesap2", badTarget);
+        fx.Customers.RecordPurge("tiktok", "ornek_hesap2", 1_790_000_000);   // R2 yerelde silinmiş, karar T2'ye ulaşmadı
+        var label = SoldLabel(fx, badCopy, "ornekhesap2", remote: true);
+        using (var conn = fx.Db.Open())
+            conn.Execute("INSERT INTO Settings (Key, Value) VALUES ('push-attempt:' || @label, '{bozuk')", new { label });
+        await fx.Push.SyncOnceAsync(CancellationToken.None);     // iki kopya da gönderilmiş
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, goodCopy).Should().BeFalse("öbür hedef uygulandı: T1 R1'e taşındı");
+        fx.Customers.GetById(goodCopy)!.Id.Should().Be(goodTarget.ToString("N"));
+        Exists(fx, badCopy).Should().BeTrue("uygulanamayan hedef geri alındı ve atlandı");
+        fx.Count("SELECT COUNT(*) FROM CustomerPendingRedirect WHERE FromId = @badCopy", new { badCopy }).Should().Be(1);
+        LabelText(fx, label).MessageText.Should().Be("MAVI XL aldım", "atlanan hedefin yazımları geri alındı");
+        var skipped = fx.Log.Entries.Should().ContainSingle(e => e.Level == LogLevel.Warning && e.Message.Contains("Yerel bakım")).Which;
+        skipped.Message.Should().Contain("1 hedef");
+        skipped.Exception.Should().BeOfType<SqliteException>("serinin ilk hatasında yığın izi: bozuk belirsiz gönderim kaydı");
+        skipped.Message.Should().NotContain(badCopy).And.NotContain(badTarget.ToString("N"), "günlük yalnız sayı taşır");
+        fx.Log.Entries.Should().ContainSingle(e => e.Level == LogLevel.Information && e.Message.Contains("Yerel bakım"))
+            .Which.Message.Should().Contain("1 bekleyen kopya");
+    }
+
+    [Fact]
+    public async Task Yerel_bakim_adimi_firlatinca_bayrak_kurulmaz_sonraki_turda_yeniden_denenir_yigin_izi_seride_bir_kez()
+    {
+        // Bütün dal düzeltmesi W9D madde 22(c), 21 (W8D inceleme K5 c, K3): bakım adımı fırlatırsa (burada adayları okuyan bağlantı
+        // açılamaz) bayrak kurulmaz; sonraki turda adım yeniden koşar ve takılı satırı uygular. Hata serisinde yığın izi bir kez
+        // (akış servisindeki N-2 deseni).
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        using var fx = Build(after => Page(after));
+        var local = LocalRow(fx, "ornekhesap", copy);
+        var real = canonical.ToString("N");
+        new CustomerSyncRepository(fx.Db).ApplyFeedRedirect(local, real, long.MaxValue, 1_791_000_000)
+            .Should().Be(FeedApplyResult.Ignored, "ön koşul: R yerelde yok, T bekler");
+        LocalRow(fx, "ornek_hesap", canonical);                  // eski sürüm R'yi bekleyen satırı uygulamadan açtı
+        await fx.Push.SyncOnceAsync(CancellationToken.None);
+
+        // Senkron deposunun bağlantıları turda sırayla: kimlik anahtarı onarımı (yalnız ilk tur), kalmış kilit satırı temizliği, bakımın
+        // aday okuması. İlk turda üçüncüsü, ikinci turda ikincisi düşer.
+        FailOpen(fx.Faults, 3, new InvalidOperationException("enjekte bakım hatası"));
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        FailOpen(fx.Faults, 2, new InvalidOperationException("enjekte bakım hatası"));
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        Exists(fx, local).Should().BeTrue("bakım iki turda da düştü");
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, local).Should().BeFalse("bayrak kurulmamıştı: üçüncü turda bakım koştu, T R'ye taşındı");
+        var failures = fx.Log.Entries.Where(e => e.Message.Contains("yerel bakımı")).ToList();
+        failures.Should().HaveCount(2, "bakım iki turda düştü");
+        failures.Should().OnlyContain(e => e.Level == LogLevel.Warning);
+        failures[0].Exception.Should().NotBeNull("serinin ilk hatasında yığın izi");
+        failures[1].Exception.Should().BeNull("aynı seride yığın izi yinelenmez");
+        fx.Log.Entries.Should().ContainSingle(e => e.Message.Contains("Yerel bakım"))
+            .Which.Message.Should().Contain("1 bekleyen kopya");
     }
 
     [Fact]

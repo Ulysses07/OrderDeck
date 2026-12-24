@@ -131,8 +131,14 @@ public sealed class CustomerChangesPullService
     /// <summary>Son tur lisanssızdı (çıkış): aynı lisansla dönüşte izleme yeniden başlar (D3 incelemesi).</summary>
     private bool _licenseGap;
     private bool _identityKeysHealed;
-    /// <summary>Süreç başına bir kez: hedefi yerelde çözülen takılı bekleyen yönlendirmeler uygulandı (W8D madde 31).</summary>
+    /// <summary>Süreç başına bir kez: hedefi yerelde çözülen takılı bekleyen yönlendirmeler uygulandı (W8D madde 31). Ödeme akışı
+    /// yüzünden tutulan hedef kaldıkça kurulmaz (W9D madde 19).</summary>
     private bool _strandedPendingApplied;
+    /// <summary>Yerel bakımın ödeme akışı yüzünden tuttuğu hedefler (W9D madde 19): sonraki turlarda yalnız bunlar yeniden denenir,
+    /// aday taraması yinelenmez. Null: bakım bütün adayları tarar.</summary>
+    private IReadOnlyList<string>? _strandedHeldTargets;
+    /// <summary>N-2 deseni (W9D madde 21): yerel bakımın hata serisinde yığın izi bir kez; hatasız bir bakım seriyi bitirir.</summary>
+    private bool _strandedErrorLogged;
     private int _lastLegacyJobs = -1;
     private int _pagesThisRound;
     private bool _feedAdvancedThisRound;
@@ -611,7 +617,8 @@ public sealed class CustomerChangesPullService
     }
 
     /// <summary>U6 (süreç başına bir kez), U15 (her tur) ve takılı bekleyen yönlendirmeler (süreç başına bir kez, U15'ten sonra:
-    /// kalmış kilit satırı kapsamı düşürmesin). Hataları turu düşürmez.</summary>
+    /// kalmış kilit satırı kapsamı düşürmesin; ödeme akışı yüzünden tutulan hedef kalırsa sonraki turlarda yalnız o hedefler, W9D madde
+    /// 19). Hataları turu düşürmez.</summary>
     private void RunLocalMaintenance(string licenseKey)
     {
         if (!_identityKeysHealed)
@@ -643,23 +650,46 @@ public sealed class CustomerChangesPullService
             _log.LogWarning(ex, "Kalmış kilit satırı temizliği başarısız; sonraki turda yeniden");
         }
 
-        if (_strandedPendingApplied) return;
-        try
+        // W9D madde 24 (W8D inceleme K7): erken dönüş yok — bunun altına eklenecek bir bakım adımı ikinci turdan sonra da koşar.
+        if (!_strandedPendingApplied)
         {
-            // Göç 055, W8D madde 31 (w8 inceleme R4-1; T19W kaygı 2 (iii)): hedefi yerelde açık ama uygulanmamış bekleyen yönlendirme
-            // (ör. önceki sürüme dönüşte o sürüm hedefi açtı; yerelde silinmiş hedefe ödeme akışındayken boşalan kopya kira bitince)
-            // kendiliğinden tetiklenmez. Gönderilmiş kaynak taşınır (silinmiş hedefe taşıma kişisel veriyi düşürür), gönderilmemiş
-            // olan yeniden gönderime konur ve az sonraki gönderimin yanıtı taşır.
-            var moved = _sync.ApplyStrandedPending(_push.Watermark(licenseKey), _clock.UnixNow(), out var copies, out var labelTexts);
-            _strandedPendingApplied = true;
-            if (moved > 0)
-                _log.LogInformation(
-                    "Yerel bakım: hedefi yerelde olan {Moved} bekleyen kopya asıl kayda taşındı (KVKK: {Copies} kopya silinmiş asıl kayda taşınınca boşaldı, {LabelTexts} etiketin metni boşaltıldı)",
-                    moved, copies, labelTexts);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _log.LogWarning(ex, "Takılı bekleyen yönlendirmelerin yerel bakımı başarısız; sonraki turda yeniden");
+            try
+            {
+                // Göç 055, W8D madde 31 (w8 inceleme R4-1; T19W kaygı 2 (iii)): hedefi yerelde açık ama uygulanmamış bekleyen
+                // yönlendirme (ör. önceki sürüme dönüşte o sürüm hedefi açtı; yerelde silinmiş hedefe ödeme akışındayken boşalan kopya
+                // kira bitince) kendiliğinden tetiklenmez. Gönderilmiş kaynak taşınır (silinmiş hedefe taşıma kişisel veriyi düşürür),
+                // gönderilmemiş olan yeniden gönderime konur ve az sonraki gönderimin yanıtı taşır. W9D madde 19: ödeme akışı yüzünden
+                // tutulan hedef kaldıysa bayrak kurulmaz, sonraki turlarda yalnız o hedefler yeniden denenir.
+                var result = _sync.ApplyStrandedPending(_push.Watermark(licenseKey), _clock.UnixNow(), _strandedHeldTargets);
+                _strandedHeldTargets = result.HeldBusy.Count > 0 ? result.HeldBusy : null;
+                _strandedPendingApplied = _strandedHeldTargets is null;
+                if (result.Moved + result.CopiesScrubbed + result.LabelTextsScrubbed > 0)
+                    _log.LogInformation(
+                        "Yerel bakım: hedefi yerelde olan {Moved} bekleyen kopya asıl kayda taşındı (KVKK: {Copies} kopya silinmiş asıl kayda bağlı olduğu için silme kuralıyla boşaldı, {LabelTexts} etiketin metni boşaltıldı)",
+                        result.Moved, result.CopiesScrubbed, result.LabelTextsScrubbed);
+                if (result.Skipped > 0)
+                {
+                    // W9D madde 21 (W8D inceleme K3): hedef başına yalıtım; yalnız sayı, yığın izi serinin ilk hatasında (N-2 deseni).
+                    _log.LogWarning(_strandedErrorLogged ? null : result.FirstError,
+                        "Yerel bakım: {Skipped} hedefin bekleyen kopyaları uygulanamadı; geri alındı ve atlandı, öbürleri uygulandı (atlananı bir sonraki süreç açılışındaki bakım yeniden dener)",
+                        result.Skipped);
+                    _strandedErrorLogged = true;
+                }
+                else
+                    _strandedErrorLogged = false;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // N-2 deseni (W9D madde 21): hata serisinde yığın izi bir kez; hatasız bir bakım seriyi bitirir.
+                if (!_strandedErrorLogged)
+                {
+                    _strandedErrorLogged = true;
+                    _log.LogWarning(ex, "Takılı bekleyen yönlendirmelerin yerel bakımı başarısız; sonraki turda yeniden");
+                }
+                else
+                    _log.LogWarning("Takılı bekleyen yönlendirmelerin yerel bakımı yine başarısız ({Error}); sonraki turda yeniden",
+                        ex.GetType().Name);
+            }
         }
     }
 
