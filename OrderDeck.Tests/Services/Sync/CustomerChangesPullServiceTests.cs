@@ -1188,7 +1188,7 @@ public sealed class CustomerChangesPullServiceTests
         skips.Should().OnlyContain(e => e.Level == LogLevel.Warning);
         skips[0].Exception.Should().BeOfType<SqliteException>("adım hatası serisi atlama serisinin ilk yığın izini bastırmaz");
         skips[1].Exception.Should().BeNull("atlama serisinde yığın izi bir kez");
-        skips.Should().OnlyContain(e => e.Message.Contains("(SqliteException, SQLite 1)"),
+        skips.Should().OnlyContain(e => e.Message.Contains("(ilk hata: SqliteException, SQLite 1)"),
             "atlama uyarısı yığın izi olsun olmasın hata türünü ve SQLite kodunu (bozuk JSON: SQLITE_ERROR) yazar");
         skips.Should().OnlyContain(e => !e.Message.Contains(badCopy) && !e.Message.Contains(badTarget.ToString("N"))
                 && !e.Message.Contains(heldCopy) && !e.Message.Contains(heldTarget.ToString("N")),

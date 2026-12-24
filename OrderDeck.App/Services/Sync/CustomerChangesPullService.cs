@@ -677,7 +677,7 @@ public sealed class CustomerChangesPullService
                     // W9D madde 21 (W8D inceleme K3): hedef başına yalıtım. W10D madde 8 (W9D inceleme K2): sayı ve her zaman hata türü;
                     // yığın izi atlama serisinin ilk uyarısında (N-2 deseni, adım hatası serisinden ayrı bayrak). Id yazılmaz.
                     _log.LogWarning(_strandedSkipLogged ? null : result.FirstError,
-                        "Yerel bakım: {Skipped} hedefin bekleyen kopyaları uygulanamadı ({Error}); geri alındı ve atlandı, öbürleri uygulandı (atlananı bir sonraki süreç açılışındaki bakım yeniden dener)",
+                        "Yerel bakım: {Skipped} hedefin bekleyen kopyaları uygulanamadı (ilk hata: {Error}); geri alındı ve atlandı, öbürleri uygulandı (atlananı bir sonraki süreç açılışındaki bakım yeniden dener)",
                         result.Skipped, ErrorKind(result.FirstError));
                     _strandedSkipLogged = true;
                 }
@@ -695,7 +695,7 @@ public sealed class CustomerChangesPullService
                 }
                 else
                     _log.LogWarning("Takılı bekleyen yönlendirmelerin yerel bakımı yine başarısız ({Error}); sonraki turda yeniden",
-                        ex.GetType().Name);
+                        ErrorKind(ex));
             }
         }
     }

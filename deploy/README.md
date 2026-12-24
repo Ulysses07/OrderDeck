@@ -196,7 +196,9 @@ SalesSync__ForceEndSilenceMinutes=15
 # Artık kullanılmayan bir PC'nin eski sürümlü kopyası açılışı bekletiyorsa
 # etkinleştirmesini iptal et: Admin → Müşteriler → müşteri → lisansın "Detay"ı →
 # Aktivasyonlar bölümünde "Tümünü gör + yönet" → cihazın satırındaki "İptal Et"
-# (bilgisayarın kendi kaldırma isteği de aynı sonucu verir). Etkinleştirmesi
+# (bilgisayarın kendi kaldırma isteği de aynı sonucu verir; lisans detayındaki
+# "İptal" bölümünün "İptal Et"i değil, o bütün lisansı iptal eder ve müşteriye
+# e-posta gider). Etkinleştirmesi
 # iptal edilmiş ve iptalden sonra bir daha görülmeyen PC'nin kopyası sürüm
 # koşulunda sayılmaz ve listelenmez; çıktıda
 # "İptal edilmiş bilgisayarın kopyası (son 14 gün): N (sayılmaz)" satırında
@@ -1412,8 +1414,10 @@ Sunucu veritabanı geri yüklendiyse, silmeler yeniden uygulandıktan sonra her 
 silinmez: bilgisayar bütün müşterilerini yeniden gönderir, öbür bilgisayarların değişikliklerini
 baştan indirir. Bilgisayar geri yüklemeyi çoğu zaman kendisi anlar: sunucu onun akış imlecini geçersiz
 bulur (`CursorReset`) ve bilgisayar gönderimini de baştan alır. 055'li bir sürümle (ilk sürüm 0.9.16)
-ilk açılışta ise göç akış imlecini SQL'de sıfırladığı için bu işaret görülmez: geri yükleme sırasında
-kapalı olup ilk kez 055'li sürümle açılan bilgisayar, sunucunun kaybettiği müşteri satırlarını
+ilk açılışta ise göç akış imlecini SQL'de sıfırladığı için bu işaret görülmez: geri yüklenen sunucuya
+eski sürümle hiç bağlanmamış ve 055'li sürüme geçtikten sonra sunucuyla ilk teması geri yüklenen
+sunucuyla olan bilgisayar (geri yükleme sırasında kapalı olan da, açıkken sunucuya ulaşamayıp bu arada
+indirilmiş güncellemeyle yeniden başlayan da), sunucunun kaybettiği müşteri satırlarını
 kendiliğinden yeniden göndermez (yazım düzeltmesi spec 2026-12-22 §11; olasılık çok düşük, kabul
 edilen sınır).
 
