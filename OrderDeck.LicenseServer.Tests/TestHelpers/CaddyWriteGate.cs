@@ -102,6 +102,8 @@ public sealed class CaddyWriteGate : IAsyncDisposable
         var text = caddyfile.Replace("\r\n", "\n");
         var config = new StringBuilder("{\n\tauto_https off\n}\n\n");
         var snippets = Regex.Matches(text, @"^\([\w-]+\) \{\n.*?^\}\n", RegexOptions.Multiline | RegexOptions.Singleline);
+        // DİKKAT (Y33): geçici snippet Caddyfile'dan silinirken bu şart gevşetilmeli; sınıf SİLİNMEZ, çünkü kalıcı
+        // EmailLinkRoutingTests de izlenen Caddyfile'ı bu ön yüzle çalıştırıyor.
         if (!snippets.Any(m => m.Value.StartsWith($"({Snippet}) {{", StringComparison.Ordinal)))
             throw new InvalidOperationException($"Caddyfile'da ({Snippet}) snippet'i yok.");
         foreach (Match snippet in snippets) config.Append(snippet.Value).Append('\n');
