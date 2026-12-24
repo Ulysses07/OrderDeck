@@ -675,7 +675,7 @@ public void Silinmis_uyenin_kalan_damgasi_canli_blogu_gizlemez(string stamp) { /
 
 **Files:** yok (tohum betiği depoya girmez).
 
-- [ ] **Step 1: Kolları birleştir, tabanı tazele** — `<ROOT>`'ta `git merge feat/sirket-adina-fatura-masaustu`. Yazım düzeltme master'a girmediyse onun dalının son ucu da `git merge` ile alınır. Sonra `git fetch origin && git merge origin/master`; çakışma elle çözülür, rebase yok. Ardından denetimler (iş ≈ 67 saat, master bu arada ilerler):
+- [ ] **Step 1: Kolları birleştir, tabanı tazele** — `<ROOT>`'ta `git merge feat/sirket-adina-fatura-masaustu`. Yazım düzeltme master'a girmediyse onun dalının son ucu da `git merge` ile alınır. Sonra `git fetch origin && git merge origin/master`; çakışma elle çözülür, rebase yok. **Sıra notu (24.12, yönetici):** master birleştirmesi PR anına bırakılır ve yığının sırasıyla yapılır (#603'ün dalı → yazım düzeltme dalı → bu dal); yazım dalı master'ı almadan bu dal alırsa yazım dalına göre açılan PR'ın farkı master commit'leriyle kirlenir. 24.12'deki `git fetch`: master'da 054'ten sonra masaüstü göçü ve yeni EF göçü yok (yalnız #604 test düzeltmesi ve #605 iş akışı paketi). Ardından denetimler (iş ≈ 67 saat, master bu arada ilerler):
   - Bu PR'ın birleşmesinden önce `origin/master`'da 055 bulunur (yazım düzeltme birleşmiştir); yoksa PR DRAFT kalır.
   - `git ls-tree --name-only origin/master OrderDeck.Core/Storage/Migrations/` 056'yı göstermez; gösterirse bu işin göçü sıradaki boş numaraya taşınır (dosya adı, `SchemaVersion`, sürüm iddiaları, `UpTo(..)`) ve Görev 6 Step 4 yeniden koşulur.
   - `git grep -n "Be(5[5-9])" -- OrderDeck.Tests` çıktısında şema sürümü iddia eden her satır bu işin numarasını gösterir (master'dan gelen yeni test dahil).
