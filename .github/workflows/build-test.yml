@@ -194,9 +194,10 @@ jobs:
     # DB silmesi kritik yola ~15 dk ekledi, master'da iki koşu 60. dakikada
     # kesildi, deploy atlandı ve geri alma (#540) prod'a çıkamadı; silme arka
     # plana alındı (SqlServerContainerFixture).
-    # Parçalı dönemde bir parçanın beklenen süresi ~10 dk; 30 dk, beklenmedik bir
-    # yavaşlığın deploy'u (bu iş akışının başarısına bağlı) kilitlememesi için
-    # bol pay. Repo public: payın maliyeti yok.
+    # Parçalı dönemde ilişkisel parçalar 4 parçada 14-25 dk sürdü (2026-12), 6
+    # parçada daha kısa beklenir; güncel değer toplayıcının parça süreleri
+    # tablosundadır. 30 dk, beklenmedik bir yavaşlığın deploy'u (bu iş akışının
+    # başarısına bağlı) kilitlememesi için pay. Repo public: payın maliyeti yok.
     timeout-minutes: 30
     strategy:
       fail-fast: false

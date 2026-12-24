@@ -309,16 +309,17 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
         // koşar; partinin projeksiyon evresi (ApplyProjectionsAsync) izleyicide
         // güncellenen asıl kayıtları bulur (UpdatedCanonicalIds). Küme boşsa (yalnız
         // ekleyen parti) aynı geçiş referans evresiyle (ApplyReferencesAsync: taşıma,
-        // yeniden kanıt) tamamlanır, bugünkü yol: kilit ve işlem yok. Referans
-        // evresinden sonra küme bellekte yeniden hesaplanır; dolduysa parti kilitsiz
-        // kaydedilmez, kilitli yola geçer. Doluysa işlem açılır, küme DefaultTimeout
-        // (5 sn) içinde kilitlenir, izleyici temizlenir ve parti kilit altında taze
-        // okumayla bütünüyle yeniden uygulanır; referans evresi kümeyi değiştirmediği
-        // için ilk geçişte koşmaz, kopya ağırlıklı parti taşımaları iki kez ödemez.
-        // İkinci geçiş kilitli kümede olmayan bir satırı güncelliyorsa deneme geri
-        // alınır, küme genişler ve döngü bir kez daha dener; bitince 409. Kilit
-        // süresinde alınamazsa (SalesCommandRejection) bugünkü çakışma yanıtı,
-        // bilgisayar sonraki turda yeniden gönderir.
+        // yeniden kanıt) tamamlanır, bugünkü yol: kilit ve işlem yok. Küme projeksiyon
+        // evresinden sonra doluysa işlem açılır, küme DefaultTimeout (5 sn) içinde
+        // kilitlenir, izleyici temizlenir ve parti kilit altında taze okumayla
+        // bütünüyle yeniden uygulanır; referans evresi kümeyi değiştirmediği için ilk
+        // geçişte koşmaz, kopya ağırlıklı parti taşımaları iki kez ödemez. Savunma
+        // (kural koda bağlı): küme referans evresinden sonra da bellekte yeniden
+        // hesaplanır; dolduysa parti kilitsiz kaydedilmez, aynı kilitli yola geçer (bu
+        // seyrek yolda taşımalar iki kez yapılır). İkinci geçiş kilitli kümede olmayan
+        // bir satırı güncelliyorsa deneme geri alınır, küme genişler ve döngü bir kez
+        // daha dener; bitince 409. Kilit süresinde alınamazsa (SalesCommandRejection)
+        // bugünkü çakışma yanıtı, bilgisayar sonraki turda yeniden gönderir.
         // Paylaşımlı kipler birbirini beklemez: iki bilgisayarın itişi birbirine
         // takılmaz. Politika kapalıysa (yalnız yük ölçümünün tabanı) bugünkü yol.
         //
