@@ -1422,9 +1422,8 @@ public sealed class CustomerChangesPullServiceTests
     [InlineData(null)]
     public async Task Imlec_zaten_sifirsa_ya_da_bossa_yalniz_isaret_yazilir(long? seq)
     {
-        // F3 incelemesi (T9 S4/K4): imleç satırı var ama Seq'i zaten 0 (055 aynı sürümde geri sardı ya da önceki tur imleçle
-        // işaret arasında kesildi) ya da boş: akış zaten baştan okunur. İmleç yeniden yazılmaz, "imleç 0 → 0" bilgi satırı ve
-        // fazladan istek yok; yalnız işaret yazılır.
+        // F3 incelemesi (T9 S4/K4): imleç satırı var ama Seq'i zaten 0 (055 aynı sürümde geri sardı) ya da boş: akış zaten baştan
+        // okunur. İmleç yeniden yazılmaz, "imleç 0 → 0" bilgi satırı ve fazladan istek yok; yalnız işaret yazılır.
         var a = Guid.NewGuid();
         using var fx = Build(after => after == 0 ? Page(5, Item(a, "ornek_a", 5)) : Page(after));
         fx.Cursors.Upsert(CustomerChangesPullService.CursorName, Lisans, seq: seq);
@@ -1463,6 +1462,7 @@ public sealed class CustomerChangesPullServiceTests
         fx.Customers.GetById(a.ToString("N")).Should().NotBeNull("sıfırlanan sayfa uygulanır");
         fx.FeedCursor.Should().Be(5);
         (fx.Cursors.Get(InvoiceRewindMarker, Lisans)?.Seq).Should().Be(1, "sunucunun sıfırlaması geri sarmayı da karşıladı");
+        fx.Tracker.IsInitialCatchUpDoneFor(Lisans).Should().BeTrue("sıfırlanan sayfa akışı baştan okudu");
 
         var requests = fx.Http.Requests.Count;
         (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
@@ -1564,49 +1564,125 @@ public sealed class CustomerChangesPullServiceTests
     }
 
     [Fact]
-    public async Task Geri_sarmanin_isaret_yazimi_duserse_tur_yine_bastan_okur_isaret_sonraki_turda_yazilir()
+    public async Task Geri_sarmada_imlec_ve_isaret_tek_islemde_yazilir_isaret_duserse_imlec_de_yazilmaz()
     {
-        // F4D K1 (plan Görev 9 F4 kararı): imleç 0'a yazıldı ama işaretin yazımı düştü. Tur da 0'dan okur: bellek ile veritabanındaki
-        // imleç aynı kalır, önceki sürümün geçtiği blok aynı turda iner, tur akışı baştan okuduğu için ilk tam yetişme işareti konur.
-        // İşaret yazılmadığı için sonraki tur geri sarmayı yeniden yapar (bu nadir durumda akış bir kez daha baştan okunur) ve işareti
-        // yazar; ondan sonra akış bir daha baştan okunmaz.
+        // F5D K4 (plan Görev 9 F4 kararı, F5 incelemesiyle güncel): imleç 0 ve işaret TEK İŞLEMDE yazılır. İşaretin eklenmesi işlemin
+        // içinde düşerse (test veritabanındaki tetikleyici) imleç 0 da geri alınır: akış imleci kayıtlı değerinde, işaret yok; tur kayıtlı
+        // imleçten sürer ve ilk tam yetişme sayılmaz. "İmleç 0, işaret yok" yarım durumu oluşmaz (F4D K1'in "imleç yazıldı, işaret
+        // düştü → tur yine 0'dan okur" kolunun yerini alır). Tetikleyici kalkınca sonraki tur geri sarar, akışı baştan okur, işaret konur.
+        const string trigger = "test_isaret_yazimi_duser";
         var id = Guid.NewGuid();
         var vkn = TestVkn.NewValid();
+        using var fx = Build(after => after == 0 ? Page(9, InvoiceItem(id, vkn)) : Page(after));
+        var local = LocalRow(fx, "ornek", id);                     // önceki sürümün indirdiği satır: blok yok
+        fx.Cursors.Upsert(CustomerChangesPullService.CursorName, Lisans, seq: 9);
+        fx.Cursors.Get(InvoiceRewindMarker, Lisans).Should().BeNull("ön koşul: işaret satırı yok, yazımı bir ekleme");
+        using (var c = fx.Db.Open())
+            c.Execute($"""
+                CREATE TRIGGER {trigger} BEFORE INSERT ON SyncCursor WHEN NEW.Name = '{InvoiceRewindMarker}'
+                BEGIN SELECT RAISE(ABORT, 'test: işaretin eklenmesi düşer'); END;
+                """);
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp,
+            "geri sarmanın yazım hatası turu düşürmez");
+
+        Pulls(fx).Should().Equal(new long[] { 9 }, "işlem geri alındı: tur kayıtlı imleçten sürdü");
+        fx.FeedCursor.Should().Be(9, "işaret düşünce imleç 0 da yazılmadı (tek işlem)");
+        fx.Cursors.Get(InvoiceRewindMarker, Lisans).Should().BeNull("işaretin yazımı düştü");
+        fx.Customers.GetById(local)!.Invoice.Should().BeNull("ön koşul: geri sarılmadı");
+        fx.Tracker.IsInitialCatchUpDoneFor(Lisans).Should().BeFalse("geri sarılan akış okunmadı: ilk tam yetişme sayılmaz");
+        var warning = fx.Log.Entries.Should().ContainSingle(e => e.Level == LogLevel.Warning && e.Message.Contains("geri sarması")).Which;
+        warning.Exception.Should().BeOfType<SqliteException>();
+        warning.Message.Should().Contain("kayıtlı imleçten sürer").And.Contain("ilk tam yetişme sayılmaz");
+
+        using (var c = fx.Db.Open())
+            c.Execute($"DROP TRIGGER {trigger}");
+        var requests = fx.Http.Requests.Count;
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Pulls(fx, requests).Take(2).Should().Equal(new long[] { 9, 0 }, "sonraki tur geri sarar, akışı baştan okur");
+        (fx.Cursors.Get(InvoiceRewindMarker, Lisans)?.Seq).Should().Be(1);
+        fx.Customers.GetById(local)!.Invoice.Should().NotBeNull("önceki sürümün geçtiği blok indi");
+        fx.FeedCursor.Should().Be(9);
+        fx.Tracker.IsInitialCatchUpDoneFor(Lisans).Should().BeTrue("geri sarılan akış boş sayfaya kadar okundu");
+    }
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(null)]
+    public async Task Imlec_zaten_sifirken_isaretin_yazimi_duserse_uyari_bunu_ayri_soyler_tur_yetisir(long? seq)
+    {
+        // F5D K2 (plan Görev 9 F4 kararı, F5 incelemesiyle güncel): imleç zaten 0 ya da boş (sunucunun sıfırladığı sayfa da böyle):
+        // geri sarılacak imleç yok, yalnız işaret yazılır. Onun hatası turu düşürmez ve akış bu tur zaten baştan okunuyor: uyarı bunu
+        // ayrı iletiyle söyler ("kayıtlı imleçten sürer" demez), tur CaughtUp biter, ilk tam yetişme sayılır. İşaret sonraki turda yazılır.
+        var a = Guid.NewGuid();
         Action<FaultyFactory>? inject = null;
         Fixture? fixture = null;
         using var fx = fixture = Build(after =>
         {
-            if (after == 9) { var act = inject; inject = null; act?.Invoke(fixture!.CursorFaults); }
-            return after == 0 ? Page(9, InvoiceItem(id, vkn)) : Page(after);
+            if (after == 0) { var act = inject; inject = null; act?.Invoke(fixture!.CursorFaults); }
+            return after == 0 ? Page(5, Item(a, "ornek_a", 5)) : Page(after);
         });
-        var local = LocalRow(fx, "ornek", id);                     // önceki sürümün indirdiği satır: blok yok
-        fx.Cursors.Upsert(CustomerChangesPullService.CursorName, Lisans, seq: 9);
-        // Sayfa yanıtından sonraki imleç bağlantıları: birincisi geri sarmanın imleç yazımı (geçer), ikincisi işaretin yazımı (düşer).
-        inject = f => FailOpen(f, 2, new SqliteException("disk I/O error", 10));
+        fx.Cursors.Upsert(CustomerChangesPullService.CursorName, Lisans, seq: seq);
+        // Sayfa yanıtından sonraki ilk imleç bağlantısı = işaretin yazımı.
+        inject = f => f.FailNextOpen(new SqliteException("disk I/O error", 10));
 
-        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp,
+            "işaretin yazım hatası turu düşürmez");
 
-        Pulls(fx).Should().Equal(new long[] { 9, 0, 9 }, "imleç 0'a yazıldı: tur da akışı baştan okur");
-        fx.Customers.GetById(local)!.Invoice.Should().Be(new InvoiceBlock("Örnek Tekstil Ltd. Şti.", vkn, "Kadıköy",
-            EInvoiceDeclared: true, AddressSameAsShipping: true, City: null, District: null, Address: null), "blok aynı turda indi");
-        fx.FeedCursor.Should().Be(9);
-        fx.Cursors.Get(InvoiceRewindMarker, Lisans).Should().BeNull("işaretin yazımı düştü");
-        fx.Tracker.IsInitialCatchUpDoneFor(Lisans).Should().BeTrue("tur akışı baştan okudu");
+        Pulls(fx).Should().Equal(new long[] { 0, 5 }, "akış bu tur zaten baştan okundu");
+        fx.Cursors.Get(InvoiceRewindMarker, Lisans).Should().BeNull("ön koşul: işaretin yazımı düştü");
+        fx.Customers.GetById(a.ToString("N")).Should().NotBeNull();
+        fx.Tracker.IsInitialCatchUpDoneFor(Lisans).Should().BeTrue("akış bu tur baştan okundu: ilk tam yetişme sayılır");
         var warning = fx.Log.Entries.Should().ContainSingle(e => e.Level == LogLevel.Warning && e.Message.Contains("geri sarması")).Which;
-        warning.Exception.Should().BeOfType<SqliteException>();
-        warning.Message.Should().Contain("baştan okunur").And.NotContain("kayıtlı imleçten", "imleç 0'a yazıldı, tur ondan sürmedi");
+        warning.Exception.Should().BeOfType<SqliteException>("serinin ilk uyarısında yığın izi");
+        warning.Message.Should().Contain("işareti yazılamadı (SqliteException, SQLite 10)")
+            .And.Contain("akış bu tur zaten baştan okunuyor").And.NotContain("kayıtlı imleçten");
 
-        var requests = fx.Http.Requests.Count;
         (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
 
-        Pulls(fx, requests).Take(2).Should().Equal(new long[] { 9, 0 }, "işaret yazılmamıştı: sonraki tur geri sarmayı yeniden yapar");
-        (fx.Cursors.Get(InvoiceRewindMarker, Lisans)?.Seq).Should().Be(1);
-        fx.FeedCursor.Should().Be(9);
+        (fx.Cursors.Get(InvoiceRewindMarker, Lisans)?.Seq).Should().Be(1, "işaret sonraki turda yazıldı");
+    }
 
-        requests = fx.Http.Requests.Count;
+    [Fact]
+    public async Task Durmadan_sonraki_ikinci_gecis_geri_sarmayi_yaparsa_tur_ilk_tam_yetisme_sayilir()
+    {
+        // F5D K3: U5'in ikinci geçişi geri sarma bayrağını YENİDEN hesaplar. İlk geçişte geri sarmanın yazımı düştü (geçiş kayıtlı
+        // imleçten sürdü) ve akış gönderilmemiş kimlik sahibinde durdu; durmadan sonraki gönderim sahibi götürdü (filigran ilerledi).
+        // İkinci geçişte işaret hâlâ bekliyor: geri sarma bu kez yazılır, akış 0'dan boş sayfaya okunur. Tur ilk tam yetişme sayılır;
+        // ilk geçişin bayrağı ikinci geçişe taşınsaydı U14 beklemesi (MustWaitForFeed) bir tur daha boşuna sürerdi.
+        var canonical = Guid.NewGuid();
+        var holder = Guid.NewGuid();
+        var pushes = 0;
+        Action<FaultyFactory>? inject = null;
+        Fixture? fixture = null;
+        using var fx = fixture = Build(
+            after =>
+            {
+                if (after == 5) { var act = inject; inject = null; act?.Invoke(fixture!.CursorFaults); }
+                return after < 7 ? Page(7, Item(canonical, "ornek", 7)) : Page(after);
+            },
+            // Turun başındaki gönderim düşer → sahip gönderilmemiş kalır → akış durur (U5); durmadan sonraki gönderim sahibi götürür.
+            sync: () => Interlocked.Increment(ref pushes) == 1
+                ? throw new HttpRequestException("ağ yok")
+                : $$"""{"synced":1,"retroactiveMatches":0,"redirects":[{"id":"{{holder}}","canonicalId":"{{canonical}}"}]}""");
+        var local = LocalRow(fx, "Ornek", holder);
+        fx.Cursors.Upsert(CustomerChangesPullService.CursorName, Lisans, seq: 5);
+        // İlk geçişin sayfa yanıtından sonraki ilk imleç bağlantısı = geri sarmanın yazımı.
+        inject = f => f.FailNextOpen(new SqliteException("disk I/O error", 10));
+
         (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
 
-        FirstPullAfter(fx, requests).Should().Be(9, "işaret yazıldı: akış bir daha baştan okunmaz");
+        Pulls(fx).Should().Equal(new long[] { 5, 5, 0, 7 },
+            "ilk geçiş kayıtlı imleçten sürüp durdu; ikinci geçiş geri sardı ve akışı baştan boş sayfaya okudu");
+        fx.Log.Entries.Should().ContainSingle(e => e.Level == LogLevel.Warning && e.Message.Contains("geri sarması"),
+            "ön koşul: ilk geçişte geri sarmanın yazımı düştü");
+        pushes.Should().BeGreaterThanOrEqualTo(2, "ön koşul: durmadan sonraki gönderim sahibi götürdü");
+        Exists(fx, local).Should().BeFalse("ön koşul: sahip asıl kayda taşındı");
+        (fx.Cursors.Get(InvoiceRewindMarker, Lisans)?.Seq).Should().Be(1, "ikinci geçişte geri sarma yazıldı");
+        fx.FeedCursor.Should().Be(7);
+        fx.Tracker.IsInitialCatchUpDoneFor(Lisans).Should().BeTrue("ikinci geçiş akışı baştan okudu: bayrak yeniden hesaplanır");
+        fx.Tracker.LastCatchUpProgressAt.Should().BeNull("tam yetişme ilerlemeyi siler");
     }
 
     [Fact]

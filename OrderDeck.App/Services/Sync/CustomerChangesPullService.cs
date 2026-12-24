@@ -154,8 +154,9 @@ public sealed class CustomerChangesPullService
     private int _lastLegacyJobs = -1;
     private int _pagesThisRound;
     private bool _feedAdvancedThisRound;
-    /// <summary>Bu turda fatura geri sarması bekliyordu ama imleç 0'a yazılamadığı için akış 0'dan okunmadı (F4D S1,
-    /// <see cref="CompleteInvoiceRewind"/>): tur boş sayfaya varsa da ilk tam yetişme sayılmaz (<see cref="PullOnceCoreAsync"/>).</summary>
+    /// <summary>Bu turda fatura geri sarması bekliyordu ama imleç 0 ve işaret (tek işlem, F5D K4) yazılamadığı için akış 0'dan
+    /// okunmadı (F4D S1, <see cref="CompleteInvoiceRewind"/>): tur boş sayfaya varsa da ilk tam yetişme sayılmaz
+    /// (<see cref="PullOnceCoreAsync"/>).</summary>
     private bool _invoiceRewindMissedThisRound;
     /// <summary>N-2 deseni, fatura geri sarmasının yazım hatası serisi (F4D K2): yığın izi serinin ilk uyarısında bir kez; işaret
     /// yazılınca seri biter. Ortam hatası serisinden (<see cref="_environmentErrorLogged"/>) ve yerel bakımın serilerinden ayrı.</summary>
@@ -389,8 +390,9 @@ public sealed class CustomerChangesPullService
                 {
                     invoiceRewindPending = false;
                     var rewound = CompleteInvoiceRewind(licenseKey, after);
-                    // F4D S1: imleç 0'a yazılamadı, geçiş kayıtlı imleçten sürer — tur ilk tam yetişme sayılmaz. Sıfırlanan sayfa
-                    // ve zaten 0 olan imleç akışı baştan okur.
+                    // F4D S1: imleç ve işaret yazılamadı (tek işlem, F5D K4), geçiş kayıtlı imleçten sürer — tur ilk tam yetişme
+                    // sayılmaz. Sıfırlanan sayfa ve zaten 0 olan imleç akışı baştan okur. Atama (birikim değil): U5'in ikinci geçişi
+                    // bayrağı yeniden hesaplar (F5D K3).
                     _invoiceRewindMissedThisRound = after > 0 && !rewound;
                     if (rewound)
                     {
@@ -668,54 +670,52 @@ public sealed class CustomerChangesPullService
     /// Yeniden uygulama damga kurallarıyla zararsızdır.
     /// <para>Akış geçişinin içinde, turun ilk sayfasından sonra (F3 incelemesi T9 K1): sayfa KAYITLI imleçle istendi, sunucu
     /// yedekten döndüyse sıfırlamasını (<c>CursorReset</c>) bu turda da gördü; o zaman var olan yol koştu (akış ve gönderim
-    /// baştan, <paramref name="after"/> 0) ve burada yalnız işaret yazılır. Sıfırlama gelmediyse imleç 0 kaydedilir, işaret
-    /// yazılır ve akış 0'dan istenir (bedeli o turda bir fazla istek). İmleç zaten 0'sa ya da yoksa (taze kurulum; 055 aynı
-    /// sürümde geri sardı; önceki tur imleçle işaret arasında kesildi) yazım ve bilgi satırı yok, yalnız işaret (T9 S4/K4).</para>
+    /// baştan, <paramref name="after"/> 0) ve burada yalnız işaret yazılır. Sıfırlama gelmediyse imleç 0 ve işaret TEK İŞLEMDE
+    /// yazılır (F5D K4, <see cref="SyncCursorRepository.UpsertSeqPair"/>) ve akış 0'dan istenir (bedeli o turda bir fazla istek).
+    /// İmleç zaten 0'sa ya da yoksa (taze kurulum; 055 aynı sürümde geri sardı) yazım ve bilgi satırı yok, yalnız işaret
+    /// (T9 S4/K4).</para>
     /// <para><see cref="RequestFullResyncAsync"/>'ten farkı: gönderim imleci (<see cref="WpfCustomerProjectionSyncService.CursorName"/>),
     /// akış hata kayıtları, form imleci ve oynatma işareti (U14) değişmez; sunucu sıfırlamadıkça yerel satırlar yeniden
-    /// gönderilmez. Önce imleç, sonra işaret: arada kesilen tur sonraki turda bir kez daha geri sarar (zararsız). Günlükte kişi
-    /// verisi yok.</para>
+    /// gönderilmez. Günlükte kişi verisi yok.</para>
     /// <para>Yerel yazımın hatası turu düşürmez (T9 S2): günlüğe yazılır, işaret yazılmadığı için sonraki tur yeniden dener. Yığın
     /// izi hata serisinin ilk uyarısında bir kez, her uyarı hata türünü yazar; seri işaret yazılınca kapanır (F4D K2, sınıfın N-2
-    /// deseni; ortam hatası ve yerel bakım serilerinden ayrı). İmleç yazılamadıysa tur bu sayfayla (kayıtlı imleçten) sürer ve o tur
-    /// ilk tam yetişme sayılmaz (F4D S1, <see cref="PullOnceCoreAsync"/>). İmleç 0'a yazıldıysa ama işaret yazılamadıysa tur yine
-    /// 0'dan okur (F4D K1): bellek ile veritabanındaki imleç aynı kalır, işaret sonraki turda yeniden yazılır (bu nadir durumda akış
-    /// bir kez daha baştan okunur).</para>
+    /// deseni; ortam hatası ve yerel bakım serilerinden ayrı; iki uyarı da aynı seride). İmleçle işaretin işlemi düştüyse ikisi de
+    /// yazılmamıştır: tur bu sayfayla (kayıtlı imleçten) sürer ve o tur ilk tam yetişme sayılmaz (F4D S1,
+    /// <see cref="PullOnceCoreAsync"/>); "imleç 0, işaret yok" yarım durumu oluşmaz. Yalnız işaretin yazımı düştüyse (imleç zaten 0
+    /// ya da sunucu sıfırladı) akış bu tur zaten baştan okunur; uyarı bunu ayrı iletiyle söyler (F5D K2).</para>
     /// </summary>
     /// <param name="after">Turun ilk sayfasının istendiği imleç; sunucu sıfırladıysa 0 (sıfırlama yolu imleci zaten yazdı).</param>
-    /// <returns>true: imleç bu çağrıda 0'a yazıldı (işaret yazılamasa da), akış baştan istenmeli (bu sayfa uygulanmaz).</returns>
+    /// <returns>true: imleç 0 ve işaret bu çağrıda tek işlemde yazıldı (commit'ten sonra), akış baştan istenmeli (bu sayfa
+    /// uygulanmaz). false: geri sarılacak imleç yoktu ya da yazım düştü (hiçbiri yazılmadı).</returns>
     private bool CompleteInvoiceRewind(string licenseKey, long after)
     {
         var rewind = after > 0;
-        var cursorRewound = false;
         try
         {
             if (rewind)
-            {
-                _cursors.Upsert(CursorName, licenseKey, seq: 0);
-                cursorRewound = true;
-            }
-            _cursors.Upsert(InvoiceRewindMarkerName, licenseKey, seq: InvoiceRewindDone);
+                _cursors.UpsertSeqPair(licenseKey, (CursorName, 0), (InvoiceRewindMarkerName, InvoiceRewindDone));
+            else
+                _cursors.Upsert(InvoiceRewindMarkerName, licenseKey, seq: InvoiceRewindDone);
             _invoiceRewindErrorLogged = false;                 // N-2: işaret yazıldı, hata serisi bitti
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             var trace = _invoiceRewindErrorLogged ? null : ex; // F4D K2: yığın izi serinin ilk uyarısında
             _invoiceRewindErrorLogged = true;
-            if (cursorRewound)
+            if (rewind)
                 _log.LogWarning(trace,
-                    "Fatura bloğu için akış geri sarmasının işareti yazılamadı ({Error}); akış bu tur baştan okunur (imleç {After} → 0), işaret sonraki turda yeniden yazılır",
-                    ErrorKind(ex), after);
+                    "Fatura bloğu için akış geri sarması yazılamadı ({Error}); tur kayıtlı imleçten sürer ve ilk tam yetişme sayılmaz, sonraki turda yeniden denenir",
+                    ErrorKind(ex));
             else
                 _log.LogWarning(trace,
-                    "Fatura bloğu için akış geri sarması yazılamadı ({Error}); tur kayıtlı imleçten sürer, sonraki turda yeniden denenir",
+                    "Fatura bloğu geri sarmasının işareti yazılamadı ({Error}); akış bu tur zaten baştan okunuyor, işaret sonraki turda yeniden yazılır",
                     ErrorKind(ex));
-            return cursorRewound;
+            return false;                                      // F5D K4: tek işlem, hiçbiri yazılmadı
         }
         if (rewind)
             _log.LogInformation(
                 "Müşteri akışı fatura bloğu için bir kez baştan alınıyor (imleç {After} → 0); gönderim imleci değişmez", after);
-        return rewind;
+        return rewind;                                         // commit'ten sonra: imleç 0 ve işaret yazıldı
     }
 
     /// <summary>U6 (süreç başına bir kez), U15 (her tur) ve takılı bekleyen yönlendirmeler (süreç başına bir kez, U15'ten sonra:

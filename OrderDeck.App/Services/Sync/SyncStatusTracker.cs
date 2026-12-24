@@ -28,7 +28,9 @@ public readonly record struct SyncStatusSnapshot(
 /// <summary>
 /// Sunucuyla son başarılı yetişmenin tek kaydı (Faz 0, D2–D4). Faz 1'de tek kaynağı
 /// müşteri değişiklik akışı: bir tur akışı BOŞ sayfaya kadar durmadan uyguladıysa
-/// "diğer bilgisayarlara yetişildi". Durma (U5), meşgul müşteri (U13) ve hata yetişme sayılmaz.
+/// "diğer bilgisayarlara yetişildi". Durma (U5), meşgul müşteri (U13) ve hata yetişme sayılmaz;
+/// fatura geri sarması bekliyorken imleç yazılamadığı için akışı 0'dan okumayan tur da boş sayfaya
+/// varsa yetişme sayılmaz, yalnız ilerleme yazar (<see cref="CustomerChangesPullService"/>, F4D S1).
 /// Faz 2/3'te yayın, etiket, ödeme ve kargo çekmeleri de buraya yazacak.
 ///
 /// <para><see cref="BlockedOn"/>: akış aynı öğede uzun süredir (eşik turu) takılıysa o öğe —
@@ -37,8 +39,9 @@ public readonly record struct SyncStatusSnapshot(
 ///
 /// <para><see cref="LastCatchUpProgressAt"/>: akış bu turda ilerledi ama boş sayfaya varmadı
 /// (<see cref="CustomerPullOutcome.MorePending"/> — büyük ilk yetişme, CursorReset — ya da sayfalar
-/// uygulandıktan sonra 429/hata/takılma). Durum satırı (D2) bu bilgisayarı ilerleme taze kaldıkça
-/// "çevrimdışı" yerine "güncelleniyor" gösterir; tam yetişme ve lisans değişimi siler.</para>
+/// uygulandıktan sonra 429/hata/takılma; fatura geri sarması bekliyorken imleç yazılamadığı için akışı
+/// 0'dan okumayan tur boş sayfaya varsa da yalnız bunu yazar, F4D S1). Durum satırı (D2) bu bilgisayarı
+/// ilerleme taze kaldıkça "çevrimdışı" yerine "güncelleniyor" gösterir; tam yetişme ve lisans değişimi siler.</para>
 ///
 /// <para><see cref="TrackingSince"/>: izlemenin başladığı an (kuruluş, lisansın ilk görülmesi ya da lisans değişimi). Hiç
 /// yetişemeyen süreç de çevrimdışı görünebilsin diye durum satırının son dayanağı (I-1).</para>
@@ -76,7 +79,8 @@ public sealed class SyncStatusTracker
     public DateTimeOffset? LastCatchUpProgressAt { get { lock (_gate) return _catchUpProgress; } }
     public bool IsInitialCatchUpDone => LastPullOkAt is not null;
 
-    /// <summary>Bu süreçte <paramref name="licenseKey"/>'in akışı boş sayfaya kadar yetişti mi.</summary>
+    /// <summary>Bu süreçte <paramref name="licenseKey"/>'in akışı boş sayfaya kadar yetişti mi (fatura geri sarması bekliyorken imleç
+    /// yazılamadığı için akışı 0'dan okumayan tur boş sayfaya varsa da sayılmaz; <see cref="CustomerChangesPullService"/>, F4D S1).</summary>
     public bool IsInitialCatchUpDoneFor(string licenseKey)
     {
         lock (_gate)
@@ -96,7 +100,9 @@ public sealed class SyncStatusTracker
     }
 
     /// <summary>Tur akışı ilerletti ama boş sayfaya varmadı (sayfa sınırı, ya da sayfalar uygulanıp
-    /// sonra 429/hata/takılma): yetişme sürüyor. Yetişme sayılmaz — <see cref="LastPullOkAt"/> değişmez.</summary>
+    /// sonra 429/hata/takılma; fatura geri sarması bekliyorken imleç yazılamadığı için akışı 0'dan okumayan tur boş sayfaya varsa da
+    /// yalnız bunu yazar, <see cref="CustomerChangesPullService"/>, F4D S1): yetişme sürüyor. Yetişme sayılmaz —
+    /// <see cref="LastPullOkAt"/> değişmez.</summary>
     public void MarkCatchUpProgress(DateTimeOffset at)
     {
         lock (_gate) _catchUpProgress = at;

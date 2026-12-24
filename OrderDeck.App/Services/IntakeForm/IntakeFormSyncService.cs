@@ -149,8 +149,10 @@ public sealed class IntakeFormSyncService
     /// SONRA: önce sunucu gerçeği iner. Doldurma kipinde form yalnız onun bıraktığı boşluğu doldurur
     /// (U14); damgalı kipte sırayla kullanılan bilgisayar, başka bilgisayarın aynı form için gönderdiği
     /// (eşit damgalı) sonucu indirmeden formu kendi yerel durumuyla işleyip türetilen değerde (grup)
-    /// ayrışmaz (C2 kalite incelemesi). İzleyici yalnız akış boş sayfaya ulaşınca kurulur — büyük
-    /// lisansta ilk yetişme birkaç tur sürebilir; bekleme <see cref="FeedWaitLogAfterSeconds"/>'ı aşarsa
+    /// ayrışmaz (C2 kalite incelemesi). İzleyici yalnız akış boş sayfaya ulaşınca kurulur (fatura geri
+    /// sarması bekliyorken imleç yazılamadığı için akışı 0'dan okumayan tur boş sayfaya varsa da kurmaz,
+    /// yalnız ilerleme yazar: <see cref="CustomerChangesPullService"/>, F4D S1) — büyük lisansta ilk
+    /// yetişme birkaç tur sürebilir; bekleme <see cref="FeedWaitLogAfterSeconds"/>'ı aşarsa
     /// bir kez bilgi günlüğü. İzleyicisiz kurulum (testler) beklemez.</summary>
     private bool MustWaitForFeed(string licenseKey)
     {
