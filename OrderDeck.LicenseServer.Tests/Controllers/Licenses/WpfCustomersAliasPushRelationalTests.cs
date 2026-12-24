@@ -3,7 +3,6 @@ using System.Net.Http.Json;
 using FluentAssertions;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
@@ -80,7 +79,7 @@ public sealed class WpfCustomersAliasPushRelationalTests : IAsyncLifetime
             fullName = pushedName, fullNameChangedAt = pushedAt, updatedAt = pushedAt, format = 2,
         };
         Task<HttpResponseMessage> push;
-        await using (var fix = await LockHolder.AcquireAsync(_cs, licenseId, [wrong]))
+        await using (var fix = await LockHolder.CustomersAsync(_cs, licenseId, [wrong], SalesCommandLock.ExclusiveMode))
         {
             // Düzeltmenin yazımı itişten önce izleyicide hazırlanır (kaydedilmez): bekleyen görüldükten sonra yalnız kayıt ve
             // commit kalır, itişin 5 sn'lik bekleme sınırına yük altında da sığar.
@@ -256,58 +255,5 @@ public sealed class WpfCustomersAliasPushRelationalTests : IAsyncLifetime
             // Yoklama durduruldu; sonuç zaten belli.
         }
         return false;
-    }
-
-    /// <summary>
-    /// Yazım düzeltmesinin yerine testin kendi işleminde tuttuğu ÖZEL müşteri kilidi, üretimdeki yardımcıyla
-    /// (<see cref="SalesCommandLock.AcquireCustomersAsync"/>). Bağlam (<see cref="Db"/>) aynı işlemdedir;
-    /// <see cref="CommitAsync"/> yazımı kaydedip commit eder, çıkış geri alır. İkisi de kilidi bırakır.
-    /// </summary>
-    private sealed class LockHolder : IAsyncDisposable
-    {
-        private readonly IDbContextTransaction _transaction;
-        private bool _finished;
-
-        private LockHolder(LicenseDbContext db, IDbContextTransaction transaction)
-        {
-            Db = db;
-            _transaction = transaction;
-        }
-
-        public LicenseDbContext Db { get; }
-
-        public static async Task<LockHolder> AcquireAsync(
-            string connectionString, Guid licenseId, IReadOnlyCollection<Guid> customers)
-        {
-            var db = new LicenseDbContext(
-                new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connectionString).Options);
-            var holder = new LockHolder(db, await db.Database.BeginTransactionAsync());
-            try
-            {
-                await SalesCommandLock.AcquireCustomersAsync(db, licenseId, customers, TimeSpan.FromSeconds(5),
-                    CancellationToken.None, SalesCommandLock.ExclusiveMode);
-                return holder;
-            }
-            catch
-            {
-                await holder.DisposeAsync();
-                throw;
-            }
-        }
-
-        public async Task CommitAsync()
-        {
-            await Db.SaveChangesAsync();
-            await _transaction.CommitAsync();
-            _finished = true;
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            if (!_finished) await _transaction.RollbackAsync();
-            _finished = true;
-            await _transaction.DisposeAsync();
-            await Db.DisposeAsync();
-        }
     }
 }

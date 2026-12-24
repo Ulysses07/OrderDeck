@@ -411,6 +411,7 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
 
         Task<HttpResponseMessage> push;
         bool waited;
+        int writesBeforeLock;
         await using (var holder = new LicenseDbContext(
                          new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(_cs).Options))
         {
@@ -419,6 +420,8 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
                 holder, licenseId, [a], TimeSpan.FromSeconds(5), CancellationToken.None, SalesCommandLock.ExclusiveMode);
             push = Task.Run(() => client.PostAsJsonAsync(Url(licenseId), new { customers = new[] { Item(b, "Mehmet") } }));
             waited = await WaitsOnLockAsync(push);
+            // Sayaç bekleme görüldüğü an örneklenir: kilit bırakılmadan önceki yazımlar yalnız kilitsiz referans evresinindir.
+            writesBeforeLock = _referenceWrite.Writes;
             await held.RollbackAsync();
         }
         var resp = await push.WaitAsync(TimeSpan.FromSeconds(30));
@@ -426,7 +429,8 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
         waited.Should().BeTrue("referans evresinde değişen asıl kayıt kümeye girer: parti A'nın müşteri kilidini bekler");
-        _referenceWrite.Writes.Should().Be(2, "kilitsiz ilk geçişte ve kilit altındaki taze geçişte");
+        writesBeforeLock.Should().BeGreaterThanOrEqualTo(1, "kilitsiz referans evresinin yazımı partiyi kilide gönderdi");
+        _referenceWrite.Writes.Should().BeGreaterThan(writesBeforeLock, "kilit altındaki taze geçiş yeniden uyguladı");
         (await resp.Content.ReadFromJsonAsync<SyncBody>())!.Redirects.Should().ContainSingle()
             .Which.Should().Be(new RedirectBody(b, a));
         using var verify = _factory.Services.CreateScope();

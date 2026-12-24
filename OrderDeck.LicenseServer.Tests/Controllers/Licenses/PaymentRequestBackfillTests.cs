@@ -133,11 +133,14 @@ public sealed class PaymentRequestBackfillTests
         (await kit.RecordAsync(recordId))!.Members.Select(m => m.WpfCustomerId)
             .Should().BeEquivalentTo([canonical, sibling, purged, raw], "istemcinin kümesi ∪ sunucunun grubu (silinmişler dahil)");
         var license = kit.LicenseId.ToString();
-        _logged.Log.Messages
+        var lines = _logged.Log.Messages
             .Where(m => m.Contains("payment-requests/backfill", StringComparison.Ordinal)
                 && m.Contains(license, StringComparison.Ordinal))
-            .Should().NotContain(m => m.Contains("kilitlenmemiş", StringComparison.Ordinal),
-                "ilk küme sahibin sunucu grubunu taşır: kilitlenmemiş üye çıkmaz, parti yinelenmez");
+            .ToList();
+        lines.Should().ContainSingle(m => m.Contains("kayıt yazıldı", StringComparison.Ordinal),
+            "karşılaştırma kolu: süzgeç bu lisansın satırlarını topluyor ve değerlendirme bir kez kaydedildi");
+        lines.Should().NotContain(m => m.Contains("kilitlenmemiş", StringComparison.Ordinal),
+            "ilk küme sahibin sunucu grubunu taşır: kilitlenmemiş üye çıkmaz, parti yinelenmez");
     }
 
     /// <summary>

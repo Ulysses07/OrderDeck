@@ -687,7 +687,8 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         }
 
         status.Should().Be(HttpStatusCode.InternalServerError, "kaydetmeyen denetim Kaldır'ı yazımsız bir 204'e çevirmez");
-        root.Should().BeOfType<InvalidOperationException>();
+        root.Should().BeOfType<InvalidOperationException>().Which.Message.Should().Contain("Kaldır'ının kaydı yapılmadı",
+            "düşen, Kaldır'ın korumasıdır: başka bir InvalidOperationException değil");
         (await AliasRowAsync(kit, alias.Id)).RemovedAt.Should().BeNull("hiçbir şey yazılmaz: takma ad etkin kalır");
         (await RemovalAuditsAsync(kit)).Should().BeEmpty();
     }
@@ -840,26 +841,6 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         (await kit.StaffAsync(sections)).Client;
 
     private static JsonElement Parse(string raw) => JsonSerializer.Deserialize<JsonElement>(raw, Web);
-
-    /// <summary>Kaydetmeyen denetim servisi: istisnayı yutan ya da kaydı sonraya bırakan bir sürümün eşi. Hiçbir şey yazmaz,
-    /// izleyiciye de eklemez.</summary>
-    private sealed class UnsavedAudit : IAuditService
-    {
-        public Task LogAsync(
-            string eventType, string targetType, string? targetId, object? details = null, CancellationToken ct = default) =>
-            Task.CompletedTask;
-
-        public Task LogLoginAsync(Guid adminId, string username, string? ipAddress, CancellationToken ct = default) =>
-            Task.CompletedTask;
-
-        public Task LogLogoutAsync(Guid adminId, string username, string? ipAddress, CancellationToken ct = default) =>
-            Task.CompletedTask;
-
-        public Task LogCustomerEventAsync(
-            Guid customerId, string customerEmail, string eventType, string targetType, string? targetId, object? details,
-            string? ipAddress, CancellationToken ct = default) =>
-            Task.CompletedTask;
-    }
 
     private static IEnumerable<string> FieldsOf(JsonElement element) => element.EnumerateObject().Select(p => p.Name);
 
