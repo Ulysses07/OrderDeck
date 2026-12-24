@@ -25,7 +25,8 @@ public enum CustomerPullOutcome
     /// akış sonraki turda kaldığı yerden sürer. Yetişme sayılmaz; izleyiciye yetişme ilerlemesi
     /// olarak işlenir (<see cref="SyncStatusTracker.MarkCatchUpProgress"/>, D2).</summary>
     MorePending,
-    /// <summary>Akış boş sayfaya kadar uygulandı; <see cref="SyncStatusTracker"/>'a işlendi.</summary>
+    /// <summary>Akış boş sayfaya kadar uygulandı; <see cref="SyncStatusTracker"/>'a işlendi (fatura geri sarması bekliyorken akışı
+    /// 0'dan okuyamayan turda yalnız yetişme ilerlemesi olarak, F4D S1).</summary>
     CaughtUp,
 }
 
@@ -72,7 +73,8 @@ public enum CustomerPullOutcome
 /// yetişme ilerlemesi yazılır — durum satırı ilerleyen bilgisayarı çevrimdışı göstermez. Turun
 /// BAŞINDAKİ, akıştan ÖNCE koşan gönderim de aynı şekilde sayılır (son inceleme M-1): ilk kurulumun
 /// uzun biçim-2 resend'i akışın ilk sayfasına varmadan üç dakikayı geçerse durum satırı yine
-/// "Çevrimdışı" demesin — sunucuya gerçekten ulaşılıyor.</para>
+/// "Çevrimdışı" demesin — sunucuya gerçekten ulaşılıyor. Fatura geri sarması bekliyorken imleci yazılamadığı için akışı 0'dan
+/// okumayan tur da boş sayfaya varsa bile yalnız ilerleme yazar, ilk tam yetişme sayılmaz (F4D S1, <see cref="CompleteInvoiceRewind"/>).</para>
 ///
 /// <para><b>Gönderimin hatası:</b> gönderim HTTP hatasını kendisi yutar (imleç ilerlemez) ama
 /// yerel SQLite hatası çıkabilir. Çağrı korunur: tur başarısız sayılır, akış yine uygulanır (KVKK
@@ -152,6 +154,12 @@ public sealed class CustomerChangesPullService
     private int _lastLegacyJobs = -1;
     private int _pagesThisRound;
     private bool _feedAdvancedThisRound;
+    /// <summary>Bu turda fatura geri sarması bekliyordu ama imleç 0'a yazılamadığı için akış 0'dan okunmadı (F4D S1,
+    /// <see cref="CompleteInvoiceRewind"/>): tur boş sayfaya varsa da ilk tam yetişme sayılmaz (<see cref="PullOnceCoreAsync"/>).</summary>
+    private bool _invoiceRewindMissedThisRound;
+    /// <summary>N-2 deseni, fatura geri sarmasının yazım hatası serisi (F4D K2): yığın izi serinin ilk uyarısında bir kez; işaret
+    /// yazılınca seri biter. Ortam hatası serisinden (<see cref="_environmentErrorLogged"/>) ve yerel bakımın serilerinden ayrı.</summary>
+    private bool _invoiceRewindErrorLogged;
     /// <summary>Bu turda silmelerle metni boşaltılan etiket sayısı (§9, W2-02; ayar kapalıyken hep 0). Geç bağlanan kopyanınki
     /// (<see cref="_lateCopiesScrubbedThisRound"/>) ve yerelde silinmiş asıl kayda taşınan kopyanınki (W7I inceleme S2) dahil.</summary>
     private int _labelTextsScrubbedThisRound;
@@ -176,7 +184,8 @@ public sealed class CustomerChangesPullService
 
     /// <summary>Bu süreçte akışın boş sayfaya kadar uygulandığı (takılmadan yetiştiği) tur sayısı. Satış akışı, bekleyen
     /// müşterinin yönlendirmesini ancak bu sayı ilerledikçe "gelmedi" sayar (spec 2026-10-13 §5.4; projeksiyonu olmayan
-    /// Id'ye müşteri akışı hiç yönlendirme getirmez).</summary>
+    /// Id'ye müşteri akışı hiç yönlendirme getirmez). Fatura geri sarmasını yapamayan tur da sayılır (F4D S1): ileri akış boş sayfaya
+    /// kadar uygulandı; geri sarma yalnız önceki sürümün geçtiği fatura blokları içindir.</summary>
     internal long CaughtUpRounds => Interlocked.Read(ref _caughtUpRounds);
 
     private BlockKey? _block;
@@ -276,6 +285,7 @@ public sealed class CustomerChangesPullService
         RunLocalMaintenance(licenseKey);
         _pagesThisRound = 0;
         _feedAdvancedThisRound = false;
+        _invoiceRewindMissedThisRound = false;
         _labelTextsScrubbedThisRound = 0;
         _lateCopiesScrubbedThisRound = 0;
         _purgeDecisionsThisRound = 0;
@@ -326,7 +336,12 @@ public sealed class CustomerChangesPullService
         if (outcome == CustomerPullOutcome.CaughtUp)
         {
             Interlocked.Increment(ref _caughtUpRounds);
-            _tracker.MarkPullSucceeded(DateTimeOffset.UtcNow, licenseKey);
+            // F4D S1 (plan Görev 9 F4 kararı): fatura geri sarması bekliyordu ama tur akışı 0'dan okumadı (imleç yazılamadı). Boş
+            // sayfaya varsa da ilk tam yetişme sayılmaz, yalnız ilerleme: U14 beklemesi (MustWaitForFeed: fatura yetişmesi, form
+            // senkronu), durum satırı ve yayın başlatma sorusu geri sarılan akış okunana dek bekler; başka bilgisayarın kaldırdığı
+            // blok eski formla geri yazılmaz (Review Focus 4). Tur sayısı ve miras ödeme işi sayımı sürer (CaughtUpRounds).
+            if (_invoiceRewindMissedThisRound) _tracker.MarkCatchUpProgress(DateTimeOffset.UtcNow);
+            else _tracker.MarkPullSucceeded(DateTimeOffset.UtcNow, licenseKey);
             LogLegacyPaymentJobs();
         }
 
@@ -373,7 +388,11 @@ public sealed class CustomerChangesPullService
                 if (invoiceRewindPending)
                 {
                     invoiceRewindPending = false;
-                    if (CompleteInvoiceRewind(licenseKey, after))
+                    var rewound = CompleteInvoiceRewind(licenseKey, after);
+                    // F4D S1: imleç 0'a yazılamadı, geçiş kayıtlı imleçten sürer — tur ilk tam yetişme sayılmaz. Sıfırlanan sayfa
+                    // ve zaten 0 olan imleç akışı baştan okur.
+                    _invoiceRewindMissedThisRound = after > 0 && !rewound;
+                    if (rewound)
                     {
                         after = 0;
                         continue;                             // akış baştan: bu sayfa uygulanmaz (o turda bir fazla istek)
@@ -656,24 +675,42 @@ public sealed class CustomerChangesPullService
     /// akış hata kayıtları, form imleci ve oynatma işareti (U14) değişmez; sunucu sıfırlamadıkça yerel satırlar yeniden
     /// gönderilmez. Önce imleç, sonra işaret: arada kesilen tur sonraki turda bir kez daha geri sarar (zararsız). Günlükte kişi
     /// verisi yok.</para>
-    /// <para>Yerel yazımın hatası turu düşürmez (T9 S2): günlüğe yazılır, tur bu sayfayla (kayıtlı imleçten) sürer; işaret
-    /// yazılmadığı için sonraki tur yeniden dener.</para>
+    /// <para>Yerel yazımın hatası turu düşürmez (T9 S2): günlüğe yazılır, işaret yazılmadığı için sonraki tur yeniden dener. Yığın
+    /// izi hata serisinin ilk uyarısında bir kez, her uyarı hata türünü yazar; seri işaret yazılınca kapanır (F4D K2, sınıfın N-2
+    /// deseni; ortam hatası ve yerel bakım serilerinden ayrı). İmleç yazılamadıysa tur bu sayfayla (kayıtlı imleçten) sürer ve o tur
+    /// ilk tam yetişme sayılmaz (F4D S1, <see cref="PullOnceCoreAsync"/>). İmleç 0'a yazıldıysa ama işaret yazılamadıysa tur yine
+    /// 0'dan okur (F4D K1): bellek ile veritabanındaki imleç aynı kalır, işaret sonraki turda yeniden yazılır (bu nadir durumda akış
+    /// bir kez daha baştan okunur).</para>
     /// </summary>
     /// <param name="after">Turun ilk sayfasının istendiği imleç; sunucu sıfırladıysa 0 (sıfırlama yolu imleci zaten yazdı).</param>
-    /// <returns>true: imleç 0'a alındı, akış baştan istenmeli (bu sayfa uygulanmaz).</returns>
+    /// <returns>true: imleç bu çağrıda 0'a yazıldı (işaret yazılamasa da), akış baştan istenmeli (bu sayfa uygulanmaz).</returns>
     private bool CompleteInvoiceRewind(string licenseKey, long after)
     {
         var rewind = after > 0;
+        var cursorRewound = false;
         try
         {
-            if (rewind) _cursors.Upsert(CursorName, licenseKey, seq: 0);
+            if (rewind)
+            {
+                _cursors.Upsert(CursorName, licenseKey, seq: 0);
+                cursorRewound = true;
+            }
             _cursors.Upsert(InvoiceRewindMarkerName, licenseKey, seq: InvoiceRewindDone);
+            _invoiceRewindErrorLogged = false;                 // N-2: işaret yazıldı, hata serisi bitti
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _log.LogWarning(ex,
-                "Fatura bloğu için akış geri sarması yazılamadı; tur kayıtlı imleçten sürer, sonraki turda yeniden denenir");
-            return false;
+            var trace = _invoiceRewindErrorLogged ? null : ex; // F4D K2: yığın izi serinin ilk uyarısında
+            _invoiceRewindErrorLogged = true;
+            if (cursorRewound)
+                _log.LogWarning(trace,
+                    "Fatura bloğu için akış geri sarmasının işareti yazılamadı ({Error}); akış bu tur baştan okunur (imleç {After} → 0), işaret sonraki turda yeniden yazılır",
+                    ErrorKind(ex), after);
+            else
+                _log.LogWarning(trace,
+                    "Fatura bloğu için akış geri sarması yazılamadı ({Error}); tur kayıtlı imleçten sürer, sonraki turda yeniden denenir",
+                    ErrorKind(ex));
+            return cursorRewound;
         }
         if (rewind)
             _log.LogInformation(
@@ -761,8 +798,8 @@ public sealed class CustomerChangesPullService
         }
     }
 
-    /// <summary>Yerel bakımın atlama uyarısındaki hata türü (W10D madde 8): türün adı, SQLite hatasında <c>SqliteErrorCode</c> da.
-    /// İleti yazılmaz (kişi verisi taşıyabilir).</summary>
+    /// <summary>Yerel bakımın ve fatura geri sarmasının (F4D K2) uyarılarındaki hata türü (W10D madde 8): türün adı, SQLite hatasında
+    /// <c>SqliteErrorCode</c> da. İleti yazılmaz (kişi verisi taşıyabilir).</summary>
     private static string ErrorKind(Exception? ex) => ex switch
     {
         null => "bilinmiyor",
