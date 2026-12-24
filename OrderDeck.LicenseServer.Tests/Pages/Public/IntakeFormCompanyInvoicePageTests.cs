@@ -328,7 +328,8 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
     /// mantığı metinden tam ifadesiyle bağlı (F2S incelemesi S2/K1). Yüklemede ilk çizimin koştuğu (hemen çağrılan
     /// fonksiyon, tek erken dönüş olan koruma, son ve koşulsuz deyim olan ilk çizim çağrısı)
     /// <see cref="Ilk_cizim_betigi_tur_ve_ayni_kutusu_degisince_uc_kabi_yeniden_atar"/>'ta metinden bağlı; bu üç atamanın
-    /// dışındaki hidden yazımları (bileşik atama, köşeli ya da öznitelik biçimi) da orada aranır. Sayfanın betikleri nonce
+    /// dışındaki hidden yazımları (mantıksal bileşik atama: <c>||=</c>, <c>&amp;&amp;=</c>, <c>??=</c>; tırnaklı köşeli ya da
+    /// öznitelik biçimi) da orada aranır. Sayfanın betikleri nonce
     /// taşımıyor (CSP <c>script-src 'unsafe-inline'</c>, deploy/Caddyfile): bu betik ana betikle aynı biçimde,
     /// öznitelikleri aynı. Anahtar kapalıyken çizilmez.</summary>
     [Fact]
@@ -348,8 +349,9 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
         // Yani personalPart.hidden = c, companyPart.hidden = !c, invAddrPart.hidden = !(c && !s) (syncInvoice'ın kuralı).
         // Sağ taraflar boşluğu tekleştirilmiş metinden birebir; ters çevrilmiş bir atama düşer. Atama ifadesi boşluktan
         // bağımsız ve karşılaştırmayı (==) dışarıda tutar: boşluksuz yazılmış dördüncü bir atama da sayılır. Yalnız düz
-        // atamayı okur: düz atamanın yerine yazılmış bileşik atama (||= gibi) eksik atama olarak düşer. Eklenmiş bileşik
-        // atamayı ve köşeli ya da öznitelik yazımını ikinci test bağlar.
+        // atamayı okur: düz atamanın yerine yazılmış bileşik atama (||= gibi) eksik atama olarak düşer. Eklenmiş mantıksal
+        // bileşik atamayı (||=, &&=, ??=) ve tırnaklı 'hidden' dizesiyle yapılan köşeli ya da öznitelik yazımını ikinci test
+        // bağlar.
         var c = VarOf(text, "kindCompany");
         var s = VarOf(text, "Input_InvoiceAddressSameAsShipping");
         Regex.Matches(text, "(\\w+)\\.hidden\\s*=(?!=)\\s*([^;]+);")
@@ -383,7 +385,9 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
     /// çağrılan bir fonksiyondur (<c>(function () {</c> … <c>})();</c>); betikteki tek <c>return</c> korumanınkidir, yani
     /// erken dönüş yalnız altı öğeden biri eksikse olur; ilk çizim çağrısı fonksiyonun son ve koşulsuz deyimidir, yani
     /// korumadan ve iki dinleyici kaydından sonra gelir: metin "aynı" kutusunun kaydı, çağrı ve <c>})();</c> ile biter
-    /// (yoruma alınmış ya da koşula bağlanmış çağrı düşer).</summary>
+    /// (koşula bağlanmış çağrı düşer). Betikte yorum da yoktur (F6S incelemesi S1/K1): boşluk tekleşince satır sınırı
+    /// kaybolur, önceki deyimle aynı satırda başlayan bir satır yorumu çağrıyı, korumayı ya da bir kaydı metinden
+    /// görünmeden kapatabilirdi.</summary>
     [Fact]
     public async Task Ilk_cizim_betigi_tur_ve_ayni_kutusu_degisince_uc_kabi_yeniden_atar()
     {
@@ -395,6 +399,9 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
 
         text.Should().StartWith("(function () {", "betik bir fonksiyon ifadesidir:\n" + text)
             .And.EndWith("})();", "ve hemen çağrılır: çağrısız fonksiyon ifadesi hiç koşmaz");
+        text.Should().NotContain("//", "betikte satır yorumu yok: boşluk tekleşince satır sınırı kaybolur, önceki deyimle aynı "
+                + "satırda başlayan bir yorum çağrıyı, korumayı ya da bir kaydı metinden görünmeden kapatabilirdi")
+            .And.NotContain("/*", "blok yorumu da yok (betiğin açıklaması çizilmeyen Razor yorumunda)");
         var guard = $"if (!{personal} || !{company} || !{same} || !{VarOf(text, "personalPart")} || "
                     + $"!{VarOf(text, "companyPart")} || !{VarOf(text, "invAddrPart")}) return;";
         text.Should().Contain(guard,
