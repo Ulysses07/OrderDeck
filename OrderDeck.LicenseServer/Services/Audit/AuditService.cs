@@ -9,7 +9,8 @@ namespace OrderDeck.LicenseServer.Services.Audit;
 /// <summary>
 /// Denetim satırı yazıcısı (<see cref="IAuditService"/>). Her çağrı satırı istek kapsamındaki bağlama ekler ve o bağlamın
 /// <c>SaveChangesAsync</c>'ini çağırır: çağıranın işleminde kaydeder, istisnayı yutmaz (sözleşme
-/// <see cref="IAuditService.LogCustomerEventAsync"/>'te; yazım düzeltmesinin ikinci kaydı buna dayanır).
+/// <see cref="IAuditService.LogCustomerEventAsync"/>'te; yazım düzeltmesinin ikinci kaydı ve takma adın Kaldır'ının tek kaydı
+/// buna dayanır).
 /// </summary>
 public sealed class AuditService : IAuditService
 {

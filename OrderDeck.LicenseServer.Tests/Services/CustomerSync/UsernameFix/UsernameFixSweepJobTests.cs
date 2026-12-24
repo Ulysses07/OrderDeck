@@ -388,10 +388,6 @@ public sealed class UsernameFixSweepJobTests : IClassFixture<UsernameFixSweepJob
         IReadOnlyList<Order> Orders, IReadOnlyList<Shipment> Files, IReadOnlyList<CustomerBalance> Balances,
         IReadOnlyList<CustomerBalanceTransaction> Transactions, IReadOnlyList<Payment> Payments);
 
-    /// <summary>T → R düzeltmesi, panelin akışıyla (önizleme, sonra gönderim); 200 beklenir.</summary>
-    private static async Task FixAsync(UsernameFixTestKit kit, WpfCustomerProjection wrong, WpfCustomerProjection real) =>
-        await ExpectOkAsync(kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
-
     /// <summary>
     /// Satıra düşmüş geç yazımlar, kilit almayan yazıcıların bıraktığı gibi: 100'lük bir sipariş ve onu taşıyan açık kargo
     /// dosyası, 20'lik bakiye (satırın bakiye satırı yoktu: yeni satır) ve onun hareketi, onaylı bir ödeme.

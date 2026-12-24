@@ -40,4 +40,25 @@ public static class AppLockWaiterProbe
             await Task.Delay(PollInterval, ct);
         }
     }
+
+    /// <summary>
+    /// <paramref name="request"/> sürerken bu veritabanında bekleyen bir uygulama kilidi isteği görülürse true. İstek beklemeden
+    /// biterse (kilit almadı ya da beklemedi) hemen false, <paramref name="max"/> dolarsa false; sabit süre varsayılmaz.
+    /// </summary>
+    public static async Task<bool> WaitsWhileRunningAsync(string connectionString, Task request, TimeSpan max)
+    {
+        using var stop = new CancellationTokenSource();
+        var probe = WaitForWaiterAsync(connectionString, max, stop.Token);
+        if (await Task.WhenAny(probe, request) == probe) return await probe;
+        stop.Cancel();
+        try
+        {
+            await probe;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
+        {
+            // Yoklama durduruldu; sonuç zaten belli.
+        }
+        return false;
+    }
 }

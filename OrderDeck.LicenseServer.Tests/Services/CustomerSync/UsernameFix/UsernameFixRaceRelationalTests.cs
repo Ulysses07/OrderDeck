@@ -6,13 +6,13 @@ using FluentAssertions;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
-using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -51,6 +51,7 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
     private const string OtherPhone = "farkli-telefon";
 
     private const string BudgetFix = "duzeltme";
+    private const string BudgetFixKey = "duzeltme-anahtar";
     private const string BudgetRemove = "kaldir";
     private const string BudgetBegin = "begin";
     private const string BudgetBackfill = "geri-doldurma";
@@ -61,8 +62,14 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
 
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
 
-    /// <summary>Testin kilidi üretim bütçesinden (2 sn) bu kadar uzun tutması, sunucunun saatiyle.</summary>
-    private static readonly TimeSpan HeldBeyondProductionBudget = TimeSpan.FromSeconds(3);
+    /// <summary>
+    /// Testin kilidi üretim bütçesinden bu kadar uzun tutması, sunucunun saatiyle: düzeltmenin ve ödeme isteğinin varsayılan
+    /// bütçelerinin (<see cref="UsernameFixService.CustomerLockTimeout"/>, <see cref="PaymentRequestRules.CustomerLockTimeout"/>;
+    /// bugün 2 sn) büyüğünden 1 sn fazla. Sabitlerden türer: bir varsayılan büyürse süre de büyür, bütçe teorisi "bütçe
+    /// seçenekten okunur" iddiasını sessizce yitirmez.
+    /// </summary>
+    private static readonly TimeSpan HeldBeyondProductionBudget =
+        new[] { UsernameFixService.CustomerLockTimeout, PaymentRequestRules.CustomerLockTimeout }.Max() + TimeSpan.FromSeconds(1);
 
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
@@ -455,11 +462,12 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
 
         sweep.Should().NotBeNull("kanca süpürmeyi itişin R'yi yazan kaydından önce başlattı");
         await sweep!.WaitAsync(WaitLimit);
-        sweepWaited.Should().BeTrue("süpürme asıl kaydın müşteri kilidinde itişin commit'ini bekledi");
-        (await kit.ReloadAsync(real)).Phone.Should().Be(pushedPhone, "ön koşul: itişin telefonu commit edildi");
-        (await kit.LinkTargetsAsync(link)).Should().BeEquivalentTo(
-            new Dictionary<Guid, Guid?> { [link] = proves ? real.Id : null },
-            "bağ R'nin commit edilmiş telefonuna göre: kanıtlıyorsa R'de, kanıtlamıyorsa beklemede");
+        // Üçü tek iddiada: kırmızı koşu süpürmenin beklemesini, commit edilen telefonu ve bağın yerini birlikte gösterir.
+        var committedPhone = (await kit.ReloadAsync(real)).Phone;
+        var placed = (await kit.LinkTargetsAsync(link))[link];
+        (sweepWaited, committedPhone, placed).Should().Be((true, pushedPhone, proves ? real.Id : (Guid?)null),
+            "süpürme asıl kaydın müşteri kilidinde itişin commit'ini bekledi, itişin telefonu commit edildi ve bağ R'nin "
+            + "commit edilmiş telefonuna göre yerleşti: kanıtlıyorsa R'de, kanıtlamıyorsa beklemede");
     }
 
     // ── Kilit almayan push yolları ve kişi kapsamlı komutlar (S6) ──────────────
@@ -896,6 +904,8 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
     /// düşerdi, geniş bütçeyle yol bekler ve başarır.
     /// <list type="bullet">
     ///   <item><b>Düzeltme</b>, T'nin müşteri kilidinde (bir itiş paylaşımlı tutuyor): 200, T kopya.</item>
+    ///   <item><b>Düzeltme</b>, üçüncü kilidinde, T'nin yazımının anahtar kilidinde (bir form alınışı paylaşımlı tutuyor; müşteri
+    ///   ve kargo kilitleri alınmıştır): 200, T kopya.</item>
     ///   <item><b>Kaldır</b>, takma adın yazımının anahtar kilidinde (bir form alınışı paylaşımlı tutuyor): 204.</item>
     ///   <item><b>begin</b> ve <b>geri doldurma</b>, T'nin müşteri kilidinde (bir düzeltme özel tutuyor): 200, kayıt yazılır.</item>
     ///   <item><b>Süpürme</b>, asıl kaydın müşteri kilidinde (bir itiş paylaşımlı tutuyor): geç siparişi taşır.</item>
@@ -903,6 +913,7 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
     /// </summary>
     [Theory]
     [InlineData(BudgetFix)]
+    [InlineData(BudgetFixKey)]
     [InlineData(BudgetRemove)]
     [InlineData(BudgetBegin)]
     [InlineData(BudgetBackfill)]
@@ -924,6 +935,15 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
             {
                 var body = await kit.FixBodyAsync(wrong, real);
                 (resource, mode) = (SalesCommandLock.CustomerResource(kit.LicenseId, wrong.Id), SalesCommandLock.SharedMode);
+                operation = async () => await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+                verify = async () => (await kit.ReloadAsync(wrong)).MergedIntoId.Should().Be(real.Id);
+                break;
+            }
+            case BudgetFixKey:
+            {
+                var body = await kit.FixBodyAsync(wrong, real);
+                (resource, mode) = (SalesCommandLock.UsernameKeyResource(
+                    kit.LicenseId, wrong.Platform, WpfCustomerProjection.IdentityKeyOf(wrong.Username)), SalesCommandLock.SharedMode);
                 operation = async () => await OkAsync(await kit.PostFixAsync(wrong.Id, body));
                 verify = async () => (await kit.ReloadAsync(wrong)).MergedIntoId.Should().Be(real.Id);
                 break;
@@ -980,8 +1000,8 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
             (await WaitsOnLockAsync(running)).Should().BeTrue("yol testin tuttuğu kilitte bekler");
             await SqlServerClock.WaitUntilElapsedAsync(_cs, await SqlServerClock.NowAsync(_cs), HeldBeyondProductionBudget);
             running.IsCompleted.Should().BeFalse(
-                "yol üretim bütçesinden ({0}) uzun süredir bekliyor ve hâlâ kilitte: bütçe seçenekten okunur",
-                UsernameFixService.CustomerLockTimeout);
+                "yol {0} süredir, üretim bütçesinden uzun, bekliyor ve hâlâ kilitte: bütçe seçenekten okunur",
+                HeldBeyondProductionBudget);
         }
 
         await running.WaitAsync(WaitLimit);
@@ -1222,45 +1242,6 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
         var listed = await _kit.Sales.ReadDbAsync(db => db.CustomerUsernameFixSubmissions.CountAsync());
         (traces.Aliases.Count, traces.Records.Count, listed, traces.Audits).Should().Be((0, 0, 0, 0),
             "takma ad, kayıt, liste ve denetim yazılmaz");
-    }
-
-    /// <summary>
-    /// Testin kendi işleminde tuttuğu bir uygulama kilidi (bir itişin, form alınışının ya da düzeltmenin tuttuğu gibi), üretimdeki
-    /// yardımcıyla ve adıyla. Çıkış işlemi geri alır, kilit bırakılır.
-    /// </summary>
-    private sealed class LockHolder : IAsyncDisposable
-    {
-        private readonly LicenseDbContext _db;
-        private readonly IDbContextTransaction _transaction;
-
-        private LockHolder(LicenseDbContext db, IDbContextTransaction transaction)
-        {
-            _db = db;
-            _transaction = transaction;
-        }
-
-        public static async Task<LockHolder> HoldAsync(string connectionString, string resource, string mode)
-        {
-            var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connectionString).Options);
-            var holder = new LockHolder(db, await db.Database.BeginTransactionAsync());
-            try
-            {
-                await SalesCommandLock.AcquireAsync(db, resource, SalesCommandLock.DefaultTimeout, CancellationToken.None, mode);
-                return holder;
-            }
-            catch
-            {
-                await holder.DisposeAsync();
-                throw;
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await _transaction.RollbackAsync();
-            await _transaction.DisposeAsync();
-            await _db.DisposeAsync();
-        }
     }
 
     /// <summary>

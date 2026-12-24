@@ -49,9 +49,9 @@ public sealed class UsernameFixFormsRelationalTests : IAsyncLifetime
     /// Dört çift: olağan çift, R'si sonradan başka bir kayda (S) birleşmiş çift (akış güncel asıl kaydı birleşimle çözer),
     /// düzleşmemiş bir zincirin çifti (R → S → U; ad zincirin ucundan, baş kaydın adını okuyan yol) ve kiracının ikinci
     /// lisansındaki çift (alınış kiracının her lisansının takma adına bakar). Alınış SQL'de listeye ekler ve çakışmayı
-    /// işaretler. Akış iki sayfada okunur: küçük sayfa ve listeli gönderimleri artmış büyük sayfa; ikisinde de gönderimler tek
-    /// sorguda, yeniden yazımlar tek sorguda okunur ve isteğin bütün okumaları eşittir: zincirin çözümü de satır başına değil
-    /// sayfa başınadır.
+    /// işaretler, ikinci lisansın takma adında da. Akış iki sayfada okunur: küçük sayfa ve listeli gönderimleri artmış büyük
+    /// sayfa; ikisinde de gönderimler tek sorguda, yeniden yazımlar tek sorguda okunur ve isteğin bütün okumaları eşittir:
+    /// zincirin çözümü de satır başına değil sayfa başınadır.
     /// </summary>
     [Fact]
     public async Task Akis_ve_alinis_sorgulari_SQLe_cevrilir_sayfa_basina_sabit_sorgu()
@@ -79,6 +79,7 @@ public sealed class UsernameFixFormsRelationalTests : IAsyncLifetime
         var viaSurvivor = await SubmitAsync(_factory, kit, survivorPhone, instagram: merged.Wrong.Username);
         var viaChain = await SubmitAsync(_factory, kit, endPhone, instagram: chained.Wrong.Username);
         var inSecond = await SubmitAsync(_factory, kit, secondPhone, instagram: elsewhere.Wrong.Username);
+        var conflictInSecond = await SubmitAsync(_factory, kit, NewPhone(secondPhone), instagram: elsewhere.Wrong.Username);
 
         (await ListedAsync(kit, pair.RecordId)).Should().Equal(listedNow.Id);
         (await ListedAsync(kit, merged.RecordId)).Should().Equal(viaSurvivor.Id);
@@ -87,8 +88,11 @@ public sealed class UsernameFixFormsRelationalTests : IAsyncLifetime
         (await ListedAsync(kit, elsewhere.RecordId)).Should().Equal(inSecond.Id);
         var alias = await AliasRowAsync(kit, pair.Alias.Id);
         (alias.ConflictSeenAt, alias.ConflictSubmissionId).Should().Be(Mark(conflict));
+        var secondAlias = await AliasRowAsync(kit, elsewhere.Alias.Id);
+        (secondAlias.ConflictSeenAt, secondAlias.ConflictSubmissionId).Should().Be(Mark(conflictInSecond),
+            "alınış ikinci lisansın takma adına da bakar: farklı telefonlu gönderim L2'nin takma adını işaretler");
 
-        await SettleAsync(kit, listedNow.Id, conflict.Id, viaSurvivor.Id, viaChain.Id, inSecond.Id);
+        await SettleAsync(kit, listedNow.Id, conflict.Id, viaSurvivor.Id, viaChain.Id, inSecond.Id, conflictInSecond.Id);
         var small = await CountedFlowAsync();
 
         var more = new List<Guid>();
@@ -103,8 +107,8 @@ public sealed class UsernameFixFormsRelationalTests : IAsyncLifetime
         await ListAsync(kit, chained.RecordId, moreChained.ToArray());
         var large = await CountedFlowAsync();
 
-        small.Flow.Should().HaveCount(5);
-        large.Flow.Should().HaveCount(11);
+        small.Flow.Should().HaveCount(6);
+        large.Flow.Should().HaveCount(12);
         (large.PageReads, large.RewriteReads).Should().Be((small.PageReads, small.RewriteReads),
             "akışın sorgu sayısı sayfadaki gönderim sayısıyla büyümez");
         (large.PageReads, large.RewriteReads).Should().Be((1, 1), "gönderimler ve yeniden yazımlar birer sorguda okunur");

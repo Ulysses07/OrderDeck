@@ -264,6 +264,15 @@ services:
       # anahtardan bağımsızdır; yapılmış düzeltmeler kalır. Varsayılan "false"
       # ZORUNLU, boş string DEĞİL: bool binder'ı boşu çeviremez (IntakeLogin
       # dersi). `:-` boş .env satırını da "false" yapar.
+      # ÖN KOŞUL: anahtar genel bir anahtardır; BÜTÜN lisansların bütün
+      # masaüstleri 055'i taşıyan masaüstü sürümünde (ilk sürüm 0.9.16) olmadan
+      # true yapma. Eski sürümdeki bilgisayar, hedefi yerelde olmayan
+      # yönlendirmeyi kaybeder: yanlış yazılmış satır (T) orada öksüz kalır,
+      # gerçek hesabın (R) KVKK silmesi ona ulaşmaz, aynı yazımlı başka bir
+      # kayıt inerse T ona karışabilir. Açmadan önce her lisansın replika
+      # sürümlerini `sales-sync status --license <id>` ile denetle
+      # (etkinleştirmesi iptal edilmiş bilgisayar sayılmaz). Geri dönüşte false
+      # güvenlidir.
       CustomerUsernameFix__Enabled: "${CustomerUsernameFix__Enabled:-false}"
       # Eleman başına bölüm yetkisi (spec 2026-12-17). MinClientVersion = ilk
       # kutucuklu web ve Android panel paketinin ortak sürümü (masaüstü değil).

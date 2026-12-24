@@ -382,7 +382,9 @@ public class PanelCustomerBalanceControllerTests : IClassFixture<ApiFactory>
 
         limit.IsCancellationRequested.Should().BeFalse("yeniden çözme sınırlıdır: istek 10 sn dolmadan biter");
         status.Should().Be(HttpStatusCode.InternalServerError);
-        root.Should().BeOfType<InvalidOperationException>("yeniden çözme sınırı aşıldı (üçüncü jeton çakışması gibi 500)");
+        root.Should().BeOfType<InvalidOperationException>("yeniden çözme sınırı aşıldı (üçüncü jeton çakışması gibi 500)")
+            .Which.Message.Should().Contain("yeniden çözmede oturmadı",
+                "düşen, sınırın kendisidir: izleyicinin kimlik çakışması gibi başka bir InvalidOperationException değil");
         using var check = _factory.Services.CreateScope();
         var written = check.ServiceProvider.GetRequiredService<LicenseDbContext>();
         (await written.CustomerBalances.AnyAsync(b => b.LicenseId == licenseId)).Should().BeFalse("bakiye satırı açılmaz");

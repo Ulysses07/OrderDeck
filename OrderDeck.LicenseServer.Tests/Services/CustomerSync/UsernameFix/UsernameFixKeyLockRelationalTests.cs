@@ -6,7 +6,6 @@ using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
@@ -49,9 +48,6 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
     private const string BusyMessage = "Kaydınız şu an alınamadı, birkaç saniye sonra tekrar gönderin.";
 
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
-
-    /// <summary>Bekleme süresinin alt sınırında sunucu saatinin okuma payı.</summary>
-    private static readonly TimeSpan ClockSlack = TimeSpan.FromMilliseconds(100);
 
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
@@ -118,8 +114,8 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
         var fields = await FormFieldsAsync(client, slug, handle, national, fullName);
 
         HttpResponseMessage resp;
-        await using (await LockHolder.KeyAsync(
-                         _cs, kit.LicenseId, UsernameFixTestKit.Instagram, WpfCustomerProjection.IdentityKeyOf(handle),
+        await using (await LockHolder.HoldAsync(_cs, SalesCommandLock.UsernameKeyResource(
+                         kit.LicenseId, UsernameFixTestKit.Instagram, WpfCustomerProjection.IdentityKeyOf(handle)),
                          SalesCommandLock.ExclusiveMode))
         {
             var post = client.PostAsync($"/r/{slug}?handler=Submit", new FormUrlEncodedContent(fields));
@@ -168,8 +164,8 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var intake = scope.ServiceProvider.GetRequiredService<IntakeFormService>();
 
-        await using (await LockHolder.KeyAsync(
-                         _cs, kit.LicenseId, UsernameFixTestKit.Instagram, WpfCustomerProjection.IdentityKeyOf(handle),
+        await using (await LockHolder.HoldAsync(_cs, SalesCommandLock.UsernameKeyResource(
+                         kit.LicenseId, UsernameFixTestKit.Instagram, WpfCustomerProjection.IdentityKeyOf(handle)),
                          SalesCommandLock.ExclusiveMode))
         {
             var submit = () => intake.SaveSubmissionAsync(
@@ -195,8 +191,8 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
     /// Kaldır yazımın anahtar kilidini özel kipte alır (spec §16-4'e ek, bağlayıcı karar): sürmekte olan bir form alınışı
     /// kaynağı paylaşımlı tutarken Kaldır bekler, bekleme sınırı dolunca 409 <c>busy</c> alır (<c>no-store</c>) ve hiçbir
     /// şey yazmaz. Kilit bırakılınca aynı istek 204 alır: yeniden denemek güvenlidir. Bütçe üretimdekidir (bu test kendi
-    /// fabrikasını kurar) ve SQL Server'ın saatiyle ölçülür: bekleme bütçeyi doldurdu, bekleyen görüldükten sonra yanıt
-    /// gönderimin 5 sn'lik varsayılanından önce geldi.
+    /// fabrikasını kurar) ve SQL Server'ın saatiyle ölçülür (<see cref="TimedBusy"/>): bekleme bütçeyi doldurdu, bekleyen
+    /// görüldükten sonra yanıt gönderimin 5 sn'lik varsayılanından önce geldi.
     /// </summary>
     [Fact]
     public async Task Kaldir_anahtar_kilidi_dolunca_409_busy_hicbir_sey_yazilmaz()
@@ -208,22 +204,11 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
         var path = AliasPath(pair.Real.Id, pair.Alias.Id);
 
         HttpResponseMessage resp;
-        DateTime start, seen, end;
-        await using (await LockHolder.KeyAsync(
-                         _cs, kit.LicenseId, pair.Alias.Platform, pair.Alias.IdentityKey, SalesCommandLock.SharedMode))
-        {
-            start = await SqlServerClock.NowAsync(_cs);
-            var delete = client.DeleteAsync(path);
-            (await WaitsOnLockAsync(delete)).Should().BeTrue("Kaldır yazımın anahtar kilidinde bekler");
-            seen = await SqlServerClock.NowAsync(_cs);
-            resp = await delete.WaitAsync(WaitLimit);
-            end = await SqlServerClock.NowAsync(_cs);
-        }
+        await using (await LockHolder.HoldAsync(_cs, SalesCommandLock.UsernameKeyResource(
+                         kit.LicenseId, pair.Alias.Platform, pair.Alias.IdentityKey), SalesCommandLock.SharedMode))
+            resp = await TimedBusy.SendAsync(_cs, () => client.DeleteAsync(path), UsernameFixService.CustomerLockTimeout,
+                "Kaldır yazımın anahtar kilidinde bekler");
 
-        (end - start).Should().BeGreaterThanOrEqualTo(UsernameFixService.CustomerLockTimeout - ClockSlack,
-            "Kaldır üretim bütçesi dolana dek bekledi (sunucunun saatiyle)");
-        (end - seen).Should().BeLessThan(SalesCommandLock.DefaultTimeout - TimeSpan.FromMilliseconds(500),
-            "bütçe kısadır, gönderimin 5 sn'si değil");
         using (resp)
         {
             var raw = await resp.Content.ReadAsStringAsync();
@@ -457,46 +442,5 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
             // Yoklama durduruldu; sonuç zaten belli.
         }
         return false;
-    }
-
-    /// <summary>
-    /// Testin kendi işleminde tuttuğu yazımın anahtar kilidi (sürmekte olan bir düzeltme ya da form alınışı gibi), üretimdeki
-    /// yardımcıyla. Çıkış işlemi geri alır, kilit bırakılır.
-    /// </summary>
-    private sealed class LockHolder : IAsyncDisposable
-    {
-        private readonly LicenseDbContext _db;
-        private readonly IDbContextTransaction _transaction;
-
-        private LockHolder(LicenseDbContext db, IDbContextTransaction transaction)
-        {
-            _db = db;
-            _transaction = transaction;
-        }
-
-        public static async Task<LockHolder> KeyAsync(
-            string connectionString, Guid licenseId, string platform, string identityKey, string mode)
-        {
-            var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connectionString).Options);
-            var holder = new LockHolder(db, await db.Database.BeginTransactionAsync());
-            try
-            {
-                await SalesCommandLock.AcquireAsync(db, SalesCommandLock.UsernameKeyResource(licenseId, platform, identityKey),
-                    SalesCommandLock.DefaultTimeout, CancellationToken.None, mode);
-                return holder;
-            }
-            catch
-            {
-                await holder.DisposeAsync();
-                throw;
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await _transaction.RollbackAsync();
-            await _transaction.DisposeAsync();
-            await _db.DisposeAsync();
-        }
     }
 }

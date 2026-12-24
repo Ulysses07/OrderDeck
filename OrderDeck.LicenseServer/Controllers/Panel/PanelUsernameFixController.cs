@@ -27,7 +27,8 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <see cref="CanonicalIdExtension"/> uzantısı (gövdenin üst düzey alanı) T'nin güncel asıl kaydıdır, "N" hex. İki uçta sıra
 /// aynıdır: özne okuması (404, <c>different-license</c>) kopya denetiminden önce gelir. Ön koşul retleri önizlemede 409
 /// değildir: önizleme 200 döner, <c>eligible</c> false ve <c>reasons</c> doludur; uygulamada aynı kodlar 409
-/// <c>not-eligible</c> ve <see cref="ReasonsExtension"/> uzantısıdır. Yanıtlar, 404 ve 409 dahil, <c>no-store</c>'dur.</para>
+/// <c>not-eligible</c> ve <see cref="ReasonsExtension"/> uzantısıdır. Eylemin yanıtları, 404 ve 409 dahil, <c>no-store</c>'dur
+/// (yetki filtresinin 403 ve 409'u ile çerçevenin biçim 400'ü hariç; yukarıda ve <see cref="Apply"/> özetinde).</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/customers")]
@@ -115,12 +116,14 @@ public sealed class PanelUsernameFixController : ControllerBase
     /// T → R uygulaması (spec §16-3; sıra <see cref="UsernameFixService"/>'te). 200 gövdesi <see cref="UsernameFixResult"/>:
     /// istekteki <c>requestId</c>, düzeltmeden sonra açılacak kart (<c>canonicalId</c>) ve <c>aliasId</c>; aynı istek ya da
     /// zaten yapılmış düzeltme ilk sonucu alır. Hatalar: 404 (anahtar kapalı, T ya da R GUID değil, bilinmiyor ya da başka
-    /// kiracının); 400 <c>invalid-request</c> (<c>requestId</c> boş, sürüm belirteci bozuk, çakışan birimin seçimi eksik ya da
-    /// geçersiz); 409 <c>busy</c> (müşteri ya da kargo kilidi zaman aşımı), <c>stale</c> (önizlemeden sonra değişen satır ya
-    /// da üye kümesi; sipariş ya da kargo dosyası jetonunun çakışması, R'nin arada açılan bakiye satırı, kilitlenme kurbanı),
-    /// <c>not-eligible</c>
+    /// kiracının); 400 <c>invalid-request</c> (<c>requestId</c> yok ya da sıfır GUID, sürüm belirteci bozuk, çakışan
+    /// birimin seçimi eksik ya da geçersiz); 409 <c>busy</c> (müşteri ya da kargo kilidi zaman aşımı), <c>stale</c>
+    /// (önizlemeden sonra değişen satır ya da üye kümesi; sipariş ya da kargo dosyası jetonunun çakışması, R'nin arada açılan
+    /// bakiye satırı, kilitlenme kurbanı), <c>not-eligible</c>
     /// (+ <see cref="ReasonsExtension"/>; takma ad indeksinin ihlali <c>alias-exists</c>), <c>different-license</c>,
-    /// <c>already-merged-elsewhere</c> (+ <see cref="CanonicalIdExtension"/>). 409'larda hiçbir şey yazılmaz.
+    /// <c>already-merged-elsewhere</c> (+ <see cref="CanonicalIdExtension"/>). 409'larda, ilişkisel sağlayıcıda, hiçbir şey
+    /// yazılmaz (InMemory'de işlem de atomik kayıt da yoktur: çakışmadan önce yazılanlar kalır;
+    /// <see cref="UsernameFixService"/> özeti, 7. madde).
     /// <para><b>Gövdenin biçim hataları</b> (bozuk JSON; <c>requestId</c> boş dize ya da GUID olmayan metin) eyleme hiç girmez:
     /// çerçevenin otomatik 400'üdür (<c>[ApiController]</c>, doğrulama ProblemDetails'i; başlık <c>invalid-request</c> değil,
     /// <c>no-store</c> yok) ve kapatma anahtarından önce gelir, anahtar kapalıyken de 400'dür. Bilinçli: yukarıdaki sıra iyi

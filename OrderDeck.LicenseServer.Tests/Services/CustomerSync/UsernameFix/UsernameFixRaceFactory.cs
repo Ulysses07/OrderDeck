@@ -8,9 +8,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// (<see cref="UsernameFixTestKit.EnabledKey"/>) <see cref="RelationalApiFactory"/>, paylaşılan kayıt kancası
 /// (<see cref="Hook"/>, <see cref="RaceSaveHook"/>) ve okuma kancası (<see cref="Queries"/>, <see cref="ReadQueryHook"/>); ikisi
 /// de yalnız kurulunca tetiklenir. <see cref="RaceRelationalApiFactory"/> mühürlüdür ve anahtarı açamaz (anahtar kapalıyken
-/// uygulama ucu 404 döner); sınıflar fabrikayı kopyalamasın diye tek tanım budur. Sınıfa özel yapılandırma ya da komut kancası
-/// türeyen sınıfta, bunlara eklenerek verilir (<see cref="ExtraConfig"/>'in ve <see cref="ConfigureDbContextOptions"/>'ın
-/// temeli çağrılır).
+/// uygulama ucu 404 döner); sınıflar fabrikayı kopyalamasın diye kancalı ve anahtarı açık fabrikanın tek tanımı budur. Sınıfa
+/// özel yapılandırma ya da komut kancası türeyen sınıfta, bunlara eklenerek verilir (<see cref="ExtraConfig"/>'in ve
+/// <see cref="ConfigureDbContextOptions"/>'ın temeli çağrılır).
 /// </summary>
 public class UsernameFixRaceFactory(string connectionString) : RelationalApiFactory(connectionString)
 {
