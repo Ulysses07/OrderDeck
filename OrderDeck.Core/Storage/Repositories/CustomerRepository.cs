@@ -741,6 +741,108 @@ public sealed class CustomerRepository
         return ids.Count;
     }
 
+    /// <summary>
+    /// Tek seferlik fatura yetişmesi (spec 2026-12-23 §8; plan Görev 9): bu özellikten önceki sürümün bloğu bilmeden
+    /// uyguladığı formun şirket adına fatura bloğunu formun VAR OLAN kimlik satırlarına yazar. Her kimlik
+    /// <see cref="CustomerIdentity.IntakeHandleOf"/> ile normalize edilir (boşsa atlanır) ve
+    /// <see cref="FindExistingForIntake"/> ile bulunur (<see cref="BackfillTargets"/>'ın normalizasyonu); grup genişletmesi
+    /// yok: kişinin formda olmayan satırlarını kişi düzeyi okuma (<see cref="InvoiceBlockRule"/>) kapsar. Satır açmaz,
+    /// gruplamaz, kara liste yaymaz: formun öbür birimlerini form senkronu zaten uyguladı. Blok kuralı form yazımınınki
+    /// (<see cref="UpsertPersonFromIntake"/>), sekiz parça <see cref="InvoiceBlock.ColumnsOf"/>'tan (yazar sözleşmesi),
+    /// BÜTÜN:
+    /// <list type="bullet">
+    /// <item>Damgalı kip: yerel blok damgası daha eskiyse ya da yoksa sekiz parça ve <c>InvoiceChangedAt</c> =
+    ///   <paramref name="submittedAtMs"/>; tek yazma işleminde. Eşit damga yankıdır; formdan yeni damgalı boş blok
+    ///   (kaldırılmış) eski formla geri gelmez.</item>
+    /// <item>Doldurma kipi (U14): yalnız boş (vergi nosu boş) ve damgasız blok, damga yazılmaz; kilitli işlemde
+    ///   (<see cref="SyncApplyScope"/>), doldurulan satır gönderime açıkça konur (<see cref="CustomerSyncSeq.Bump"/>).</item>
+    /// </list>
+    /// <para>R10-D02 (<see cref="BackfillFullNameForIdentities"/> ile aynı gerekçe): yetişme bütün form kayıtlarını baştan
+    /// okur, KVKK silmesini geri doldurmamalı. İki kipin UPDATE'i de <c>AND PurgedAt IS NULL</c> ile kapılı: silinmiş satıra
+    /// (mezar taşlı kimlikle sonradan açılan satır dahil) blok yazılmaz.</para>
+    /// </summary>
+    /// <returns>Bloğu yazılan (doldurulan) satır sayısı; vergi nosu boş blokta 0.</returns>
+    public int ApplyIntakeInvoiceBlock(
+        IReadOnlyList<(string Platform, string Username)> identities, InvoiceBlock block, long submittedAtMs,
+        IntakeApplyMode mode)
+    {
+        var columns = InvoiceBlock.ColumnsOf(block);
+        if (columns.TaxNumber is null) return 0;        // vergi nosu boş blok yoktur: dokunulmaz
+
+        if (mode == IntakeApplyMode.FillOnly)
+        {
+            using var scope = SyncApplyScope.Begin(_factory);
+            var filled = 0;
+            foreach (var id in IntakeRowIds(scope.Connection, scope.Transaction, identities))
+            {
+                if (scope.Connection.Execute(IntakeInvoiceFillSql, WithInvoice(new { id }, columns), scope.Transaction) == 0)
+                    continue;
+                CustomerSyncSeq.Bump(scope.Connection, scope.Transaction, id);   // kilit SyncSeq tetikleyicisini susturdu
+                filled++;
+            }
+            scope.Commit();
+            return filled;
+        }
+
+        using var write = DbWrite.Begin(_factory);
+        var written = 0;
+        foreach (var id in IntakeRowIds(write.Connection, write.Transaction, identities))
+            written += write.Connection.Execute(IntakeInvoiceUpdateSql,
+                WithInvoice(new { id, at = submittedAtMs }, columns), write.Transaction);
+        write.Commit();
+        return written;
+    }
+
+    /// <summary><see cref="ApplyIntakeInvoiceBlock"/>'un hedefleri, çağıranın işleminde: kimliklerin var olan satırları
+    /// (her biri bir kez), grup genişletmesi yok.</summary>
+    private static List<string> IntakeRowIds(
+        System.Data.IDbConnection conn, System.Data.IDbTransaction tx,
+        IReadOnlyList<(string Platform, string Username)> identities)
+    {
+        var ids = new List<string>();
+        foreach (var (p, u) in identities)
+        {
+            var handle = CustomerIdentity.IntakeHandleOf(u);
+            if (handle.Length == 0) continue;
+            if (FindExistingForIntake(conn, tx, p, handle) is { } row && !ids.Contains(row.Id, StringComparer.Ordinal))
+                ids.Add(row.Id);
+        }
+        return ids;
+    }
+
+    /// <summary><see cref="ApplyIntakeInvoiceBlock"/>'un damgalı kipi: <see cref="IntakeUpdateSql"/>'in blok kuralı. Damga
+    /// açıkça yazıldığı için damga tetikleyicisi çalışmaz; SyncSeq ilerler (satır gönderilir).</summary>
+    private const string IntakeInvoiceUpdateSql = @"
+        UPDATE Customer SET
+            InvoiceTitle                 = @invoiceTitle,
+            InvoiceTaxNumber             = @invoiceTaxNumber,
+            InvoiceTaxOffice             = @invoiceTaxOffice,
+            InvoiceEInvoiceDeclared      = @invoiceEInvoiceDeclared,
+            InvoiceAddressSameAsShipping = @invoiceAddressSameAsShipping,
+            InvoiceCity                  = @invoiceCity,
+            InvoiceDistrict              = @invoiceDistrict,
+            InvoiceAddress               = @invoiceAddress,
+            InvoiceChangedAt             = @at
+        WHERE Id = @id
+          AND PurgedAt IS NULL -- R10-D02: yetişme KVKK silmesini geri doldurmaz
+          AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at)";
+
+    /// <summary><see cref="ApplyIntakeInvoiceBlock"/>'un doldurma kipi: <see cref="IntakeFillSql"/>'in blok kuralı (yalnız
+    /// boş ve damgasız blok, damga yazılmaz; damgalı boş blok kaldırılmıştır).</summary>
+    private const string IntakeInvoiceFillSql = @"
+        UPDATE Customer SET
+            InvoiceTitle                 = @invoiceTitle,
+            InvoiceTaxNumber             = @invoiceTaxNumber,
+            InvoiceTaxOffice             = @invoiceTaxOffice,
+            InvoiceEInvoiceDeclared      = @invoiceEInvoiceDeclared,
+            InvoiceAddressSameAsShipping = @invoiceAddressSameAsShipping,
+            InvoiceCity                  = @invoiceCity,
+            InvoiceDistrict              = @invoiceDistrict,
+            InvoiceAddress               = @invoiceAddress
+        WHERE Id = @id
+          AND PurgedAt IS NULL -- R10-D02: yetişme KVKK silmesini geri doldurmaz
+          AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL";
+
     /// <summary>Bir grubun tüm üye satırlarını döner (platform bazında). Detay
     /// penceresinde kişinin bağlı tüm platform kimliklerini göstermek için.</summary>
     public IReadOnlyList<Customer> GetGroupMembers(string groupId)

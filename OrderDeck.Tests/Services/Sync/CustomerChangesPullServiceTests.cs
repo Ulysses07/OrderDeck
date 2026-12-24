@@ -831,6 +831,92 @@ public sealed class CustomerChangesPullServiceTests
         fx.FeedCursor.Should().Be(9, "akış bir kez baştan okunur, ikinci açılışta değil");
     }
 
+    // ── fatura bloğu için bir kerelik geri sarma (plan 2026-12-23 Görev 9) ──────────
+
+    /// <summary>Lisans başına işaret, Seq 1 = yapıldı. Kalıcı ad: değişirse her bilgisayar akışı bir kez daha baştan okurdu.</summary>
+    private const string InvoiceRewindMarker = "customer-changes-invoice-rewind";
+
+    private const string InvoiceRewindLog = "fatura bloğu için bir kez baştan";
+
+    /// <summary>Kurulum bu geri sarmayı yapmış: akış imlecini tohumlayan test ilk turunda geri sarılmaz.</summary>
+    private static void InvoiceRewindDone(Fixture fx) => fx.Cursors.Upsert(InvoiceRewindMarker, Lisans, seq: 1);
+
+    /// <summary><paramref name="from"/>'uncu istekten sonraki ilk akış isteğinin afterSeq'i.</summary>
+    private static long FirstPullAfter(Fixture fx, int from = 0)
+        => AfterSeq(fx.Http.Requests.Skip(from).First(r => r.RequestUri!.AbsolutePath.EndsWith("/wpf-customers/changes")));
+
+    [Fact]
+    public async Task Akis_fatura_icin_bir_kez_bastan_alinir_gonderim_imleci_degismez()
+    {
+        // Spec 2026-12-23 §8 tek seferlik yetişme: önceki sürüm akıştaki fatura bloğunu bilmeden geçti (satırda blok yok, imleç
+        // öğenin ötesinde). Yeni sürümün ilk turunda akış bir kez baştan okunur, blok iner. RequestFullResyncAsync değildir:
+        // gönderim imleci geri sarılmaz (yerel satırlar yeniden gönderilmez); akış hata kayıtları, form imleci ve oynatma
+        // işareti (U14) değişmez. İkinci tur kaydedilen imleçten sürer.
+        const string title = "Örnek Tekstil Ltd. Şti.";
+        var id = Guid.NewGuid();
+        var vkn = TestVkn.NewValid();
+        using var fx = Build(after => after switch
+        {
+            0 => Page(9, Item(id, "ornek", 9) with
+            {
+                InvoiceTitle = title, InvoiceTaxNumber = vkn, InvoiceTaxOffice = "Kadıköy",
+                InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = true, InvoiceChangedAt = T1,
+            }),
+            _ => Page(after),
+        });
+        var local = LocalRow(fx, "ornek", id);                     // önceki sürümün indirdiği satır: blok yok
+        var pushedBefore = MaxSyncSeq(fx);
+        fx.Cursors.Upsert(CustomerChangesPullService.CursorName, Lisans, seq: 9);
+        fx.Cursors.Upsert(WpfCustomerProjectionSyncService.CursorName, Lisans, seq: pushedBefore);
+        fx.Cursors.Upsert("intake-form-in", Lisans, seq: 42);
+        fx.Cursors.Upsert("intake-form-replay", Lisans, seq: 2);
+        using (var c = fx.Db.Open())
+            c.Execute("INSERT INTO CustomerFeedFailure (ItemId, ChangeSeq, Attempts, LastError, FirstFailedAt, SkippedAt) " +
+                      "VALUES (@id, 3, 5, 'x', 100, 200)", new { id = Guid.NewGuid().ToString("N") });
+        fx.Customers.GetById(local)!.Invoice.Should().BeNull("ön koşul: önceki sürüm bloğu indirmedi");
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        FirstPullAfter(fx).Should().Be(0, "akış bir kez baştan okunur");
+        fx.Customers.GetById(local)!.Invoice.Should().Be(new InvoiceBlock(title, vkn, "Kadıköy", EInvoiceDeclared: true,
+            AddressSameAsShipping: true, City: null, District: null, Address: null), "önceki sürümün geçtiği blok indi");
+        fx.FeedCursor.Should().Be(9);
+        fx.Push.Watermark(Lisans).Should().Be(pushedBefore, "gönderim imleci geri sarılmaz");
+        fx.Posts.Should().Be(0, "önceden gönderilmiş yerel satırlar yeniden gönderilmez");
+        fx.Count("SELECT COUNT(*) FROM CustomerFeedFailure").Should().Be(1, "akış hata kayıtları silinmez");
+        fx.Cursors.Get("intake-form-in", Lisans)!.Seq.Should().Be(42);
+        fx.Cursors.Get("intake-form-replay", Lisans)!.Seq.Should().Be(2);
+        (fx.Cursors.Get(InvoiceRewindMarker, Lisans)?.Seq).Should().Be(1);
+        fx.Log.Entries.Should().ContainSingle(e => e.Message.Contains(InvoiceRewindLog))
+            .Which.Level.Should().Be(LogLevel.Information);
+
+        var requests = fx.Http.Requests.Count;
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        FirstPullAfter(fx, requests).Should().Be(9, "bir kez: ikinci tur kaydedilen imleçten sürer");
+        fx.Log.Entries.Count(e => e.Message.Contains(InvoiceRewindLog)).Should().Be(1, "günlük bir kez");
+    }
+
+    [Fact]
+    public async Task Taze_kurulumda_geri_sarma_yok_isaret_yazilir()
+    {
+        // Taze kurulumda akış imleci yok: akış zaten baştan okunur, geri sarılacak bir şey yok. İşaret yine ilk turda yazılır;
+        // yazılmasaydı sonraki tur ilk turun imlecini önceki sürümden kalmış sanıp akışı bir kez daha baştan okuturdu.
+        var a = Guid.NewGuid();
+        using var fx = Build(after => after == 0 ? Page(5, Item(a, "ornek_a", 5)) : Page(after));
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        (fx.Cursors.Get(InvoiceRewindMarker, Lisans)?.Seq).Should().Be(1);
+        fx.FeedCursor.Should().Be(5);
+        fx.Log.Entries.Should().NotContain(e => e.Message.Contains(InvoiceRewindLog), "geri sarılan imleç yok");
+
+        var requests = fx.Http.Requests.Count;
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        FirstPullAfter(fx, requests).Should().Be(5, "işaret ilk turda yazıldı: akış bir daha baştan okunmaz");
+    }
+
     [Fact]
     public async Task Gecici_asil_kayit_yerelde_acilmaz_yerel_kimlik_sahibine_tasinmaz()
     {
@@ -1018,6 +1104,7 @@ public sealed class CustomerChangesPullServiceTests
             _ => Page(after),
         });
         var earlier = LocalRow(fx, "daha_once_gonderilen");
+        InvoiceRewindDone(fx);                                  // tur sunucunun CursorReset'ini sınar (Görev 9 geri sarması değil)
         fx.Cursors.Upsert(CustomerChangesPullService.CursorName, Lisans, seq: 999);
         fx.Cursors.Upsert(WpfCustomerProjectionSyncService.CursorName, Lisans, seq: MaxSyncSeq(fx));
 
@@ -1044,6 +1131,7 @@ public sealed class CustomerChangesPullServiceTests
         });
         var holder = LocalRow(fx, "Ornek");
         await fx.Push.SyncOnceAsync(CancellationToken.None);   // sahip daha önce gönderilmiş
+        InvoiceRewindDone(fx);                                  // tur sunucunun CursorReset'ini sınar (Görev 9 geri sarması değil)
         fx.Cursors.Upsert(CustomerChangesPullService.CursorName, Lisans, seq: 999);
 
         (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);

@@ -393,4 +393,104 @@ public sealed class CustomerIntakeInvoiceTests : IDisposable
         Pushed(seq).Should().Contain(filled);
         GuardRows().Should().Be(0);
     }
+
+    // ── tek seferlik yetişme (plan Görev 9): CustomerRepository.ApplyIntakeInvoiceBlock ─────────────────
+
+    [Fact]
+    public void ApplyIntakeInvoiceBlock_damgali_kipte_yeniyi_ezmez_doldurma_kipinde_damga_yazmaz()
+    {
+        // Yetişme formun bloğunu yalnız var olan kimlik satırlarına, form yazımının blok kuralıyla yazar. Kimlik form yolunun
+        // aramasıyla bulunur: Instagram API döneminin "@ad" yazımlı satırı da, formda "@ad" diye yazılmış kimlik de. YouTube'da
+        // öbür yazım ("ad" ↔ "@ad") aranmaz: formun "@tanıtıcı"sı formdan açılmış satırı ancak CustomerIdentity.IntakeHandleOf'la
+        // bulur. Grup genişletmesi yok: kişinin formda olmayan satırını kişi düzeyi okuma kapsar.
+        const string ytHandle = "ornek_kanal";
+        var ig = Chat("instagram", "@" + IgHandle);
+        var tt = Chat("tiktok", TtHandle);
+        var yt = Chat("youtube", ytHandle);
+        var groupMate = Chat("facebook", IgHandle);
+        _repo.MergeIntoGroup(new[] { ig, groupMate });
+        var block = SeparateAddress(TestVkn.NewValid());
+
+        _repo.ApplyIntakeInvoiceBlock(new[] { ("instagram", IgHandle), ("tiktok", "@" + TtHandle), ("youtube", "@" + ytHandle) },
+            block, T2, IntakeApplyMode.Stamped).Should().Be(3);
+
+        foreach (var id in new[] { ig, tt, yt })
+        {
+            _repo.GetById(id)!.Invoice.Should().Be(block, "blok formun kimlik satırlarına bütün yazılır");
+            Stamp(id).Should().Be(T2, "damga formun gönderim anı");
+        }
+        foreach (var column in BlockColumns.Append("InvoiceChangedAt"))
+            Column(groupMate, column).Should().BeNull($"{column}: grup genişletmesi yok, formda olmayan satıra yazılmaz");
+
+        // Damgalı kip: daha eski form da eşit damgalı yankı da yeniyi ezmez; yazılmayan satır gönderime girmez.
+        var seq = Seq(ig);
+        _repo.ApplyIntakeInvoiceBlock(new[] { ("instagram", IgHandle) }, SameAddress(TestVkn.NewValid()), T1,
+            IntakeApplyMode.Stamped).Should().Be(0);
+        _repo.ApplyIntakeInvoiceBlock(new[] { ("instagram", IgHandle) }, SameAddress(TestVkn.NewValid()), T2,
+            IntakeApplyMode.Stamped).Should().Be(0);
+        _repo.GetById(ig)!.Invoice.Should().Be(block);
+        Stamp(ig).Should().Be(T2);
+        Seq(ig).Should().Be(seq);
+
+        // Daha yeni form bloğu bütün değiştirir ve satır gönderime girer.
+        var renewed = SameAddress(block.TaxNumber, title: OtherTitle, taxOffice: "Beşiktaş");
+        _repo.ApplyIntakeInvoiceBlock(new[] { ("instagram", IgHandle) }, renewed, T3, IntakeApplyMode.Stamped)
+            .Should().Be(1);
+        _repo.GetById(ig)!.Invoice.Should().Be(renewed);
+        Stamp(ig).Should().Be(T3);
+        Seq(ig).Should().BeGreaterThan(seq);
+
+        // Doldurma kipi (U14): yalnız boş ve damgasız blok, damga yazılmaz; doldurulan satır gönderime girer, damgalı blok
+        // doldurulmaz.
+        var filled = SeparateAddress(TestVkn.NewValid()) with { Title = OtherTitle };
+        var mateSeq = Seq(groupMate);
+        var ttSeq = Seq(tt);
+        _repo.ApplyIntakeInvoiceBlock(new[] { ("facebook", "@" + IgHandle), ("tiktok", TtHandle) }, filled, T3 + 1,
+            IntakeApplyMode.FillOnly).Should().Be(1);
+
+        _repo.GetById(groupMate)!.Invoice.Should().Be(filled);
+        Stamp(groupMate).Should().BeNull("doldurma damga yazmaz");
+        Seq(groupMate).Should().BeGreaterThan(mateSeq, "kilit SyncSeq tetikleyicisini susturdu: açıkça ilerletilir");
+        _repo.GetById(tt)!.Invoice.Should().Be(block, "damgalı blok doldurulmaz");
+        Seq(tt).Should().Be(ttSeq);
+
+        // Damgasız dolu blok da yalnız boşken dolar.
+        _repo.ApplyIntakeInvoiceBlock(new[] { ("facebook", IgHandle) }, SameAddress(TestVkn.NewValid()), T3 + 2,
+            IntakeApplyMode.FillOnly).Should().Be(0);
+        _repo.GetById(groupMate)!.Invoice.Should().Be(filled);
+        GuardRows().Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("damgalı", "RecordPurge")]
+    [InlineData("damgalı", "mezar taşı")]
+    [InlineData("doldurma", "RecordPurge")]
+    [InlineData("doldurma", "mezar taşı")]
+    public void Yetisme_KVKK_ile_silinmis_satira_blok_yazmaz(string mode, string row)
+    {
+        // R10-D02: yetişme bütün form kayıtlarını baştan okur, KVKK silmesini geri doldurmamalı. Silinmiş satır ya vardı ve
+        // akıştan inen silme kararıyla boşaltıldı (RecordPurge) ya da kimlik silindikten sonra sohbetten açılıp mezar taşıyla
+        // boş doğdu.
+        string id;
+        if (row == "RecordPurge")
+        {
+            id = Chat("instagram", IgHandle);
+            _repo.RecordPurge("instagram", IgHandle, purgedAtUnix: 5000).Should().Be(1);
+        }
+        else
+        {
+            _repo.RecordPurge("instagram", IgHandle, purgedAtUnix: 5000);    // yerelde satır yok: karar mezar taşında
+            id = Chat("instagram", IgHandle);
+        }
+        Column(id, "PurgedAt").Should().Be(5000L, "ön koşul: satır silinmiş");
+        var seq = Seq(id);
+
+        _repo.ApplyIntakeInvoiceBlock(new[] { ("instagram", IgHandle) }, SeparateAddress(TestVkn.NewValid()), T1,
+            mode == "damgalı" ? IntakeApplyMode.Stamped : IntakeApplyMode.FillOnly).Should().Be(0);
+
+        foreach (var column in BlockColumns.Append("InvoiceChangedAt"))
+            Column(id, column).Should().BeNull($"{mode}/{row}: {column} silinen kişiye yazılmaz");
+        Seq(id).Should().Be(seq, $"{mode}/{row}: silinmiş satır gönderime girmez");
+        GuardRows().Should().Be(0);
+    }
 }
