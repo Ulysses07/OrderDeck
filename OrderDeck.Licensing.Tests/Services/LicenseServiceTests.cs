@@ -4,6 +4,7 @@ using OrderDeck.Licensing.Services;
 using OrderDeck.Licensing.Storage;
 using OrderDeck.Licensing.Tests.TestHelpers;
 using OrderDeck.Licensing.Trial;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -33,7 +34,8 @@ public sealed class LicenseServiceTests : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch { }
     }
 
-    private LicenseService Build(Func<HttpRequestMessage, HttpResponseMessage> responder)
+    private LicenseService Build(
+        Func<HttpRequestMessage, HttpResponseMessage> responder, ILogger<LicenseService>? log = null)
     {
         var handler = new FakeHttpMessageHandler(responder);
         var http = new HttpClient(handler) { BaseAddress = new Uri("https://test.local") };
@@ -41,7 +43,7 @@ public sealed class LicenseServiceTests : IDisposable
         var trialStorage = new FakeTrialStorageStub();
         var trialOpts = Options.Create(new LicensingOptions { TrialDurationDays = 14 });
         var trial = new TrialService(trialStorage, _hwId, trialOpts, () => DateTimeOffset.UtcNow, NullLogger<TrialService>.Instance);
-        return new LicenseService(api, _authStore, _licenseStore, _hwId, _opts, trial, NullLogger<LicenseService>.Instance);
+        return new LicenseService(api, _authStore, _licenseStore, _hwId, _opts, trial, log ?? NullLogger<LicenseService>.Instance);
     }
 
     private sealed class FakeTrialStorageStub : ITrialStorage
@@ -50,6 +52,22 @@ public sealed class LicenseServiceTests : IDisposable
         public TrialRecord? TryRead() => null;
         public void Write(TrialRecord r) { }
         public void Clear() { }
+    }
+
+    /// <summary>Collects each formatted message together with its exception text.</summary>
+    private sealed class CapturingLogger : ILogger<LicenseService>
+    {
+        public List<string> Entries { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+            => Entries.Add(exception is null
+                ? formatter(state, exception)
+                : formatter(state, exception) + Environment.NewLine + exception);
     }
 
     private void SeedAuth(DateTimeOffset? tokenExp = null) =>
@@ -186,6 +204,36 @@ public sealed class LicenseServiceTests : IDisposable
         await svc.InitializeAsync();
 
         svc.CurrentStatus.Should().Be(LicenseStatus.NoLicense);
+    }
+
+    // ─── Initialize: auto-bind from /me/licenses ───────────────────────
+
+    [Fact]
+    public async Task Initialize_auto_bind_logs_only_the_last_four_characters_of_the_key()
+    {
+        // Operators send this log to support, so the bound key must not be in it. Generated
+        // per run (repo rule): a scanner cannot tell a fixture from a real key.
+        var lisans = $"LDK-{Guid.NewGuid():N}";
+        var kuyruk = "…" + lisans[^4..];
+        SeedAuth();
+        var log = new CapturingLogger();
+        var svc = Build(req => req.RequestUri!.AbsolutePath switch
+        {
+            "/api/v1/me/licenses" => FakeHttpMessageHandler.Json(200,
+                $$"""[{"licenseKey":"{{lisans}}","skuCode":"STD","expiresAt":"2099-01-01T00:00:00Z","revokedAt":null}]"""),
+            "/api/v1/licenses/activate" => FakeHttpMessageHandler.Json(201,
+                $$"""{"activationId":"{{Guid.NewGuid()}}","expiresAt":"2099-01-01T00:00:00Z"}"""),
+            "/api/v1/licenses/validate" => FakeHttpMessageHandler.Json(200,
+                """{"status":"active","expiresAt":"2099-01-01T00:00:00Z","remainingDays":365,"sku":"STD","slotInfo":{"used":1,"total":1,"thisDeviceActive":true}}"""),
+            var path => throw new InvalidOperationException(path),
+        }, log);
+
+        await svc.InitializeAsync();
+
+        svc.CurrentStatus.Should().Be(LicenseStatus.Active);
+        _licenseStore.Load()!.LicenseKey.Should().Be(lisans, "only the log is masked; the bind itself uses the full key");
+        log.Entries.Should().NotContain(e => e.Contains(lisans));
+        log.Entries.Should().Contain(e => e.Contains(kuyruk), "support still tells licenses apart by the tail");
     }
 
     // ─── Initialize: validate paths ────────────────────────────────────
