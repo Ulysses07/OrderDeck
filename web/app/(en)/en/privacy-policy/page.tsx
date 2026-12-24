@@ -14,7 +14,7 @@ const EFFECTIVE_DATE = '2026-09-04';
  * below says the Turkish text prevails; PolicyEffectiveDateParityTests (server tests) keeps this equal to the Turkish date.
  * When the full translation is published with the Turkish effective date, delete this constant and the note.
  */
-const TURKISH_EFFECTIVE_DATE = '2026-10-19';
+const TURKISH_EFFECTIVE_DATE = '2026-12-24';
 
 export default function PrivacyEn() {
   return (

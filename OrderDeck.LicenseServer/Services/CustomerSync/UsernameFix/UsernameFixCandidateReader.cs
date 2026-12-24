@@ -16,12 +16,17 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 /// ya da KVKK ile silinmişse liste boştur.
 ///
 /// <para><b>Terim</b> kırpılır, baştaki <c>@</c> atılır. Boşsa yalnız T'nin aynı platformdaki grup üyeleri (T asıl ve
-/// grupluysa); aranabilir karakteri (harf, rakam, <c>_</c>, <c>.</c>; <see cref="SearchableLength"/>)
-/// <see cref="MinQueryLength"/>'ten azsa boş liste. Eşleşme kullanıcı adı, görünen ad ya da ad soyadın terimi düz metin
-/// olarak içermesidir (<see cref="string.Contains(string)"/>; SQL'de jokerler harf olarak aranır, harf büyüklüğü kolonun
-/// harmanına göre önemsizdir); Türkçe büyük <c>İ</c> için kimlik anahtarı terimin anahtarını
+/// grupluysa); aranabilir karakteri (<see cref="IsSearchable"/>) <see cref="MinQueryLength"/>'ten azsa boş liste. Aranabilir
+/// karakter şunlardır: izin listesindeki aralıkların (<see cref="SearchableRanges"/>) harf ve rakamları, <c>_</c> ve
+/// <c>.</c>; hepsi harmanda ağırlıklıdır (ilişkisel test denetler). Ağırlıklı olup listede olmayanlar sayılmaz: ör. Latin
+/// Genişletilmiş Ek harfleri (U+1E00–U+1E9A, U+1EA0–U+1EF9; Vietnamca harfler dahil), İbrani, Ermeni, Gürcü ve CJK harfleri.
+/// Eşleşme kullanıcı adı, görünen ad ya da ad soyadın terimi düz metin olarak içermesidir
+/// (<see cref="string.Contains(string)"/>; SQL'de jokerler harf olarak aranır, harf büyüklüğü kolonun harmanına göre
+/// önemsizdir); Türkçe büyük <c>İ</c> için kimlik anahtarı terimin anahtarını
 /// (<see cref="WpfCustomerProjection.IdentityKeyOf"/>) içerir. Telefon tam eşleşir: terim <see cref="PhoneNormalizer.TryNormalize"/>
-/// ile normalize edilip projeksiyondaki telefona eşitlenir (<c>ReturnQueries.SearchCustomersAsync</c> deseni).</para>
+/// ile normalize edilip projeksiyondaki telefona eşitlenir (<c>ReturnQueries.SearchCustomersAsync</c> deseni). Süslü yazılı
+/// adlar (ek düzlemin harfleri, BMP'nin küçük büyük harf süslü yazısı; <see cref="SearchableLength"/>) ve öbür yazı
+/// sistemlerindeki adlar adla bulunmaz: hesap kullanıcı adıyla ya da telefonla bulunur.</para>
 ///
 /// <para><b>Bilinen sınır:</b> Türkçe <c>İ</c>/<c>ı</c> katlaması yalnız kullanıcı adındadır (kimlik anahtarı). Ad soyad ve
 /// görünen ad kolonun harmanında karşılaştırılır (sunucunun varsayılanı <c>SQL_Latin1_General_CP1_CI_AS</c>); orada <c>İ</c>
@@ -31,13 +36,19 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 /// <para><b>Kapsam</b> (S1): T'nin lisansı ve platformu, asıl kayıt, silinmemiş, uygulamadan açılmamış
 /// (<c>CreatedByShopper</c> değil), T değil. Sorgu kapsamı SQL'de daraltır; kesin kural <see cref="InScope"/>'tur (iki dal,
 /// terimli arama ve grup üyeleri, aynı kuralı kullanır). <b>Sıra:</b> T'nin grubunun üyeleri önce (<see cref="UsernameFixGroupRule.SameGroup"/>), sonra son
-/// sipariş yeniden eskiye (siparişsiz en sonda), sonra Id ("N" hex, ordinal); en çok <see cref="MaxCandidates"/> satır. Sıra
-/// bütün eşleşmeler üzerinden kurulur, sınır ondan sonra uygulanır.</para>
+/// sipariş yeniden eskiye (satışı olmayan en sonda: siparişsiz hesap da, yalnız satış dışı satırı olan hesap da; "Sayılar"),
+/// sonra Id ("N" hex, ordinal); en çok <see cref="MaxCandidates"/> satır. Sıra bütün eşleşmeler üzerinden kurulur, sınır ondan
+/// sonra uygulanır.</para>
 ///
 /// <para><b>Sayılar</b> adayın asıl kaydı ve kopyaları (<see cref="CustomerIdResolver.CopiesOfAsync"/>, zincir dahil)
-/// üzerindendir: sipariş sayısı bütün sipariş satırlarıdır (önizleme sütununun <c>orderCount</c>'u gibi, iptal edilmişler
-/// dahil), son sipariş en yeni <c>AddedAt</c>'tir. Id listeleri <see cref="LoadChunk"/>'lık parçalarla okunur (SQL Server
-/// parametre sınırı). Telefon yalnız son 2 haneyle (<see cref="PiiMasker.PhoneLast2"/>) gelir.</para>
+/// üzerindendir ve kartın satış tanımıyla sayılır (spec §16-1): basılmış, iptal edilmemiş, kargo ücreti ve onaysız yedek
+/// olmayan sipariş satırları (<see cref="PanelCustomersController"/> kartının sipariş sayısı ve listenin son siparişi de
+/// bunlardır). Sipariş sayısı bu satırların sayısı, son sipariş en yenisinin <c>AddedAt</c>'idir; böyle satırı olmayan aday 0
+/// ve null alır. Tek hesaplı kişide sayı kartınkiyle aynıdır; gruplu kişinin kartı ise kişinin bütün üyelerini ve
+/// kopyalarını sayar (<see cref="PersonScope.OrderKeys"/>), aday satırı yalnız adayı ve kopyalarını: grubun üyesi olan aday
+/// (<c>sameGroup</c>, hızlı seçimler) kartında daha büyük bir sayıyla görünebilir. Id listeleri <see cref="LoadChunk"/>'lık
+/// parçalarla okunur (SQL Server parametre sınırı). Telefon yalnız son 2 haneyle (<see cref="PiiMasker.PhoneLast2"/>)
+/// gelir.</para>
 /// </summary>
 public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixSubjectReader subjects)
 {
@@ -56,7 +67,7 @@ public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixS
         Guid Id, Guid LicenseId, Guid? MergedIntoId, DateTimeOffset? PurgedAt, bool CreatedByShopper, string Platform,
         string Username, string? DisplayName, string? FullName, string? GroupId, string? Phone);
 
-    /// <summary>Adayın asıl kaydı ve kopyaları üzerinden sipariş sayısı ve son siparişin anı.</summary>
+    /// <summary>Adayın asıl kaydı ve kopyaları üzerinden, kartın satış tanımıyla, sipariş sayısı ve son siparişin anı.</summary>
     private readonly record struct OrderStats(int Count, DateTimeOffset? LastOrderAt);
 
     /// <summary>T'nin gerçek hesap adayları; T bu kiracının değilse ya da projeksiyonu yoksa null (uçta 404).</summary>
@@ -106,13 +117,42 @@ public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixS
     }
 
     /// <summary>
-    /// Terimin aranabilir karakter sayısı, kod noktası olarak: harf, rakam, <c>_</c> ve <c>.</c>. Emoji ya da sıfır genişlikli
-    /// birleştirici gibi karakterlerin kolonların varsayılan SQL harmanında ağırlığı yoktur: <c>LIKE</c> onları yok sayar ve
-    /// yalnız onlardan oluşan terim lisansın o platformdaki bütün satırlarına uyardı. <see cref="MinQueryLength"/> bu sayıya
-    /// uygulanır.
+    /// Aranabilir sayılan yazı sistemleri, kod noktası aralıklarıyla (izin listesi); aralıkların yalnız harf ve rakamları (ve
+    /// <c>_</c>, <c>.</c>) sayılır. Hepsi kullanıcı adı, görünen ad ve ad soyad kolonlarının harmanında (veritabanının
+    /// varsayılanı <c>SQL_Latin1_General_CP1_CI_AS</c>; bu kolonlara harman verilmez) ağırlık taşır ve her sayılan karakter
+    /// gerçek SQL Server'da denetlenir (<c>UsernameFixCandidateRelationalTests</c>). Liste, harmanın ağırlık verdiği harflerin
+    /// yalnız bir alt kümesidir: ağırlıklı olup listede olmayanlar sayılmaz (ör. Latin Genişletilmiş Ek harfleri
+    /// (U+1E00–U+1E9A, U+1EA0–U+1EF9; Vietnamca harfler dahil), İbrani, Ermeni, Gürcü ve CJK harfleri) ve yalnız onlardan
+    /// oluşan terim boş liste alır. Bu bloklarda da sonradan eklenmiş harflerin ağırlığı yoktur (ör. U+01F6, U+0218, U+040D,
+    /// U+04D8); aralıklar onları dışarıda bırakır.
     /// </summary>
-    private static int SearchableLength(string term) =>
-        term.EnumerateRunes().Count(r => Rune.IsLetterOrDigit(r) || r.Value == '_' || r.Value == '.');
+    private static readonly (int First, int Last)[] SearchableRanges =
+    [
+        (0x0000, 0x01F5), // Latin: Temel Latin, Latin-1 eki, Latin Genişletilmiş-A, B'nin başı (Türkçe harfler, Azerice Ə)
+        (0x0250, 0x02A8), // IPA genişletmeleri (Azerice ə)
+        (0x0386, 0x03CE), // Yunan
+        (0x0401, 0x040C), (0x040E, 0x044F), (0x0451, 0x045C), (0x045E, 0x0481), (0x0490, 0x04CC), // Kiril
+        (0x0621, 0x063A), (0x0641, 0x0669), (0x0671, 0x06D5), (0x06F0, 0x06F9), // Arap (Farsça harfler dahil)
+        (0xFF10, 0xFF5A), // tam genişlikli rakam ve Latin harfleri (harman genişlik duyarsızdır)
+    ];
+
+    /// <summary>
+    /// Karakter aranabilir mi: <see cref="SearchableRanges"/>'deki bir harf ya da rakam, ya da <c>_</c>, <c>.</c>. Gerçek SQL
+    /// testi her sayılan karakteri harmanda denetlediği için açıktır (sunucu projesinde <c>InternalsVisibleTo</c> yok).
+    /// </summary>
+    public static bool IsSearchable(Rune rune) =>
+        (Rune.IsLetterOrDigit(rune) || rune.Value == '_' || rune.Value == '.')
+        && SearchableRanges.Any(range => rune.Value >= range.First && rune.Value <= range.Last);
+
+    /// <summary>
+    /// Terimin aranabilir karakter sayısı, kod noktası olarak (<see cref="IsSearchable"/>). Harmanda ağırlığı olmayan karakteri
+    /// <c>LIKE</c> yok sayar: yalnız onlardan oluşan terim lisansın o platformdaki bütün satırlarına, bir harfle gelen terim o
+    /// harfi içeren her satıra uyardı. Ağırlıksızlar emoji ve sıfır genişlikli birleştiriciyle sınırlı değildir: ek düzlemin
+    /// süslü yazı harfleri (Mathematical Alphanumeric, ör. U+1D4D0) ve BMP'nin küçük büyük harf süslü yazısı (Phonetic
+    /// Extensions U+1D00–U+1DBF, Latin Genişletilmiş-C ve D; ör. U+1D00, U+A731) da Unicode'da harf sayılır ama ağırlık taşımaz.
+    /// Bu yüzden sayım bir izin listesidir, yasak listesi değil. <see cref="MinQueryLength"/> bu sayıya uygulanır.
+    /// </summary>
+    private static int SearchableLength(string term) => term.EnumerateRunes().Count(IsSearchable);
 
     /// <summary>Kapsam (S1): T'nin lisansı ve platformu (harf duyarsız, kimlik indeksinin harmanı gibi), asıl kayıt, silinmemiş,
     /// uygulamadan açılmamış, T değil.</summary>
@@ -144,7 +184,8 @@ public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixS
     }
 
     /// <summary>
-    /// Adayların sipariş sayısı ve son siparişi, asıl kayıt ve kopyaları üzerinden. Kopyalar zincirle bulunur
+    /// Adayların sipariş sayısı ve son siparişi, asıl kayıt ve kopyaları üzerinden, kartın satış tanımıyla (basılmış, iptal
+    /// edilmemiş, kargo ücreti ve onaysız yedek olmayan; <c>PanelCustomersController.Get</c>'in sayımı). Kopyalar zincirle bulunur
     /// (<see cref="CustomerIdResolver.CopiesOfAsync"/>) ve yine onunla adayına bağlanır
     /// (<see cref="CustomerIdResolver.CanonicalOfAsync(Guid, IEnumerable{Guid}, CancellationToken)"/>): zincir kuralı tek yerde
     /// kalır. Siparişin müşteri anahtarı "N" hex'tir; harf büyüklüğü SQL harmanında olduğu gibi önemsizdir (Guid ayrıştırması).
@@ -170,7 +211,8 @@ public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixS
         {
             var keys = chunk.ToList();
             var rows = await db.Orders.AsNoTracking()
-                .Where(o => o.LicenseId == licenseId && keys.Contains(o.CustomerId))
+                .Where(o => o.LicenseId == licenseId && keys.Contains(o.CustomerId)
+                    && o.PrintedAt != null && o.CancelledAt == null && !o.IsShippingFee && !o.IsTentativeBackup)
                 .GroupBy(o => o.CustomerId)
                 .Select(g => new { CustomerId = g.Key, Count = g.Count(), LastAt = g.Max(o => o.AddedAt) })
                 .ToListAsync(ct);

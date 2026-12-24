@@ -32,8 +32,8 @@ public class LabelRepositoryPeriodTests
         string id, string platform = "instagram", string username = "@a",
         string? fullName = null, string? phone = null, string? address = null,
         string? groupId = null, string? tckn = null, long lastSeenAt = 100,
-        string? city = null, string? district = null) =>
-        new(id, platform, username, DisplayName: null, AvatarUrl: null,
+        string? city = null, string? district = null, string? displayName = null) =>
+        new(id, platform, username, DisplayName: displayName, AvatarUrl: null,
             FirstSeenAt: 100, LastSeenAt: lastSeenAt, IsBlacklisted: false,
             BlacklistReason: null, Notes: null, TotalLabelsPrinted: 0, TotalAmount: 0m,
             BlacklistedAt: null, Address: address, Phone: phone,
@@ -312,5 +312,83 @@ public class LabelRepositoryPeriodTests
         PeriodReportBuilder.InvoicesByPerson(candidates)["g1"].Block.Should().Be(block);
         // Silinmiş satırın alışverişi dönem satırlarında kalır (tutar); aday değildir.
         labels.GetPeriodAccountRows(From, To).Select(r => r.CustomerId).Should().BeEquivalentTo(new[] { "tt", "yt" });
+    }
+
+    // ── Emekli kopya (göç 055, bütün dal düzeltmesi madde 71; W7D inceleme R1) ──
+    // Bekleyen yönlendirmeli kopyanın yerel kullanıcı adı "<ad>#<Id>" olur (CustomerSyncRepository.UpsertPending). Bu ad yalnız
+    // yerel bir işarettir: rapor satırı özgün adı taşır (CustomerIdentity.UnretiredUsernameOf). Kişi anahtarı GroupId/CustomerId'dir,
+    // addan etkilenmez.
+
+    private const long SyncNow = 1_791_000_000;
+
+    /// <summary>Kopyanın yönlendirmesi asıl kayıttan önce iner (asıl kayıt yerelde yok): yönlendirme bekletilir, kopyanın yerel
+    /// kimliği emekliye ayrılır — üretimdeki yol.</summary>
+    private static void Retire(InMemorySqlite db, string customerId)
+    {
+        new CustomerSyncRepository(db).ApplyFeedRedirect(customerId, Guid.NewGuid().ToString("N"), pushWatermark: long.MaxValue,
+            nowUnix: SyncNow).Should().Be(FeedApplyResult.Ignored, "ön koşul: asıl kayıt yerelde yok, yönlendirme bekletilir");
+        using var c = db.Open();
+        c.ExecuteScalar<string>("SELECT Username FROM Customer WHERE Id = @customerId", new { customerId })
+            .Should().EndWith(CustomerIdentity.RetiredSeparator + customerId, "ön koşul: yerel kimlik emekli");
+    }
+
+    [Fact]
+    public void DonemRaporu_EmekliYouTubeKopyasindaKanalKimligiYerineTaniticiyiBasar()
+    {
+        var (db, labels, customers) = Fx();
+        using var _ = db;
+        var channel = "UC" + Guid.NewGuid().ToString("N")[..22];
+        var copy = Guid.NewGuid().ToString("N");
+        customers.Insert(Cust(copy, platform: "youtube", username: channel, displayName: "@ornekhesap"));
+        labels.Insert(Lbl("l1", copy, 100m, printedAt: 1_500, platform: "youtube"));
+        Retire(db, copy);
+
+        var row = labels.GetPeriodAccountRows(From, To).Single();
+        var person = PeriodReportBuilder.Build(new[] { row }).Single();
+
+        row.Username.Should().Be(channel, "rapor satırı özgün adı (kanal kimliği) taşır, emekli adı değil");
+        person.PersonKey.Should().Be(copy, "kişi anahtarı CustomerId: addan etkilenmez");
+        person.Accounts.Should().Be("youtube/@ornekhesap",
+            "\"Platform / Kullanıcı\" sütununa kanal kimliğinin tamamı ve \"#<Id>\" değil, görünen @tanıtıcı yazılır");
+    }
+
+    [Fact]
+    public void DonemRaporu_EmekliInstagramKopyasininAdiniDiyezsizBasar()
+    {
+        var (db, labels, customers) = Fx();
+        using var _ = db;
+        var copy = Guid.NewGuid().ToString("N");
+        customers.Insert(Cust(copy, username: "ornek_hesap"));
+        labels.Insert(Lbl("l1", copy, 100m, printedAt: 1_500));
+        Retire(db, copy);
+
+        var row = labels.GetPeriodAccountRows(From, To).Single();
+        var person = PeriodReportBuilder.Build(new[] { row }).Single();
+
+        row.Username.Should().Be("ornek_hesap");
+        person.Accounts.Should().Be("instagram/ornek_hesap");
+        person.DisplayLabel.Should().Be("ornek_hesap", "adı ve görünen adı olmayan kişinin etiketi de özgün addır");
+    }
+
+    [Fact]
+    public void DonemRaporu_OlaganSatirinAdinaDokunmaz()
+    {
+        var (db, labels, customers) = Fx();
+        using var _ = db;
+        var channel = "UC" + Guid.NewGuid().ToString("N")[..22];
+        var youtube = Guid.NewGuid().ToString("N");
+        var instagram = Guid.NewGuid().ToString("N");
+        customers.Insert(Cust(youtube, platform: "youtube", username: channel, displayName: "@ornekhesap"));
+        customers.Insert(Cust(instagram, username: "ornek_hesap"));
+        labels.Insert(Lbl("l1", youtube, 100m, printedAt: 1_500, platform: "youtube"));
+        labels.Insert(Lbl("l2", instagram, 50m, printedAt: 1_500));
+
+        var rows = labels.GetPeriodAccountRows(From, To);
+        var people = PeriodReportBuilder.Build(rows);
+
+        rows.Single(r => r.CustomerId == youtube).Username.Should().Be(channel);
+        rows.Single(r => r.CustomerId == instagram).Username.Should().Be("ornek_hesap");
+        people.Single(p => p.PersonKey == youtube).Accounts.Should().Be("youtube/@ornekhesap");
+        people.Single(p => p.PersonKey == instagram).Accounts.Should().Be("instagram/ornek_hesap");
     }
 }

@@ -668,7 +668,7 @@ public sealed class CustomerSyncRepositoryTests : IDisposable
     }
 
     [Fact]
-    public void RekeyToLocal_hedef_ya_da_kaynak_yoksa_hicbir_sey_yapmaz()
+    public void RekeyToLocal_hedef_ya_da_kaynak_yoksa_tasimaz()
     {
         var copy = Local("ayse");
         _sync.RekeyToLocal(copy, NewId(), Pushed, Now).Should().Be(RekeyResult.TargetMissing);

@@ -1,9 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using FluentAssertions;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
@@ -71,38 +69,53 @@ public sealed class WpfCustomersAliasPushRelationalTests : IAsyncLifetime
         var wrong = await SeedAsync(licenseId, Wrong);
         var row = Guid.NewGuid();
         var pushedPhone = samePhone ? realPhone : TestPhone.NewE164();
-        Task<HttpResponseMessage> push;
-        await using (var fix = await LockHolder.AcquireAsync(_cs, licenseId, [wrong]))
+        var (pushedName, pushedAt) = ($"ad-{Guid.NewGuid():N}", DateTimeOffset.UtcNow);
+        // Yeni bilgisayarın eski yazımlı satırı: telefonu ve adı damgalı. İlk geçiş anahtarın asıl kaydını (T) bulur, veriyi
+        // ona yazacaktı.
+        var item = new
         {
-            // Yeni bilgisayarın eski yazımlı satırı: ilk geçiş anahtarın asıl kaydını (T) bulur, veriyi ona yazacaktı.
-            push = Task.Run(() => client.PostAsJsonAsync(SyncUrl(licenseId), Batch(PhoneItem(row, Wrong, pushedPhone))));
-            (await WaitsOnLockAsync(push)).Should().BeTrue("T'yi güncelleyen itiş T'nin müşteri kilidinde bekler");
-
-            // Düzeltme kilidi tutarken T'yi R'nin kopyası yapar, takma adı yazar ve commit eder: kilit bırakılır.
+            id = row, platform = Platform, username = Wrong, phone = pushedPhone, phoneChangedAt = pushedAt,
+            fullName = pushedName, fullNameChangedAt = pushedAt, updatedAt = pushedAt, format = 2,
+        };
+        Task<HttpResponseMessage> push;
+        await using (var fix = await LockHolder.CustomersAsync(_cs, licenseId, [wrong], SalesCommandLock.ExclusiveMode))
+        {
+            // Düzeltmenin yazımı itişten önce izleyicide hazırlanır (kaydedilmez): bekleyen görüldükten sonra yalnız kayıt ve
+            // commit kalır, itişin 5 sn'lik bekleme sınırına yük altında da sığar.
             var t = await fix.Db.WpfCustomerProjections.SingleAsync(p => p.Id == wrong);
             t.ScrubPersonal();
             t.MergedIntoId = real;
             fix.Db.CustomerUsernameAliases.Add(Alias(t, real, tenantId));
+
+            push = Task.Run(() => client.PostAsJsonAsync(SyncUrl(licenseId), Batch(item)));
+            (await WaitsOnLockAsync(push)).Should().BeTrue("T'yi güncelleyen itiş T'nin müşteri kilidinde bekler");
+
+            // Düzeltme kilidi tutarken T'yi R'nin kopyası yapar, takma adı yazar ve commit eder: kilit bırakılır.
             await fix.CommitAsync();
         }
 
         var body = await OkBodyAsync(await push.WaitAsync(WaitLimit));
 
         var created = await RowAsync(row);
+        var storedReal = await RowAsync(real);
         if (samePhone)
         {
             body.Redirects.Should().ContainSingle().Which.Should().Be(new RedirectBody(row, real),
                 "kilit altındaki geçiş taze okudu: anahtarın asıl kaydı yok, takma ad var, telefon R'ninkine eşit");
             created.MergedIntoId.Should().Be(real);
             created.Phone.Should().BeNull("kopya satırına kişisel veri yazılmaz");
+            (storedReal.FullName, storedReal.PhoneChangedAt).Should().Be((pushedName, (DateTimeOffset?)pushedAt),
+                "kilit altındaki ikinci geçiş R'ye yazdı ve commit etti: itişin adı ve telefon damgası R'de");
         }
         else
         {
             body.Redirects.Should().BeEmpty("telefon R'ninkinden farklı: takma ad uygulanmaz, olağan yeni asıl kayıt");
             created.MergedIntoId.Should().BeNull();
             created.Phone.Should().Be(pushedPhone);
+            (created.FullName, storedReal.FullName).Should().Be((pushedName, (string?)null),
+                "veri yeni asıl kayda indi, R'ye yazılmadı");
         }
-        (await RowAsync(real)).Phone.Should().Be(realPhone);
+        storedReal.Phone.Should().Be(realPhone);
         var copy = await RowAsync(wrong);
         copy.MergedIntoId.Should().Be(real);
         copy.Phone.Should().BeNull("ilk geçişin T'ye yazımı kaydedilmedi");
@@ -226,73 +239,5 @@ public sealed class WpfCustomersAliasPushRelationalTests : IAsyncLifetime
 
     /// <summary>İtişin bir uygulama kilidinde beklediğini SQL Server'dan okur (<see cref="AppLockWaiterProbe"/>). İtiş
     /// beklemeden biterse hemen false; sabit süre varsayılmaz.</summary>
-    private async Task<bool> WaitsOnLockAsync(Task push)
-    {
-        using var stop = new CancellationTokenSource();
-        var probe = AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, stop.Token);
-        if (await Task.WhenAny(probe, push) == probe) return await probe;
-        stop.Cancel();
-        try
-        {
-            await probe;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
-        {
-            // Yoklama durduruldu; sonuç zaten belli.
-        }
-        return false;
-    }
-
-    /// <summary>
-    /// Yazım düzeltmesinin yerine testin kendi işleminde tuttuğu ÖZEL müşteri kilidi, üretimdeki yardımcıyla
-    /// (<see cref="SalesCommandLock.AcquireCustomersAsync"/>). Bağlam (<see cref="Db"/>) aynı işlemdedir;
-    /// <see cref="CommitAsync"/> yazımı kaydedip commit eder, çıkış geri alır. İkisi de kilidi bırakır.
-    /// </summary>
-    private sealed class LockHolder : IAsyncDisposable
-    {
-        private readonly IDbContextTransaction _transaction;
-        private bool _finished;
-
-        private LockHolder(LicenseDbContext db, IDbContextTransaction transaction)
-        {
-            Db = db;
-            _transaction = transaction;
-        }
-
-        public LicenseDbContext Db { get; }
-
-        public static async Task<LockHolder> AcquireAsync(
-            string connectionString, Guid licenseId, IReadOnlyCollection<Guid> customers)
-        {
-            var db = new LicenseDbContext(
-                new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connectionString).Options);
-            var holder = new LockHolder(db, await db.Database.BeginTransactionAsync());
-            try
-            {
-                await SalesCommandLock.AcquireCustomersAsync(db, licenseId, customers, TimeSpan.FromSeconds(5),
-                    CancellationToken.None, SalesCommandLock.ExclusiveMode);
-                return holder;
-            }
-            catch
-            {
-                await holder.DisposeAsync();
-                throw;
-            }
-        }
-
-        public async Task CommitAsync()
-        {
-            await Db.SaveChangesAsync();
-            await _transaction.CommitAsync();
-            _finished = true;
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            if (!_finished) await _transaction.RollbackAsync();
-            _finished = true;
-            await _transaction.DisposeAsync();
-            await Db.DisposeAsync();
-        }
-    }
+    private Task<bool> WaitsOnLockAsync(Task push) => AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, push, WaitLimit);
 }

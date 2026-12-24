@@ -79,7 +79,9 @@ public sealed record BankApprovedCandidate(Guid PaymentId, decimal Amount, DateT
 /// gönderimin kendi denetimi (<see cref="ShopperCustomerResolver.ClearIfLinkChangedAsync"/>) temizler. Müşteri senkronu
 /// kesme olan partide işlem açar, birleştirme işi grubun işleminde koşar
 /// (<c>PaymentSubmitConcurrencyTests.Kesmenin_okumasindan_sonra_commit_olan_gonderim_musterisiz_kalir</c> iki sırayı
-/// sabitler).</para>
+/// sabitler). Yazım düzeltmesi aynı küme UPDATE'ini düzeltmenin işleminde, ikinci kaydından sonra koşar (geç yazım
+/// süpürmesi de kendi işleminde); kesme kilitlenme kurbanı olursa düzeltme işlemini geri alıp 409 <c>stale</c> döner, hiçbir
+/// şey yazılmaz.</para>
 /// </summary>
 public sealed class BankPaymentTraces(LicenseDbContext db)
 {

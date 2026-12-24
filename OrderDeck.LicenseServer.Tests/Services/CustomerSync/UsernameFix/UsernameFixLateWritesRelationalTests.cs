@@ -6,8 +6,10 @@ using Hangfire.Storage.Monitoring;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.UsernameFixTestKit;
@@ -26,7 +28,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 ///   zamanlanan süpürme (Hangfire'ın koşusu; testte iş doğrudan çağrılır).</item>
 /// </list>
 /// Süpürme taşıdığı Shopper bağını asıl kaydın güncel telefonuna karşı yeniden kanıtlar; hedefi commit'ten önce asıl kayıt
-/// değilse iş atar ve hiçbir şey yazmaz. Rakip istek, düzeltmenin, Bakiye Ekle'nin ya da süpürmenin bir kaydının ya da
+/// değilse iş atar ve hiçbir şey yazmaz; karar ya da müşteri kilidini üretim bütçesinde alamazsa <c>SalesCommandRejection</c>
+/// atar, geç yazım T'de kalır (Hangfire yeniden dener). Rakip istek, düzeltmenin, Bakiye Ekle'nin ya da süpürmenin bir kaydının ya da
 /// okumasının hemen önünde, ayrı istekte koşar (<see cref="RaceSaveHook"/>, <see cref="ReadQueryHook"/>). Kapatma anahtarı
 /// açıktır. Testcontainers kullandığı için canlı yayın sırasında ÇALIŞTIRILMAZ. Kimlikler ve metinler üretilir, telefonlar
 /// <see cref="TestPhone"/>'dan.
@@ -35,20 +38,22 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 [Trait("Category", "Testcontainers")]
 public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
 {
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     /// <summary>Kancanın içindeki istek hiç gönderilmediyse kalan değer (durum 0): iddia onu yakalar.</summary>
     private static readonly (HttpStatusCode Status, string Body) NotSent = (0, "kancadaki istek gönderilmedi");
 
+    private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
+
     private readonly SqlServerContainerFixture _sql;
-    private EnabledRelationalFactory _factory = null!;
+    private string _cs = null!;
+    private UsernameFixRaceFactory _factory = null!;
     private UsernameFixTestKit _kit = null!;
 
     public UsernameFixLateWritesRelationalTests(SqlServerContainerFixture sql) => _sql = sql;
 
     public async Task InitializeAsync()
     {
-        _factory = new EnabledRelationalFactory(await _sql.CreateDatabaseAsync());
+        _cs = await _sql.CreateDatabaseAsync();
+        _factory = new UsernameFixRaceFactory(_cs);
         _kit = await CreateAsync(_factory);
     }
 
@@ -59,20 +64,6 @@ public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
         _kit.Sales.Client.Dispose();
         _factory.Dispose();
         return Task.CompletedTask;
-    }
-
-    /// <summary>Kapatma anahtarı açık <see cref="RelationalApiFactory"/>; yarış kancaları (kayıt: <see cref="RaceSaveHook"/>,
-    /// okuma: <see cref="ReadQueryHook"/>) yalnız kurulunca tetiklenir.</summary>
-    private sealed class EnabledRelationalFactory(string connectionString) : RelationalApiFactory(connectionString)
-    {
-        public RaceSaveHook Hook { get; } = new();
-
-        public ReadQueryHook Queries { get; } = new();
-
-        protected override IDictionary<string, string?> ExtraConfig =>
-            new Dictionary<string, string?> { [EnabledKey] = "true" };
-
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook, Queries);
     }
 
     /// <summary>
@@ -216,6 +207,56 @@ public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// Yeniden çözme jeton bütçesinden yemez (bütün dal düzeltmesi W7H madde 66). Düzeltme Bakiye Ekle'nin çözümü ile bakiye
+    /// okuması arasında commit eder (okuma kancası); okumadan sonraki yeniden çözme T'nin asıl kaydını R bulur, deneme R'yle
+    /// baştan kurulur. Sonra Bakiye Ekle'nin R'ye yazan iki kaydının her birinden hemen önce (kanca) başka bir Bakiye Ekle R'nin
+    /// satırına yazar: iki kayıt da jetona çarpar. Jeton bütçesi (üç deneme) yalnız çakışmada ilerler: üçüncü kayıt geçer, istek
+    /// 200 alır. Yeniden çözme bir deneme sayılsaydı ikinci çakışma son denemede olur, istek 500 ile düşerdi.
+    /// R = T + R + iki rakip + ekleme, T 0; bütün hareketler R'de.
+    /// </summary>
+    [Fact]
+    public async Task Yeniden_cozme_ve_iki_jeton_cakismasindan_sonra_Bakiye_Ekle_R_ye_yazilir()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        await kit.BalanceAsync(wrong, 30m);
+        await kit.BalanceAsync(real, 50m);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var fixedWith = NotSent;
+        var (firstAtRealSave, secondAtRealSave) = (false, false);
+        var rivals = new List<(HttpStatusCode Status, string Body)>();
+        _factory.Queries.Arm(
+            when: sql => sql.Contains("FROM [CustomerBalances]", StringComparison.Ordinal),
+            before: async () =>
+            {
+                fixedWith = await ReadAsync(kit.PostFixAsync(wrong.Id, body));
+                _factory.Hook.Once(async first =>
+                {
+                    firstAtRealSave = AddsAdjustment(first, real.Id);
+                    rivals.Add(await ReadAsync(AdjustAsync(real, 5m)));
+                    _factory.Hook.Once(async second =>
+                    {
+                        secondAtRealSave = AddsAdjustment(second, real.Id);
+                        rivals.Add(await ReadAsync(AdjustAsync(real, 5m)));
+                    });
+                });
+            });
+
+        await ExpectOkAsync(AdjustAsync(wrong, 20m));
+
+        fixedWith.Status.Should().Be(HttpStatusCode.OK, fixedWith.Body);
+        (firstAtRealSave, secondAtRealSave).Should().Be((true, true),
+            "iki kanca da Bakiye Ekle'nin yeniden çözmeden sonra R'ye yazan kayıtlarında tetiklendi");
+        rivals.Select(r => r.Status).Should().Equal([HttpStatusCode.OK, HttpStatusCode.OK], "iki rakip yazım da geçti");
+        _factory.Hook.ConcurrencyFailures.Should().Be(2, "Bakiye Ekle'nin R'ye yazan ilk iki kaydı jetona çarptı");
+        (await BalancesAsync(wrong, real)).Should().Be((0m, 110m), "R = T + R + iki rakip + ekleme");
+        (await AdjustmentsAsync()).Should().BeEquivalentTo(new[] { (real.Id, 20m), (real.Id, 5m), (real.Id, 5m) },
+            "bütün hareketler R'de");
+    }
+
+    /// <summary>
     /// Süpürmenin kestiği bağın arada gelen dekontu (spec §12; kesmenin okuma→kayıt penceresi): düzeltmeden sonra R'nin
     /// telefonu değişti; eski telefonla doğrulanmış Shopper T'ye bağlandı ve bir dekont gönderdi. Süpürme bağı R'nin güncel
     /// telefonuna karşı kanıtlayamaz, beklemeye alır. Kaydından hemen önce (kanca) aynı Shopper T'ye yeni bir dekont commit
@@ -289,7 +330,63 @@ public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
         (await BalancesAsync(wrong, survivor)).Should().Be((0m, 20m));
     }
 
+    /// <summary>
+    /// Süpürmenin zaman aşımı kolu, üretim bütçesiyle (bütün dal düzeltmesi W8A madde 8, w7b W7E S2/K1): düzeltmeden sonra T'ye
+    /// geç bir sipariş düşer. Süpürme önce lisansın banka karar kilidini paylaşımlı, sonra asıl kaydın (R) müşteri kilidini özel
+    /// kipte ister (W8A madde 1). Test, işleminde ya R'nin müşteri kilidini paylaşımlı (R'yi güncelleyen bir itiş gibi) ya da
+    /// lisansın karar kilidini özel (KVKK silmesi gibi) tutar. Süpürme kendi DI kapsamında koşar (Hangfire'ın koşusu gibi) ve
+    /// kilitte bekler; bütçe (<see cref="CustomerUsernameFixOptions.LockTimeout"/>, üretimde 2 sn) dolunca
+    /// <see cref="SalesCommandRejection"/> atar: işlem geri alınır, sipariş T'de kalır, Hangfire işi yeniden dener. Süre SQL
+    /// Server'ın saatiyle ölçülür: bütçeden kısa değildir, kilidin 5 sn'lik varsayılanını beklemez. Kilit bırakılınca ikinci koşu
+    /// siparişi R'ye taşır.
+    /// </summary>
+    [Theory]
+    [InlineData("musteri")]
+    [InlineData("karar")]
+    public async Task Supurme_kilidi_dolunca_SalesCommandRejection_atar_siparis_T_de_kalir_ikinci_kosu_tasir(string held)
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        await ExpectOkAsync(kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
+        var late = await kit.OrderAsync(wrong);
+
+        Exception? thrown;
+        TimeSpan total, afterSeen;
+        var waited = false;
+        await using (await LockHolder.HoldAsync(_cs, held == "musteri"
+                         ? SalesCommandLock.CustomerResource(kit.LicenseId, real.Id)
+                         : BankDecisionAppLock.Resource(kit.LicenseId),
+                         held == "musteri" ? SalesCommandLock.SharedMode : SalesCommandLock.ExclusiveMode))
+        {
+            var start = await SqlServerClock.NowAsync(_cs);
+            var sweep = SweepAsync(wrong);
+            waited = await WaitsOnLockAsync(sweep);
+            var seen = await SqlServerClock.NowAsync(_cs);
+            thrown = await Record.ExceptionAsync(() => sweep.WaitAsync(WaitLimit));
+            var end = await SqlServerClock.NowAsync(_cs);
+            (total, afterSeen) = (end - start, end - seen);
+        }
+
+        thrown.Should().BeOfType<SalesCommandRejection>("süpürme kilidi bütçesinde alamadı; istisna çağırana (Hangfire'a) çıkar");
+        (await kit.Sales.OrderAsync(late.Id)).CustomerId.Should().Be(Hex(wrong), "işlem geri alındı: geç sipariş T'de");
+        total.Should().BeGreaterThanOrEqualTo(UsernameFixService.CustomerLockTimeout - TimeSpan.FromMilliseconds(100),
+            "süpürme kilidi üretim bütçesi dolana dek bekledi (sunucunun saatiyle)");
+        afterSeen.Should().BeLessThan(SalesCommandLock.DefaultTimeout - TimeSpan.FromMilliseconds(500),
+            "bütçe kısadır: 5 sn'lik varsayılan değil");
+        waited.Should().BeTrue("süpürme testin tuttuğu kilitte bekledi");
+
+        await SweepAsync(wrong);
+
+        (await kit.Sales.OrderAsync(late.Id)).CustomerId.Should().Be(Hex(real), "kilit bırakılınca ikinci koşu siparişi taşır");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
+
+    /// <summary>İstek bitmeden bu veritabanında bekleyen bir uygulama kilidi isteği görüldü mü; istek bekleyen görülmeden
+    /// biterse false.</summary>
+    private Task<bool> WaitsOnLockAsync(Task request) => AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, request, WaitLimit);
 
     /// <summary>Panelin Bakiye Ekle'si (<c>manual-adjustment</c>, artı tutar), kiracının istemcisiyle; açıklama üretilir.</summary>
     private Task<HttpResponseMessage> AdjustAsync(WpfCustomerProjection row, decimal amount) =>

@@ -166,17 +166,21 @@
     @if (Model.CompanyInvoiceAvailable)
     {
         @* "Fatura türü" bölümünün stili yalnız bölüm çizilirken basılır (linked-chip bloğunun deseni): anahtar kapalıyken
-           sayfa bugünkü HTML. Kurallar prototipten birebir. :has'lı iki kuralın JS yedekleri (.is-on, .is-focus;
-           betikteki syncInvoice koyar) AYRI kural: :has'ı tanımayan tarayıcı virgüllü listenin tamamını atardı.
-           [hidden] kuralları .yt-confirm[hidden] emsali: bir yazar kuralının display'i tarayıcının [hidden]
-           kuralını ezmesin; bölümün taraflarını betik gizliyor. *@
+           sayfa bugünkü HTML. Kurallar prototipten birebir. :has'lı iki kuralın JS yedekleri AYRI kural: :has'ı tanımayan
+           tarayıcı virgüllü listenin tamamını atardı. .is-on'u betikteki syncInvoice, .is-focus'u radyoların focus/blur
+           dinleyicileri koyar (focus yalnız görünür odakta). Radyoyu görünmez yapan kural yalnız :has'ı tanıyan
+           tarayıcıda geçerli (supports bloğu; Razor'da at-işareti iki kez): :has'sız ve JS kapalı tarayıcıda seçimi ne
+           :has'lı kural ne yedek gösterir, yerel radyo görünür kalır. [hidden] kuralları .yt-confirm[hidden] emsali: bir
+           yazar kuralının display'i tarayıcının [hidden] kuralını ezmesin; bölümün taraflarını betik gizliyor. *@
         <style>
         .legend { display:block; font-size:13.5px; font-weight:600; margin-bottom:6px; }
         fieldset.seg { border:0; padding:0; margin:0 0 14px; min-width:0; }
         .seg-row { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
         .seg-row label { position:relative; display:flex; align-items:center; justify-content:center; padding:11px 12px; font-size:15px; font-weight:600;
                          border:1.5px solid var(--od-line); border-radius:10px; background:var(--od-bg); color:var(--od-ink); cursor:pointer; }
-        .seg-row input { position:absolute; opacity:0; width:1px; height:1px; }
+        @@supports selector(:has(*)) {
+            .seg-row input { position:absolute; opacity:0; width:1px; height:1px; }
+        }
         .seg-row label.is-on { border-color:var(--od-red); background:#fff; color:var(--od-red); }
         .seg-row label:has(input:checked) { border-color:var(--od-red); background:#fff; color:var(--od-red); }
         .seg-row label.is-focus { box-shadow:0 0 0 3px rgba(225,25,0,.18); }
@@ -534,6 +538,24 @@ else
                         </div>
                     </div>
                 </div>
+                @* İlk çizim (F2 incelemesi): sunucu bölümü hidden'sız çizer (JS kapalıyken iki taraf görünür); asıl syncInvoice
+                   sayfanın sonundaki betikte, taslak geri yüklendikten sonra koşar ve hidden'ı, disabled'ı, sınıfları yeniden
+                   kurar. Arada (yavaş telefonda) bölüm iki tarafıyla görünüp kapanmasın: bu betik yalnız sunucunun çizdiği
+                   seçime (işaretli radyo, "aynı" kutusu) göre üç kabın hidden'ını atar, disabled'a dokunmaz. Sayfanın öbür
+                   betikleri gibi düz satır içi betik: nonce yok, CSP script-src 'unsafe-inline' (deploy/Caddyfile). *@
+                <script>
+                (function () {
+                    var company = document.getElementById('kindCompany');
+                    var same = document.getElementById('Input_InvoiceAddressSameAsShipping');
+                    var personalPart = document.getElementById('personalPart');
+                    var companyPart = document.getElementById('companyPart');
+                    var invAddrPart = document.getElementById('invAddrPart');
+                    if (!company || !same || !personalPart || !companyPart || !invAddrPart) return;
+                    personalPart.hidden = company.checked;
+                    companyPart.hidden = !company.checked;
+                    invAddrPart.hidden = !(company.checked && !same.checked);
+                })();
+                </script>
             }
             else
             {
@@ -574,7 +596,10 @@ else
                okuduğunu onayladığı metnin sürümünü taşıyor. *@
             <p class="kvkk">
                 Gönderdiğin bilgiler yalnızca sipariş, ödeme, kargo ve fatura işlemlerin için yayıncı tarafından
-                kullanılır. Yayıncıya havale veya EFT ile ödeme yaparsan, yayıncının bankasından gelen
+                kullanılır. Şirket adına fatura istersen verdiğin firma adı, VKN/TCKN, vergi dairesi ve fatura
+                adresi, faturanın düzenlenmesi ve sana iletilmesi için Vergi Usul Kanunu'nun fatura hükümleri
+                gereği işlenir ve yayıncının e-fatura entegratörüne ve Gelir İdaresi Başkanlığı'na aktarılır.
+                Yayıncıya havale veya EFT ile ödeme yaparsan, yayıncının bankasından gelen
                 havale bilgilerin (tutar, tarih, açıklama ve gönderen adı; IBAN yalnızca özet ve maskeli
                 hâliyle) ödemenin sana ait olduğunu bulmak için yayıncı adına işlenir.
                 Üçüncü kişilerle pazarlama amacıyla paylaşılmaz. İzin verdiğin kanallardan iletişim kurulabilir.
@@ -1392,8 +1417,14 @@ else
         invDistrictSel.addEventListener('change', function () { showError(invDistrictSel, ''); });
         [kindPersonal, kindCompany].forEach(function (r) {
             r.addEventListener('change', syncInvoice);
-            // :focus-visible yedeği (.is-focus).
-            r.addEventListener('focus', function () { r.parentNode.classList.add('is-focus'); });
+            // :focus-visible yedeği (.is-focus), yalnız görünür odakta: :focus-visible'ı
+            // tanıyan tarayıcıda dokunuşta halka çıkmaz (:has'lı kural gibi). Tanımayan
+            // tarayıcıda matches atar; yakalanır, yedek eskisi gibi konur.
+            r.addEventListener('focus', function () {
+                var v = true;
+                try { v = r.matches(':focus-visible'); } catch (_) { }
+                if (v) r.parentNode.classList.add('is-focus');
+            });
             r.addEventListener('blur', function () { r.parentNode.classList.remove('is-focus'); });
         });
         sameAddr.addEventListener('change', syncInvoice);

@@ -3,13 +3,15 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -26,15 +28,15 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// sabit süre yok). Eş ve rakip düzeltmeler, R'yi ya da kilit kümesindeki bir üyeyi güncelleyen itiş ve kişi kapsamlı
 /// komutlar düzeltmenin özel müşteri ve kargo kilitlerinde bekler. Kilit almayan push yollarının (<c>orders/sync</c>,
 /// <c>shipments/sync</c>) jeton çakışması, kilitlenme kurbanı ve arada yazılan takma ad 500 değil 409'dur ve hiçbir şey
-/// yazılmaz. Kapatma anahtarı açıktır. Testcontainers kullandığı için canlı yayın sırasında ÇALIŞTIRILMAZ. Kimlikler ve
-/// metinler üretilir, telefonlar <see cref="TestPhone"/>'dan.
+/// yazılmaz. Kapatma anahtarı açıktır. Bekleyen taraf burada hep beklemeyi bitirip başarmalıdır: düzeltmenin ve ödeme
+/// isteğinin kilit bütçesi geniştir (<see cref="UsernameFixTestKit.WideLockTimeout"/>; üretimde 2 sn), yük altında ilk isteğin
+/// kalan işi bütçeyi aşıp bekleyene yanlış nedenle <c>busy</c> döndürmesin. Testcontainers kullandığı için canlı yayın
+/// sırasında ÇALIŞTIRILMAZ. Kimlikler ve metinler üretilir, telefonlar <see cref="TestPhone"/>'dan.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
 public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
 {
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     private const string AttachShipment = "attach-shipment";
     private const string CancelUnshipped = "cancel-unshipped";
     private const string ReturnRecord = "iade-kaydi";
@@ -47,7 +49,26 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
     private const string SameAsReal = "R-nin-telefonu";
     private const string OtherPhone = "farkli-telefon";
 
+    private const string BudgetFix = "duzeltme";
+    private const string BudgetFixKey = "duzeltme-anahtar";
+    private const string BudgetRemove = "kaldir";
+    private const string BudgetBegin = "begin";
+    private const string BudgetBackfill = "geri-doldurma";
+    private const string BudgetSweep = "supurme";
+
+    private const string PushUnproves = "kanitlamayan-telefon";
+    private const string PushProves = "kanitlayan-telefon";
+
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Testin kilidi üretim bütçesinden bu kadar uzun tutması, sunucunun saatiyle: düzeltmenin ve ödeme isteğinin varsayılan
+    /// bütçelerinin (<see cref="UsernameFixService.CustomerLockTimeout"/>, <see cref="PaymentRequestRules.CustomerLockTimeout"/>;
+    /// bugün 2 sn) büyüğünden 1 sn fazla. Sabitlerden türer: bir varsayılan büyürse süre de büyür, bütçe teorisi "bütçe
+    /// seçenekten okunur" iddiasını sessizce yitirmez.
+    /// </summary>
+    private static readonly TimeSpan HeldBeyondProductionBudget =
+        new[] { UsernameFixService.CustomerLockTimeout, PaymentRequestRules.CustomerLockTimeout }.Max() + TimeSpan.FromSeconds(1);
 
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
@@ -74,22 +95,25 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// Kapatma anahtarı açık <see cref="RelationalApiFactory"/>. Satış senkronunun sürüm kapısı kitin WPF başlığını kabul eder
-    /// (<c>attach-shipment</c> masaüstü komutudur). Yarış kancası ve kilitlenme enjektörü yalnız kurulunca tetiklenir.
+    /// Ortak yarış fabrikası (<see cref="UsernameFixRaceFactory"/>: kapatma anahtarı açık, kayıt ve okuma kancası) ve bu sınıfın
+    /// üç eki: kilit bütçesi geniştir (<see cref="UsernameFixTestKit.WideLockConfig"/>), satış senkronunun sürüm kapısı kitin
+    /// WPF başlığını kabul eder (<c>attach-shipment</c> masaüstü komutudur), kilitlenme enjektörü yalnız kurulunca tetiklenir.
     /// </summary>
-    private sealed class RaceFactory(string connectionString) : RelationalApiFactory(connectionString)
+    private sealed class RaceFactory(string connectionString) : UsernameFixRaceFactory(connectionString)
     {
-        public RaceSaveHook Hook { get; } = new();
-
         public DeadlockInjector Deadlock { get; } = new();
 
-        protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
-        {
-            [EnabledKey] = "true",
-            ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
-        };
+        protected override IDictionary<string, string?> ExtraConfig =>
+            new Dictionary<string, string?>(base.ExtraConfig.Concat(WideLockConfig))
+            {
+                ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
+            };
 
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook, Deadlock);
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt)
+        {
+            base.ConfigureDbContextOptions(opt);
+            opt.AddInterceptors(Deadlock);
+        }
     }
 
     // ── Eş ve rakip düzeltmeler ───────────────────────────────────────────────
@@ -319,8 +343,10 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
     ///   damgalı bir grup değişikliğini taşır. Bayat okumayla taşımayı ezerdi (grupta eşzamanlılık belirteci yok); düzeltmenin
     ///   taze damgası kalır.</item>
     ///   <item><b>Yalnız telefonu okunan üye</b> (R'nin grubunda, telefonu T'ninki; S3'ün kişi düzeyi denetimi onu okur): itiş
-    ///   telefonunu değiştirir. Paylaşımlı kipte beklemeseydi telefon denetimle commit arasında değişebilirdi; düzeltmeden
-    ///   sonra yazılır.</item>
+    ///   telefonunu değiştirir. Telefonu denetimle commit arasında kilitli yeniden okumanın <c>HOLDLOCK</c>'u sabitler (üye
+    ///   satırının paylaşımlı kilidi işlem sonuna dek tutulur). Bu kolun kanıtladığı, itişin satır kilidinde değil uygulama
+    ///   kilidinde (paylaşımlı kipte, düzeltmenin özel kilidinde) beklemesidir: yoklama yalnız uygulama kilidi beklemesini
+    ///   sayar. İtiş düzeltmeden sonra taze okumayla yazar.</item>
     /// </list>
     /// İki durumda da üye R'nin grubunda kalır ve itişin yeni adı yazılır.
     /// </summary>
@@ -359,10 +385,11 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
                 phoneChangedAt = pushedAt, fullName = pushedName, fullNameChangedAt = pushedAt, updatedAt = pushedAt,
                 format = 2,
             };
-        var pushWaited = false;
+        var (firstWritesRealOnly, pushWaited) = (false, false);
         Task<HttpResponseMessage>? push = null;
-        _factory.Hook.Once(async _ =>
+        _factory.Hook.Once(async first =>
         {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
             push = Task.Run(() => PushCustomerAsync(item));
             pushWaited = await WaitsOnLockAsync(push);
         });
@@ -371,7 +398,8 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
 
         push.Should().NotBeNull("kanca itişi ilk kayıttan önce başlatmalı");
         await PushOkAsync(await push!.WaitAsync(WaitLimit));
-        pushWaited.Should().BeTrue("itiş üyenin müşteri kilidinde bekledi");
+        (firstWritesRealOnly, pushWaited).Should().Be((true, true),
+            "kanca R'yi yazan ilk kayıtta kuruldu (K1); itiş üyenin müşteri kilidinde bekledi");
         var after = await kit.ReloadAsync(row);
         after.GroupId.Should().Be(realGroup, "üye R'nin grubunda kalır");
         after.FullName.Should().Be(pushedName, "itiş kilit altında taze okudu ve kendi yeni birimini yazdı");
@@ -381,6 +409,70 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
             after.GroupIdChangedAt.Should().BeAfter(now.AddHours(-1), "taşımanın taze damgası itişin eski damgasını geçer");
         else
             after.Phone.Should().Be(pushedPhone, "telefon düzeltmenin commit'inden sonra yazıldı");
+    }
+
+    /// <summary>
+    /// Geç yazım süpürmesi R'nin telefonunu değiştiren itişle yarışır (spec §10, §12): kilit almayan bir bağlama yolu T'yi
+    /// düzeltmeden önce asıl kayıt diye çözüp bağı T'ye yazmıştı; süpürme onu R'ye taşırken R'nin telefonuna karşı yeniden
+    /// kanıtlar. Kanca itişin R'yi yazan kaydının hemen önünde süpürmeyi başlatır: itiş R'nin müşteri kilidini paylaşımlı
+    /// tutuyor, süpürme asıl kaydın kilidini okumalarından önce ÖZEL kipte ister ve itişin commit'ini bekler, sonra R'nin
+    /// commit edilmiş telefonunu okur. Bağ o telefona göre yerleşir:
+    /// <list type="bullet">
+    ///   <item><b>Kanıtlamayan</b>: itiş R'nin telefonunu (düzeltmede T'den gelen, bağı kanıtlayan) başka bir numaraya çevirir:
+    ///   bağ beklemeye düşer.</item>
+    ///   <item><b>Kanıtlayan</b>: R'nin telefonu önce başka bir numaraya çevrilmişti, itiş bağın telefonunu geri yazar: bağ
+    ///   R'ye geçer.</item>
+    /// </list>
+    /// Kilitsiz süpürme itişin commit edilmemiş telefonunu görmez, bayat telefona göre karar verir: kanıtlamayan durumda bağ R'de
+    /// kalır; kanıtlayan durumda bağ beklemeye düşer, ama aynı itişin commit'ten sonraki takma ad yedeği onu R'ye bağlar, son yer
+    /// değişmez. O satırda kilidi bağın yeri değil, süpürmenin beklemesi (sweepWaited) ve itişin yanıtındaki geriye dönük eşleşme
+    /// sayısı (<c>retroactiveMatches</c>) gösterir: kilitliyken itiş bağı bağlanabilir bulmaz (0), kilitsiz kendisi bağlar (1).
+    /// İtiş normal satırın bağlarını telefon değişince yeniden kanıtlamaz (yalnız geçici satırınkileri); süpürmenin kararı bu
+    /// yüzden R'nin onu yazdığı andaki commit edilmiş telefonuna dayanmalıdır.
+    /// </summary>
+    [Theory]
+    [InlineData(PushUnproves)]
+    [InlineData(PushProves)]
+    public async Task Supurme_R_nin_telefonunu_degistiren_itisi_bekler_bag_commit_edilen_telefona_gore_yerlesir(string kind)
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var phone = NewPhone();
+        var other = NewPhone(phone);
+        var wrong = await kit.RowAsync(wrongName, phone);
+        var real = await kit.RowAsync(realName);
+        await OkAsync(await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
+        var proves = kind == PushProves;
+        if (proves)
+            await kit.UpdateAsync(real, r => (r.Phone, r.PhoneChangedAt) = (other, DateTimeOffset.UtcNow.AddMinutes(-5)));
+        var link = await kit.LinkAsync(await kit.ShopperAsync(phone), wrong.Platform, wrongName, wrong.Id);
+        var pushedPhone = proves ? phone : other;
+        var item = new
+        {
+            id = real.Id, platform = real.Platform, username = real.Username, phone = pushedPhone,
+            phoneChangedAt = DateTimeOffset.UtcNow, updatedAt = DateTimeOffset.UtcNow, format = 2,
+        };
+        var sweepWaited = false;
+        Task? sweep = null;
+        OnSave(saving => Writes(saving, real.Id), async _ =>
+        {
+            sweep = Task.Run(() => SweepAsync(wrong));
+            sweepWaited = await WaitsOnLockAsync(sweep);
+        });
+
+        var retroactive = (await OkAsync(await PushCustomerAsync(item))).GetProperty("retroactiveMatches").GetInt32();
+
+        sweep.Should().NotBeNull("kanca süpürmeyi itişin R'yi yazan kaydından önce başlattı");
+        await sweep!.WaitAsync(WaitLimit);
+        // Dördü tek iddiada: kırmızı koşu süpürmenin beklemesini, commit edilen telefonu, bağın yerini ve itişin geriye dönük
+        // eşleşmesini birlikte gösterir.
+        var committedPhone = (await kit.ReloadAsync(real)).Phone;
+        var placed = (await kit.LinkTargetsAsync(link))[link];
+        (sweepWaited, committedPhone, placed, retroactive).Should().Be(
+            (true, pushedPhone, proves ? real.Id : (Guid?)null, 0),
+            "süpürme asıl kaydın müşteri kilidinde itişin commit'ini bekledi, itişin telefonu commit edildi, bağ R'nin "
+            + "commit edilmiş telefonuna göre yerleşti (kanıtlıyorsa R'de, kanıtlamıyorsa beklemede) ve itiş bağı kendisi "
+            + "bağlamadı (geriye dönük eşleşme yok)");
     }
 
     // ── Kilit almayan push yolları ve kişi kapsamlı komutlar (S6) ──────────────
@@ -654,6 +746,49 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
         record.Members.Select(m => m.WpfCustomerId).Should().Equal(Hex(real));
     }
 
+    /// <summary>
+    /// Açık ödeme isteği yarışı, geri doldurma önce: kanca geri doldurmanın kayıt eklemesinin hemen önünde düzeltmeyi başlatır.
+    /// Geri doldurma T'nin müşteri kilidini paylaşımlı kipte tutuyor, düzeltme özel kilidinde bekler. Geri doldurma T'nin
+    /// teslim edilmiş, ödenmemiş isteğini commit eder (200 <c>applied</c>, <c>c:T</c>); düzeltme kilit altında T'nin açık
+    /// isteğini görür: 409 <c>not-eligible</c>, <c>reasons</c> yalnız <c>open-payment-request</c>. Bölünme yok: T asıl kayıt
+    /// kalır, kayıt T'nin, düzeltmenin izi yok.
+    /// </summary>
+    [Fact]
+    public async Task Once_commit_eden_geri_doldurma_duzeltmeyi_open_payment_request_ile_reddettirir()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var session = await kit.Requests.SeedReleasedSessionAsync();
+        var order = await kit.Requests.SeedOrderAsync(Hex(wrong), 100m, session);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var recordId = Guid.NewGuid();
+        var backfill = PaymentRequestTestKit.BackfillBody(Guid.NewGuid(), PaymentRequestTestKit.BackfillItem(
+            recordId, Hex(wrong), [Hex(wrong)], DateTimeOffset.UtcNow.AddHours(-2),
+            scopeKey: PaymentRequestTestKit.SessionScope(session), orderIds: [order.Id], netAmount: 100m));
+        var fixWaited = false;
+        Task<HttpResponseMessage>? fix = null;
+        OnRequestRecordSave(async () =>
+        {
+            fix = Task.Run(() => kit.PostFixAsync(wrong.Id, body));
+            fixWaited = await WaitsOnLockAsync(fix);
+        });
+
+        var reply = await OkAsync(await kit.Requests.BackfillAsync(backfill));
+
+        reply.GetProperty("records")[0].GetProperty("status").GetString().Should().Be("applied");
+        fix.Should().NotBeNull("kanca düzeltmeyi geri doldurmanın kayıt eklemesinden önce başlatmalı");
+        var problem = await ExpectConflictAsync(await fix!.WaitAsync(WaitLimit), "not-eligible");
+        fixWaited.Should().BeTrue("düzeltme T'nin müşteri kilidinde bekledi");
+        problem.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()).Should().Equal("open-payment-request");
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().BeNull("T asıl kayıt kalır");
+        var record = await kit.Requests.RecordAsync(recordId);
+        record.Should().NotBeNull();
+        (record!.OwnerWpfCustomerId, record.PersonKey).Should().Be((Hex(wrong), "c:" + Hex(wrong)));
+        await NoTracesAsync(wrong);
+    }
+
     // ── Form alınışı ile düzeltme (dilim E, madde 2) ──────────────────────────
 
     /// <summary>
@@ -765,6 +900,119 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
         (await kit.ReloadAsync(wrong)).MergedIntoId.Should().Be(real.Id, "yeniden denemek güvenlidir");
     }
 
+    // ── Kilit bütçesi ─────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Bekleyen yolların kilit bütçesi seçenekten okunur (<see cref="CustomerUsernameFixOptions"/>; üretim varsayılanı 2 sn, bu
+    /// sınıfın fabrikası geniş bütçe verir). Test yolun beklediği kilidi kendi işleminde tutar, yolun kilitte beklediğini SQL
+    /// Server'dan görür ve kilidi sunucunun saatiyle üretim bütçesinden uzun tutup bırakır: sabit 2 sn'lik bütçe zaman aşımına
+    /// düşerdi, geniş bütçeyle yol bekler ve başarır.
+    /// <list type="bullet">
+    ///   <item><b>Düzeltme</b>, T'nin müşteri kilidinde (bir itiş paylaşımlı tutuyor): 200, T kopya.</item>
+    ///   <item><b>Düzeltme</b>, son kilidinde, T'nin yazımının anahtar kilidinde (bir form alınışı paylaşımlı tutuyor; önceki
+    ///   kilitleri alınmıştır): 200, T kopya.</item>
+    ///   <item><b>Kaldır</b>, takma adın yazımının anahtar kilidinde (bir form alınışı paylaşımlı tutuyor): 204.</item>
+    ///   <item><b>begin</b> ve <b>geri doldurma</b>, T'nin müşteri kilidinde (bir düzeltme özel tutuyor): 200, kayıt yazılır.</item>
+    ///   <item><b>Süpürme</b>, asıl kaydın müşteri kilidinde (bir itiş paylaşımlı tutuyor): geç siparişi taşır.</item>
+    /// </list>
+    /// </summary>
+    [Theory]
+    [InlineData(BudgetFix)]
+    [InlineData(BudgetFixKey)]
+    [InlineData(BudgetRemove)]
+    [InlineData(BudgetBegin)]
+    [InlineData(BudgetBackfill)]
+    [InlineData(BudgetSweep)]
+    public async Task Bekleyen_yol_secenekteki_genis_butceyle_uretim_butcesinden_uzun_bekler_ve_basarir(string path)
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var recordId = Guid.NewGuid();
+        string resource;
+        string mode;
+        Func<Task> operation;
+        Func<Task> verify;
+        switch (path)
+        {
+            case BudgetFix:
+            {
+                var body = await kit.FixBodyAsync(wrong, real);
+                (resource, mode) = (SalesCommandLock.CustomerResource(kit.LicenseId, wrong.Id), SalesCommandLock.SharedMode);
+                operation = async () => await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+                verify = async () => (await kit.ReloadAsync(wrong)).MergedIntoId.Should().Be(real.Id);
+                break;
+            }
+            case BudgetFixKey:
+            {
+                var body = await kit.FixBodyAsync(wrong, real);
+                (resource, mode) = (SalesCommandLock.UsernameKeyResource(
+                    kit.LicenseId, wrong.Platform, WpfCustomerProjection.IdentityKeyOf(wrong.Username)), SalesCommandLock.SharedMode);
+                operation = async () => await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+                verify = async () => (await kit.ReloadAsync(wrong)).MergedIntoId.Should().Be(real.Id);
+                break;
+            }
+            case BudgetRemove:
+            {
+                var pair = await FixedAsync(kit, NewPhone());
+                (resource, mode) = (SalesCommandLock.UsernameKeyResource(
+                    kit.LicenseId, pair.Alias.Platform, pair.Alias.IdentityKey), SalesCommandLock.SharedMode);
+                operation = async () =>
+                {
+                    using var resp = await kit.Sales.Client.DeleteAsync(
+                        $"/api/panel/customers/{pair.Real.Id:N}/username-aliases/{pair.Alias.Id}");
+                    resp.StatusCode.Should().Be(HttpStatusCode.NoContent, await resp.Content.ReadAsStringAsync());
+                };
+                verify = async () => (await AliasRowAsync(kit, pair.Alias.Id)).RemovedAt.Should().NotBeNull();
+                break;
+            }
+            case BudgetBegin:
+            {
+                var lease = PaymentRequestTestKit.Body(recordId, Guid.NewGuid(), Hex(wrong), [Hex(wrong)]);
+                (resource, mode) = (SalesCommandLock.CustomerResource(kit.LicenseId, wrong.Id), SalesCommandLock.ExclusiveMode);
+                operation = async () => await RawOkAsync(await kit.Requests.BeginAsync(lease));
+                verify = async () => (await kit.Requests.RecordAsync(recordId)).Should().NotBeNull();
+                break;
+            }
+            case BudgetBackfill:
+            {
+                var backfill = PaymentRequestTestKit.BackfillBody(Guid.NewGuid(), PaymentRequestTestKit.BackfillItem(
+                    recordId, Hex(wrong), [Hex(wrong)], DateTimeOffset.UtcNow.AddHours(-1), netAmount: 100m));
+                (resource, mode) = (SalesCommandLock.CustomerResource(kit.LicenseId, wrong.Id), SalesCommandLock.ExclusiveMode);
+                operation = async () => (await OkAsync(await kit.Requests.BackfillAsync(backfill)))
+                    .GetProperty("records")[0].GetProperty("status").GetString().Should().Be("applied");
+                verify = async () => (await kit.Requests.RecordAsync(recordId)).Should().NotBeNull();
+                break;
+            }
+            case BudgetSweep:
+            {
+                await OkAsync(await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
+                var late = await kit.OrderAsync(wrong);
+                (resource, mode) = (SalesCommandLock.CustomerResource(kit.LicenseId, real.Id), SalesCommandLock.SharedMode);
+                operation = () => SweepAsync(wrong);
+                verify = async () => (await kit.Sales.OrderAsync(late.Id)).CustomerId.Should().Be(Hex(real));
+                break;
+            }
+            default:
+                throw new ArgumentOutOfRangeException(nameof(path), path, "Bilinmeyen yol.");
+        }
+
+        Task running;
+        await using (await LockHolder.HoldAsync(_cs, resource, mode))
+        {
+            running = Task.Run(operation);
+            (await WaitsOnLockAsync(running)).Should().BeTrue("yol testin tuttuğu kilitte bekler");
+            await SqlServerClock.WaitUntilElapsedAsync(_cs, await SqlServerClock.NowAsync(_cs), HeldBeyondProductionBudget);
+            running.IsCompleted.Should().BeFalse(
+                "yol {0} süredir, üretim bütçesinden uzun, bekliyor ve hâlâ kilitte: bütçe seçenekten okunur",
+                HeldBeyondProductionBudget);
+        }
+
+        await running.WaitAsync(WaitLimit);
+        await verify();
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private static string NewGroup() => $"g-{Guid.NewGuid():N}";
@@ -786,6 +1034,28 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
             await action();
         };
         _factory.Hook.Once(arm);
+    }
+
+    /// <summary>Kancayı <paramref name="match"/>'i tutan ilk kayda kurar; araya giren öbür kayıtlar kancayı yeniden kurar ve
+    /// geçer.</summary>
+    private void OnSave(Func<DbContext, bool> match, Func<DbContext, Task> action)
+    {
+        Func<DbContext, Task>? arm = null;
+        arm = saving =>
+        {
+            if (match(saving)) return action(saving);
+            _factory.Hook.Once(arm!);
+            return Task.CompletedTask;
+        };
+        _factory.Hook.Once(arm);
+    }
+
+    /// <summary>Geç yazım süpürmesinin koşusu (Hangfire'ın yapacağı gibi kendi DI kapsamında).</summary>
+    private async Task SweepAsync(WpfCustomerProjection wrong)
+    {
+        using var scope = _factory.Services.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<UsernameFixSweepJob>()
+            .RunAsync(_kit.LicenseId, wrong.Id, CancellationToken.None);
     }
 
     /// <summary>Kaydedilmekte olan bağlam bu satırı yazıyor mu (izlenen değişiklik; <c>Entries</c> değişiklikleri algılar).</summary>
@@ -830,22 +1100,7 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
     /// İsteğin bir uygulama kilidinde beklediğini SQL Server'dan okur (<see cref="AppLockWaiterProbe"/>); istek beklemeden
     /// biterse false. Sabit süre varsayılmaz.
     /// </summary>
-    private async Task<bool> WaitsOnLockAsync(Task request)
-    {
-        using var stop = new CancellationTokenSource();
-        var probe = AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, stop.Token);
-        if (await Task.WhenAny(probe, request) == probe) return await probe;
-        stop.Cancel();
-        try
-        {
-            await probe;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
-        {
-            // Yoklama durduruldu; sonuç zaten belli.
-        }
-        return false;
-    }
+    private Task<bool> WaitsOnLockAsync(Task request) => AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, request, WaitLimit);
 
     /// <summary>Lisansı Mod Off'a geçirir (yalnız kip alanları): masaüstünün push'u siparişin ve dosyanın birimlerini yazar.</summary>
     private Task ModeOffAsync() =>

@@ -11,6 +11,7 @@ using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.AspNetCore.RateLimiting;
 
@@ -489,7 +490,7 @@ public class IntakeFormModel : PageModel
             // kayda gitmez. Bireysel seçimi "değişiklik yok" demektir, kayıtlı
             // şirket faturasını silmez (vazgeçme masaüstündeki kaldır düğmesiyle).
             // Yeniden çizimde de geri basılmazlar (ResetInvoiceInput).
-            ResetInvoiceInput();
+            ResetInvoiceInput(Input, ModelState);
 
             // TCKN opsiyonel ama girildiyse resmî kontrol basamağından geçmeli —
             // hatalı numara e-Fatura sayfasında entegratörde reddedilir.
@@ -775,41 +776,41 @@ public class IntakeFormModel : PageModel
         }
     }
 
-    /// <summary>"Fatura türü" bölümünün dokuz girdisi.</summary>
-    private static readonly string[] InvoiceInputNames =
-    [
-        nameof(IntakeFormInput.InvoiceKind), nameof(IntakeFormInput.InvoiceTitle),
-        nameof(IntakeFormInput.InvoiceTaxNumber), nameof(IntakeFormInput.InvoiceTaxOffice),
-        nameof(IntakeFormInput.InvoiceEInvoiceDeclared), nameof(IntakeFormInput.InvoiceAddressSameAsShipping),
-        nameof(IntakeFormInput.InvoiceCity), nameof(IntakeFormInput.InvoiceDistrict),
-        nameof(IntakeFormInput.InvoiceAddress),
-    ];
+    /// <summary>
+    /// "Fatura türü" bölümünün girdileri: <see cref="IntakeFormInput"/>'un adı
+    /// <c>Invoice</c> ile başlayan özellikleri (bugün dokuz, tür dahil).
+    /// Elle listelenmiyor (<see cref="CheckboxProperties"/> deseni): yeni eklenen
+    /// fatura alanı sıfırlamaya kendiliğinden girer, unutulamaz.
+    /// </summary>
+    private static readonly PropertyInfo[] InvoiceProperties = typeof(IntakeFormInput)
+        .GetProperties()
+        .Where(p => p.Name.StartsWith("Invoice", StringComparison.Ordinal))
+        .ToArray();
+
+    /// <summary>Fatura girdilerinin adları (<c>Input.</c> öneksiz): <see cref="ResetInvoiceInput"/>'un sıfırladıkları.</summary>
+    public static IReadOnlyList<string> InvoiceInputNames { get; } = InvoiceProperties.Select(p => p.Name).ToArray();
 
     /// <summary>
     /// Bireysel sayılan gönderimde (tür alanı yok, boş, tanınmayan değer,
-    /// "personal" ya da anahtar kapalı) dokuz fatura girdisini varsayılanına
-    /// döndürür ve ModelState girdilerini siler: değerler kayda gitmediği gibi
-    /// yeniden çizime de dönmez. Tag helper postalanan değeri modeldekine tercih
-    /// ediyor; silinmezse başka bir alan hatasıyla dönen sayfada Bireysel'de
-    /// disabled kalan "kargo adresiyle aynı" kutusunun tag helper'ın formun
-    /// sonuna bastığı gizli "false"u kutuyu söndürür, tanınmayan tür iki radyoyu
-    /// da işaretsiz bırakır, Kurumsal tarafa yazılmış değerler geri basılır.
-    /// Kurumsal gönderimde çağrılmaz: hatalı Kurumsal form seçimi ve değerleriyle
-    /// geri gelir.
+    /// "personal" ya da anahtar kapalı) her fatura girdisini yeni bir
+    /// <see cref="IntakeFormInput"/>'un değerine döndürür (tür Bireysel, "kargo
+    /// adresiyle aynı" işaretli, öbürleri boş) ve ModelState girdilerini siler:
+    /// değerler kayda gitmediği gibi yeniden çizime de dönmez. Tag helper
+    /// postalanan değeri modeldekine tercih ediyor; silinmezse başka bir alan
+    /// hatasıyla dönen sayfada Bireysel'de disabled kalan "kargo adresiyle aynı"
+    /// kutusunun tag helper'ın formun sonuna bastığı gizli "false"u kutuyu
+    /// söndürür, tanınmayan tür iki radyoyu da işaretsiz bırakır, Kurumsal tarafa
+    /// yazılmış değerler geri basılır. Kurumsal gönderimde çağrılmaz: hatalı
+    /// Kurumsal form seçimi ve değerleriyle geri gelir.
     /// </summary>
-    private void ResetInvoiceInput()
+    public static void ResetInvoiceInput(IntakeFormInput input, ModelStateDictionary modelState)
     {
-        Input.InvoiceKind = InvoiceKindPersonal;
-        Input.InvoiceTitle = null;
-        Input.InvoiceTaxNumber = null;
-        Input.InvoiceTaxOffice = null;
-        Input.InvoiceEInvoiceDeclared = false;
-        Input.InvoiceAddressSameAsShipping = true;
-        Input.InvoiceCity = null;
-        Input.InvoiceDistrict = null;
-        Input.InvoiceAddress = null;
-        foreach (var name in InvoiceInputNames)
-            ModelState.Remove($"{nameof(Input)}.{name}");
+        var defaults = new IntakeFormInput();
+        foreach (var p in InvoiceProperties)
+        {
+            p.SetValue(input, p.GetValue(defaults));
+            modelState.Remove($"{nameof(Input)}.{p.Name}");
+        }
     }
 
     /// <summary>

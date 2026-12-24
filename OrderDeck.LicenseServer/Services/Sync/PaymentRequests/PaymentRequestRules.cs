@@ -29,7 +29,10 @@ public static class PaymentRequestRules
     /// <summary>
     /// <c>begin</c>'in ve geri doldurmanın müşteri satırı kilidini (<see cref="SalesCommandLock.CustomerResource"/>, paylaşımlı)
     /// bekleme süresi (yazım düzeltmesi spec'i 2026-12-22 §10): kısa. Yalnız aynı satırları özel tutan yazım düzeltmesini bekler;
-    /// dolarsa yolun bugünkü meşgul yanıtı (409 <c>in-progress-elsewhere</c>) döner, istemci yeniden dener.
+    /// dolarsa yolun bugünkü meşgul yanıtı (409 <c>in-progress-elsewhere</c>, makine adı yok) döner. <c>begin</c>'de masaüstü
+    /// kendiliğinden yinelemez: mesaj gönderilmez, operatör ödeme isteğinin başka yerde sürdüğünü söyleyen uyarıyı görür (asıl
+    /// neden bir yazım düzeltmesi olsa da) ve yeniden dener; geri doldurmada parti kuyrukta kalır, masaüstü sonraki gönderim
+    /// turunda kendiliğinden yineler.
     /// </summary>
     public static readonly TimeSpan CustomerLockTimeout = TimeSpan.FromSeconds(2);
 

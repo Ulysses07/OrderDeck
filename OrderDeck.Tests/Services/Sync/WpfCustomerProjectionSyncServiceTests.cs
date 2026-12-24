@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Dapper;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.Core.Customers;
@@ -89,19 +90,22 @@ public sealed class WpfCustomerProjectionSyncServiceTests
         bool seedLicense = true,
         CustomerBusySet? busy = null,
         Func<IDbConnectionFactory, IDbConnectionFactory>? syncFactory = null,
-        SyncStatusTracker? tracker = null)
-        => Build(req => Task.FromResult(responder(req)), seedLicense, busy, syncFactory, tracker);
+        SyncStatusTracker? tracker = null,
+        ILogger<WpfCustomerProjectionSyncService>? log = null)
+        => Build(req => Task.FromResult(responder(req)), seedLicense, busy, syncFactory, tracker, log);
 
     /// <param name="busy">Ödeme akışındaki müşteriler (U13); null = hiçbir müşteri meşgul değil.</param>
     /// <param name="syncFactory">Yalnız senkron deposunun bağlantı fabrikasını sarar (hata enjeksiyonu);
     /// imleç ve müşteri depoları gerçek veritabanını kullanır.</param>
     /// <param name="tracker">Durum satırının gönderim ilerlemesi (D2 incelemesi I-3).</param>
+    /// <param name="log">Servisin günlüğü; null = yazılmaz.</param>
     private static Fixture Build(
         Func<HttpRequestMessage, Task<HttpResponseMessage>> responder,
         bool seedLicense = true,
         CustomerBusySet? busy = null,
         Func<IDbConnectionFactory, IDbConnectionFactory>? syncFactory = null,
-        SyncStatusTracker? tracker = null)
+        SyncStatusTracker? tracker = null,
+        ILogger<WpfCustomerProjectionSyncService>? log = null)
     {
         var db = new InMemorySqlite();
         new MigrationRunner(db).Run();
@@ -118,7 +122,7 @@ public sealed class WpfCustomerProjectionSyncServiceTests
 
         var svc = new WpfCustomerProjectionSyncService(
             api, sync, cursors, licenseProvider, new FixedClock(),
-            NullLogger<WpfCustomerProjectionSyncService>.Instance, tracker);
+            log ?? NullLogger<WpfCustomerProjectionSyncService>.Instance, tracker);
 
         return new Fixture(svc, customers, sync, cursors, licenseProvider, db);
     }
@@ -172,13 +176,25 @@ public sealed class WpfCustomerProjectionSyncServiceTests
     private sealed class FaultyFactory(IDbConnectionFactory inner) : IDbConnectionFactory
     {
         private Exception? _next;
+        private int _skip;
 
-        public void FailNextOpen(Exception ex) => _next = ex;
+        public void FailNextOpen(Exception ex) => FailOpenAfter(0, ex);
+
+        /// <summary>Hata, <paramref name="skip"/> başarılı <c>Open</c>'dan sonraki ilk <c>Open</c>'da bir kez fırlatılır (ör. bir
+        /// yanıtın ilk taşıması geçer, ikincisi düşer).</summary>
+        public void FailOpenAfter(int skip, Exception ex)
+        {
+            Volatile.Write(ref _skip, skip);
+            Volatile.Write(ref _next, ex);
+        }
 
         public System.Data.IDbConnection Open()
         {
-            var ex = Interlocked.Exchange(ref _next, null);
-            if (ex is not null) throw ex;
+            if (Volatile.Read(ref _next) is not null && Interlocked.Decrement(ref _skip) < 0)
+            {
+                var ex = Interlocked.Exchange(ref _next, null);
+                if (ex is not null) throw ex;
+            }
             return inner.Open();
         }
     }
@@ -1103,8 +1119,106 @@ public sealed class WpfCustomerProjectionSyncServiceTests
 
         await fx.Svc.SyncOnceAsync(CancellationToken.None);
 
-        fx.Customers.GetById(copy.ToString("N")).Should().NotBeNull("asıl kayıt akışla gelince taşınır (U4)");
+        fx.Customers.GetById(copy.ToString("N")).Should().NotBeNull(
+            "asıl kayıt akışla gelince bekleyen satırıyla taşınır (göç 055, madde 73)");
         fx.CursorSeq().Should().Be(fx.Customers.GetById(copy.ToString("N"))!.SyncSeq);
+    }
+
+    /// <summary>
+    /// Bütün dal düzeltmesi madde 72, 73: asıl kaydın silme kararı kopyanın ona bağlanmasından ÖNCE indi; asıl kayıt yerelde
+    /// açılmadı, Id'si silinmiş asıl kayıt olarak hatırlandı (madde 31). Gönderimin yanıtı kopyayı ona bağlar: yönlendirme
+    /// bekletilir ve kopya aynı işlemde silme kuralıyla boşalır. Boşaltma görünür: servis tek bir Information satırı yazar,
+    /// yalnız sayılarla (Id yok).
+    /// </summary>
+    [Fact]
+    public async Task SyncOnce_yanit_silme_karari_once_inmis_asil_kayda_baglarsa_kopya_bosalir_gunlukte_yalniz_sayi()
+    {
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var log = new CapturingLogger<WpfCustomerProjectionSyncService>();
+        var fx = Build(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/me/licenses") return FakeHttpMessageHandler.Json(200, LicensesJson());
+            if (path.Contains("/wpf-customers/sync"))
+                return FakeHttpMessageHandler.Json(200, RedirectRespJson(copy, canonical));
+            return FakeHttpMessageHandler.Empty(404);
+        }, log: log);
+        using var _d = fx.Db;
+        var local = copy.ToString("N");
+        var real = canonical.ToString("N");
+        fx.Customers.Insert(MakeCustomer(1000, id: local, username: "ornekhesap") with
+        {
+            Phone = TestPhone.NewE164(), FullName = $"ad-{Guid.NewGuid():N}",
+        });
+        const long purgedAt = 1_790_000_000;
+        fx.Customers.RecordPurge("instagram", "ornek_hesap", purgedAt, out _, out _, customerId: real);
+        fx.Sync.ApplyPurgedCanonical(real, "instagram", "ornek_hesap", purgedAt, pushWatermark: long.MaxValue,
+                nowUnix: 1_791_000_000)
+            .Should().Be(FeedApplyResult.Unchanged, "ön koşul: asıl kayıt yerelde açılmadı, silinmiş asıl kayıt olarak hatırlandı");
+        PurgedAt(fx, local).Should().BeNull("ön koşul: silme kararı inişinde kopya asıl kayda bağlı değil");
+
+        await fx.Svc.SyncOnceAsync(CancellationToken.None);
+
+        PurgedAt(fx, local).Should().Be(purgedAt, "kopya bağlandığı işlemde silme kuralıyla boşalır");
+        var c = fx.Customers.GetById(local)!;
+        (c.Phone, c.FullName).Should().Be(((string?)null, (string?)null));
+        var kvkk = log.Entries.Where(e => e.Message.Contains("KVKK")).ToList();
+        kvkk.Should().ContainSingle("boşaltma tek bir satırla görünür");
+        kvkk[0].Level.Should().Be(LogLevel.Information);
+        kvkk[0].Message.Should().Contain("1 kopya");
+        kvkk[0].Full.Should().NotContain(local).And.NotContain(real, "günlük yalnız sayı taşır");
+    }
+
+    /// <summary>
+    /// W7I inceleme K6 (madde 72): yanıtın ilk yönlendirmesi kopyayı silme kararı önceden inmiş asıl kayda bağlar, kopya aynı
+    /// işlemde boşalır ve işlem commit edilir; ikinci yönlendirmenin taşıması kilit çekişmesine takılır. Tur imleci ilerletmeden
+    /// biter, ama commit edilmiş boşaltma görünür kalır: tek Information satırı, yalnız sayılar.
+    /// </summary>
+    [Fact]
+    public async Task SyncOnce_kilit_cekismesiyle_erken_biten_partide_commit_edilmis_bosaltma_gunlukte_gorunur()
+    {
+        var copy = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var log = new CapturingLogger<WpfCustomerProjectionSyncService>();
+        FaultyFactory? faults = null;
+        var fx = Build(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/me/licenses") return FakeHttpMessageHandler.Json(200, LicensesJson());
+            if (path.Contains("/wpf-customers/sync"))
+            {
+                // İlk taşıma geçer (boşaltma commit edilir), ikincisi kilide takılır.
+                faults!.FailOpenAfter(1, new SqliteException("database is locked", 5));
+                return FakeHttpMessageHandler.Json(200, RedirectsRespJson((copy, canonical), (other, Guid.NewGuid())));
+            }
+            return FakeHttpMessageHandler.Empty(404);
+        }, syncFactory: db => faults = new FaultyFactory(db), log: log);
+        using var _d = fx.Db;
+        var local = copy.ToString("N");
+        var real = canonical.ToString("N");
+        fx.Customers.Insert(MakeCustomer(1000, id: local, username: "ornekhesap") with
+        {
+            Phone = TestPhone.NewE164(), FullName = $"ad-{Guid.NewGuid():N}",
+        });
+        fx.Customers.Insert(MakeCustomer(1001, id: other.ToString("N"), username: "baskahesap"));
+        const long purgedAt = 1_790_000_000;
+        fx.Customers.RecordPurge("instagram", "ornek_hesap", purgedAt, out _, out _, customerId: real);
+        fx.Sync.ApplyPurgedCanonical(real, "instagram", "ornek_hesap", purgedAt, pushWatermark: long.MaxValue,
+                nowUnix: 1_791_000_000)
+            .Should().Be(FeedApplyResult.Unchanged, "ön koşul: asıl kayıt yerelde açılmadı, silinmiş asıl kayıt olarak hatırlandı");
+
+        await fx.Svc.SyncOnceAsync(CancellationToken.None);
+
+        fx.Cursors.Get(WpfCustomerProjectionSyncService.CursorName, TestLicenseKey).Should().BeNull(
+            "kilit çekişmesinde imleç ilerlemez");
+        PurgedAt(fx, local).Should().Be(purgedAt, "ilk yönlendirmenin boşaltması commit edildi");
+        var kvkk = log.Entries.Where(e => e.Message.Contains("KVKK")).ToList();
+        kvkk.Should().ContainSingle("erken biten partide de commit edilmiş boşaltma görünür");
+        kvkk[0].Level.Should().Be(LogLevel.Information);
+        kvkk[0].Message.Should().Contain("1 kopya");
+        kvkk[0].Full.Should().NotContain(local).And.NotContain(real, "günlük yalnız sayı taşır");
     }
 
     /// <summary>
@@ -1195,6 +1309,58 @@ public sealed class WpfCustomerProjectionSyncServiceTests
         posted[1].Should().Equal(new[] { copy }, "yalnız yeniden kuyruğa alınan kopya gider");
         Exists(fx, copy.ToString("N")).Should().BeFalse("kira bitti: yeniden gelen yönlendirme taşır");
         Exists(fx, canonical.ToString("N")).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Bütün dal düzeltmesi W9D madde 23 (W8D inceleme K6; W8D madde 32, C6): ödeme akışındaki kopya gönderilir, yanıtı onu yerelde
+    /// silinmiş asıl kayda bağlar. Taşıma ödeme akışı yüzünden ertelenir; kopya aynı işlemde silme kuralıyla boşalır. Yeniden gönderime
+    /// konsa da sonraki gönderimin yükünde Id'si yoktur: silinmiş kişinin verisi tele çıkmaz.
+    /// </summary>
+    [Fact]
+    public async Task SyncOnce_odeme_akisindaki_kopya_yerelde_silinmis_asil_kayda_baglaninca_gonderilen_yukte_yok()
+    {
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var posted = new List<List<Guid>>();
+        var busy = new CustomerBusySet();
+        var fx = Build(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/me/licenses") return FakeHttpMessageHandler.Json(200, LicensesJson());
+            if (path.Contains("/wpf-customers/sync"))
+            {
+                posted.Add(PostedIds(req));
+                return FakeHttpMessageHandler.Json(200, RedirectRespJson(copy, canonical));
+            }
+            return FakeHttpMessageHandler.Empty(404);
+        }, busy: busy);
+        using var _d = fx.Db;
+        var local = copy.ToString("N");
+        var real = canonical.ToString("N");
+        fx.Customers.Insert(MakeCustomer(1000, id: real, username: "ornek_hesap"));
+        const long purgedAt = 1_790_000_000;
+        fx.Customers.RecordPurge("instagram", "ornek_hesap", purgedAt, out _, out _, customerId: real);
+        PurgedAt(fx, real).Should().Be(purgedAt, "ön koşul: R yerelde silinmiş");
+        fx.Customers.Insert(MakeCustomer(1001, id: local, username: "ornekhesap") with
+        {
+            Phone = TestPhone.NewE164(), FullName = $"ad-{Guid.NewGuid():N}",
+        });
+        fx.Customers.Insert(MakeCustomer(1002, id: other.ToString("N"), username: "baskahesap"));
+
+        using (await busy.EnterAsync(local))
+        {
+            await fx.Svc.SyncOnceAsync(CancellationToken.None);
+            PurgedAt(fx, local).Should().Be(purgedAt, "ön koşul: yanıt kopyayı silinmiş asıl kayda bağladı, kopya boşaldı");
+            fx.Customers.UpdateNotes(other.ToString("N"), "sonraki gönderimde gerçek bir parti olsun");
+            await fx.Svc.SyncOnceAsync(CancellationToken.None);
+        }
+
+        posted.Should().HaveCount(2);
+        posted[0].Should().Contain(copy, "ön koşul: bağlanmadan önce kopya gönderildi");
+        posted[1].Should().Contain(other).And.NotContain(copy,
+            "boşalan kopya yeniden gönderime konsa da gönderilmez (C6): silinmiş kişinin verisi tele çıkmaz");
+        Exists(fx, local).Should().BeTrue("ödeme akışındaki kopya taşınmadı");
     }
 
     /// <summary>

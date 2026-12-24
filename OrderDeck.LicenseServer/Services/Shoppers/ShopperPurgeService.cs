@@ -261,7 +261,10 @@ public sealed class ShopperPurgeService
         // Karar kilidi (S4 planı Karar 2; tasarım §15 S4 satırı, S3a planı Karar 20): DB evresi ilişkisel sağlayıcıda açık işlemde
         // koşar ve dokunduğu lisansların karar kilidini (BankDecisionAppLock) lisans Id sırasıyla, tek tek ÖZEL alır. Karar yazarları
         // aynı kaynağı paylaşımlı alır: uçuştaki yazım biter ve silme onun satırını, bağını, ödemesini ve olayını görür; sonraki yazar
-        // kilitten sonra okur (karar iskeleti, Karar 3) ve silmenin commit'ini görür (PurgedAt, silinmiş bağ, boş açıklama). Sıralı
+        // kilitten sonra okur (karar iskeleti, Karar 3) ve silmenin commit'ini görür (PurgedAt, silinmiş bağ, boş açıklama). Yazım
+        // düzeltmesi ve geç yazım süpürmesi de aynı kaynağı paylaşımlı, müşteri kilidinden önce alır (bütün dal düzeltmesi W8A
+        // madde 1; SalesCommandLock.CustomerResource): düzeltmenin R'ye yazdığı alanlar ve T'den taşıdığı başvurular silmenin okuması
+        // ile kaydı arasına düşmez; silme ya onları kilitten sonra okur ya da düzeltme silmeden sonra okur ve reddedilir. Sıralı
         // alım iki silmeyi birbirine kilitlemez. Kilit R2'den sonra, satır okumalarından önce: kilit beklenirken satır kilidi
         // tutulmaz. Lisans kümesi = bağlantıların lisansları ∪ ödemelerin lisansları; kilitten sonra yeniden hesaplanır.
         // Kilitlenmemiş bir lisans çıkarsa, işlem kilitlenme kurbanı olursa (1205; S3b "Bilinen kalıntılar": aynı shopper'ın
@@ -428,9 +431,15 @@ public sealed class ShopperPurgeService
         // alanları BİLEREK kalır. MarkPurged ayrıca PurgedAt'ı İLK silme
         // tarihinde sabitler (??=) — elle yazılan önceki satır bunu her
         // çağrıda ezip adli kaydı bozuyordu.
+        // Boşaltılan sütunlar okunan değer boş olsa da yazılır (ödemelerin kuralı, adım 2; ForceScrubbedColumns): EF
+        // değişmeyen boş değeri UPDATE'e koymaz, oysa bu okumadan sonra commit olan bir yazım (karar kilidi almayan senkron
+        // itişi) satırın boş kişisel alanlarını doldurmuş olabilir; jetonlar (PurgedAt, MergedIntoId) değişmediği için kayıt
+        // çakışmaz ve "silindi" damgalı satırda kişisel veri kalırdı. Yazım düzeltmesi ve süpürmesi karar kilidini paylaşımlı
+        // aldığı için bu pencereye düşmez (kilit paragrafı yukarıda).
         foreach (var c in projections)
         {
             c.MarkPurged(now);
+            ForceScrubbedColumns(c);
         }
 
         // 3a. Satış kayıtlarındaki metin (yayın ve etiket senkronu, spec 2026-10-13 §9). Ayar KAPATILMIŞSA sipariş
@@ -543,29 +552,41 @@ public sealed class ShopperPurgeService
         // 3b'nin yazım düzeltmesi işaretleri (spec 2026-12-22 §9 #8, §13; S5 kural 6): düzeltmede T, R'nin kopyası oldu; T'nin
         // eski yazımı kanıtlarda kalır, kopyanın anahtarı yukarıdaki aramaya girmez. Arama kümesine düşen her düzeltme kaydı
         // (gerçek tarafı silinen asıl kayda kopya zinciriyle çözülür) T'nin anahtarını ek işaret olarak verir (AliasMarkersAsync).
-        // Biçimler ve tam arama yukarıdakiyle aynı; ek olarak yalnız düzeltmeden ÖNCE yazılmış eşleşmeler (CreatedAt): o ana kadar
-        // anahtar yalnız T'deydi, sonra eşleştirici kopyaları aday almaz ve aynı işaret ancak eski yazımlı başka bir asıl kayıttan,
-        // yani başka kişiden gelir. Anahtar lisansta silme kümesi dışında da taşınıyorsa satırın UpdatedAt'i de düzeltmeden önce
-        // olmalı: CreatedAt bir kez yazılır, kararsız eski satır düzeltmeden sonra yeniden hesaplanıp o kişinin işaretini almış
-        // olabilir (her hesap UpdatedAt'i ilerletir); bu koşul olmasa silme başkasının kanıtını ve hareket metnini geri dönüşsüz
-        // boşaltırdı. Koşul yalnız bu işarete; önerilen ya da karar verilen müşterisi silinen satır yukarıdaki gibi bulunur.
-        // Ek işaret yalnız kimseye bağlı olmayan satıra bakar (öneri ve gerçek müşteri boş). Arama kümesine bağlı satırı yukarıdaki
-        // arama zaten bulur (birleştirici T'nin satırlarını R'ye taşır, taşınmayan T'de kalır, T de kümededir). Kümenin dışındaki
-        // bir müşteriye bağlı satır onundur: eşleştirici önerili biçime önerilen satırın kendi anahtarını yazar
-        // (PaymentMatcher.ComputeAsync), karar onun üstüne verilir. Anahtarı T'den önce de taşıyan başka bir asıl kaydın eski
-        // satırları an süzgecinden de UpdatedAt süzgecinden de geçerdi. Kalan pencere: önerisiz ve kararsız satırın sahibi satır
-        // verisinden ayırt edilemez; anahtar lisansta T'den önce başka bir asıl kayıttaysa onun düzeltmeden önceki böyle satırı da
-        // boşalır.
-        // Bulunan satıra yukarıdakilerin kuralı uygulanır: kişiye bağlı olmadığı için yalnız kanıtı boşalır, hareketinin metni
-        // silinir.
+        // Biçimler ve tam arama yukarıdakiyle aynı.
+        // Anahtar lisansta silme kümesi dışında da taşınıyorsa (HeldElsewhere) ek işaret yalnız düzeltmeden ÖNCE yazılmış
+        // eşleşmelere bakar (CreatedAt): o ana kadar anahtar yalnız T'deydi, sonra eşleştirici kopyaları aday almaz ve aynı işaret
+        // başka kişiden de gelebilir. Satırın UpdatedAt'i de düzeltmeden önce olmalı: CreatedAt bir kez yazılır, kararsız eski satır
+        // düzeltmeden sonra yeniden hesaplanıp o kişinin işaretini almış olabilir (her hesap UpdatedAt'i ilerletir); bu koşullar
+        // olmasa silme başkasının kanıtını ve hareket metnini geri dönüşsüz boşaltırdı. Koşullar yalnız bu işarete; önerilen ya da
+        // karar verilen müşterisi silinen satır yukarıdaki gibi bulunur. Ek işaret o durumda yalnız kimseye bağlı olmayan satıra
+        // bakar (öneri ve gerçek müşteri boş). Arama kümesine bağlı satırı yukarıdaki arama zaten bulur (birleştirici T'nin
+        // satırlarını R'ye taşır, taşınmayan T'de kalır, T de kümededir). Kümenin dışındaki bir müşteriye bağlı satır onundur:
+        // eşleştirici önerili biçime önerilen satırın kendi anahtarını yazar (PaymentMatcher.ComputeAsync), karar onun üstüne
+        // verilir. Anahtarı T'den önce de taşıyan başka bir asıl kaydın eski satırları an süzgecinden de UpdatedAt süzgecinden de
+        // geçerdi. Kalan pencereler (kabul): önerisiz ve kararsız satırın sahibi satır verisinden ayırt edilemez; anahtar lisansta
+        // T'den önce başka bir asıl kayıttaysa onun düzeltmeden önceki böyle satırı da boşalır. Ters yönde, an (kaydın At'i)
+        // düzeltmenin ikinci kaydından ve commit'inden önce alınır ve eşleştiricinin aday önbelleği kapsamı boyunca yaşar (banka
+        // çekiminin koşusu tek kapsam açar): commit'ten önce adayları yüklemiş bir koşu T'yi T'nin anahtarıyla commit'ten sonra da
+        // aday sayar, o önerisiz satırların CreatedAt'i anın ardındadır ve bu kolda R silinince boşalmaz (w8 incelemesi R1-3;
+        // tetikleyici çok seyrek, kalıntı saklama işleriyle gider: 30/180 gün).
+        // Anahtar başkasında yoksa ne an ne bağlılık süzgeci vardır (bütün dal düzeltmesi W8A madde 4): anahtarı yalnız arama kümesi
+        // taşır ve projeksiyon tek tek silinmez (yalnız lisansıyla), işaretin sahibi yalnız silinen kişi olabilir. Düzeltmeden sonra
+        // yazılmış önerisiz satır da onundur (eskimiş aday önbelleği, kaydın anı ile commit arası); fazla boşaltma KVKK'da güvenli
+        // yöndür, kümenin anahtarlarını yukarıdaki arama da ansız arar. Kümenin dışına bağlı ve T'nin anahtarını taşıyan tek satır
+        // türü T'yi adlandıran önerisiz çakışma satırıdır (öneri satırın kendi anahtarını taşır), elle ya da dekontla anahtarı
+        // başka bir ödeyene bağlanmış; açıklaması silinen kişinin eski yazımıdır, kanıtı ve hareketinin metni hemen boşalır (K-7).
+        // Ödeyenin kimliği ve kararı kalır.
+        // Bulunan satıra yukarıdakilerin kuralı uygulanır: silinen kişiye bağlı olmadığı için yalnız kanıtı boşalır, hareketinin
+        // metni silinir.
         foreach (var alias in await AliasMarkersAsync(purgedCustomers, usernames, ct))
         {
             var (licenseId, at) = (alias.LicenseId, alias.At);
             var query = _db.PaymentMatches
-                .Where(m => m.LicenseId == licenseId && m.CreatedAt < at
-                    && m.ProposedWpfCustomerId == null && m.ActualWpfCustomerId == null)
+                .Where(m => m.LicenseId == licenseId)
                 .Where(EvidenceNamesKey(alias.Key));
-            if (alias.HeldElsewhere) query = query.Where(m => m.UpdatedAt < at);
+            if (alias.HeldElsewhere)
+                query = query.Where(m => m.CreatedAt < at && m.UpdatedAt < at
+                    && m.ProposedWpfCustomerId == null && m.ActualWpfCustomerId == null);
             var matches = await query.ToListAsync(ct);
             if (matches.Count == 0) continue;
             scrubbedMatches.UnionWith(matches);
@@ -833,10 +854,10 @@ public sealed class ShopperPurgeService
 
     /// <summary>
     /// Kayıt bir projeksiyonun jetonunda düştü (<see cref="WpfCustomerProjection.MergedIntoId"/>, <c>PurgedAt</c>): adım 3'ün
-    /// asıl kayıt diye okuduğu satır kilitten sonra ve kayıttan önce kopyaya döndü (yazım düzeltmesi T'yi R'ye katar, spec
-    /// 2026-12-22 §10 adım 4; birleştirme işi ve itişin devralması da) ya da arada başka bir yazım onu silinmiş damgaladı.
-    /// Projeksiyon yazarları karar kilidini almaz; kaydın yeniden denemesi (<see cref="SaveAsync"/>) yalnız banka satırlarını,
-    /// ödemeleri ve siparişleri tazeler, silmenin kapsamını değil. Çağıran işlemi geri alıp bir kez baştan dener
+    /// asıl kayıt diye okuduğu satır kilitten sonra ve kayıttan önce kopyaya döndü (birleştirme işi ya da itişin devralması;
+    /// spec 2026-12-22 §10 adım 4) ya da arada başka bir yazım onu silinmiş damgaladı. Bu projeksiyon yazarları karar kilidini
+    /// almaz (yazım düzeltmesi ve süpürmesi alır, bu pencereye düşmez); kaydın yeniden denemesi (<see cref="SaveAsync"/>) yalnız
+    /// banka satırlarını, ödemeleri ve siparişleri tazeler, silmenin kapsamını değil. Çağıran işlemi geri alıp bir kez baştan dener
     /// (<see cref="PurgeAsync"/>): taze okuma bağlantının kaydını kopya zinciriyle güncel asıl kayda çözer. Girdilerden biri
     /// yeter (EF ilk çakışan komutta durur).
     /// </summary>
@@ -933,6 +954,33 @@ public sealed class ShopperPurgeService
         _db.Entry(p).Property(x => x.WpfCustomerId).IsModified = true;
     }
 
+    /// <summary>Adım 3: <see cref="WpfCustomerProjection.ScrubPersonal"/>'ın boşalttığı her sütun okunan değer boş olsa da
+    /// yazılır (bütün dal düzeltmesi W8A madde 1 a; gerekçe adım 3'te). Liste ScrubPersonal'ınkiyle birebirdir: oraya eklenen
+    /// alan buraya da eklenir (SQL testi her alanı ScrubPersonal'dan yansımayla bulur:
+    /// <c>ShopperPurgeServiceConcurrencyTests.Silmenin_okumasindan_sonra_projeksiyona_yazilan_kisisel_alanlar_da_bosalir</c>).</summary>
+    private void ForceScrubbedColumns(WpfCustomerProjection c)
+    {
+        var entry = _db.Entry(c);
+        entry.Property(x => x.FullName).IsModified = true;
+        entry.Property(x => x.DisplayName).IsModified = true;
+        entry.Property(x => x.Phone).IsModified = true;
+        entry.Property(x => x.Email).IsModified = true;
+        entry.Property(x => x.TcknProtected).IsModified = true;
+        entry.Property(x => x.Address).IsModified = true;
+        entry.Property(x => x.City).IsModified = true;
+        entry.Property(x => x.District).IsModified = true;
+        entry.Property(x => x.WhatsAppConsent).IsModified = true;
+        entry.Property(x => x.SmsConsent).IsModified = true;
+        entry.Property(x => x.InvoiceTitle).IsModified = true;
+        entry.Property(x => x.InvoiceTaxNumberProtected).IsModified = true;
+        entry.Property(x => x.InvoiceTaxOffice).IsModified = true;
+        entry.Property(x => x.InvoiceEInvoiceDeclared).IsModified = true;
+        entry.Property(x => x.InvoiceAddressSameAsShipping).IsModified = true;
+        entry.Property(x => x.InvoiceCity).IsModified = true;
+        entry.Property(x => x.InvoiceDistrict).IsModified = true;
+        entry.Property(x => x.InvoiceAddress).IsModified = true;
+    }
+
     /// <summary>Ödemelerin güncelleme anı kayıt anında: <c>max(tazelenen değer, kayıt anı)</c>. İşin başındaki an kilit beklemesi
     /// (lisans başına en çok 30 sn) ve yeniden deneme kadar geride kalır; uçuştaki dekont kararı ödemeyi kayıt anı damgasıyla yazmışsa
     /// geri çekilen damga WPF'in <c>payments/since</c> imlecinin gerisine düşer, değişiklik masaüstüne inmezdi
@@ -1006,7 +1054,8 @@ public sealed class ShopperPurgeService
     }
 
     /// <summary>3b'nin bir yazım düzeltmesi işareti: lisans, T'nin kullanıcı adı anahtarı (<see cref="BankTextNormalizer.UsernameKey"/>),
-    /// düzeltmenin anı ve anahtarın lisansta silme kümesi dışında da taşınıp taşınmadığı.</summary>
+    /// düzeltmenin anı ve anahtarın lisansta silme kümesi dışında da taşınıp taşınmadığı. An yalnız o durumda (HeldElsewhere)
+    /// sınırdır (3b).</summary>
     private sealed record AliasMarker(Guid LicenseId, string Key, DateTimeOffset At, bool HeldElsewhere);
 
     /// <summary>

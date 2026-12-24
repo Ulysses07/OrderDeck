@@ -1673,12 +1673,14 @@ internal static class RunnerSeed
 
     /// <summary>Kira kaydı (<c>session:</c>, <c>Delivered</c>, sürüm 1): istekteki fiyatlar siparişlerin bugünkü fiyatları, ürün
     /// toplamı onların toplamı, <paramref name="fee"/> istenen kargo (TBB = PT + ücret, net = TBB); istekteki ayar 500/80. Üye
-    /// müşterinin kendisi.</summary>
+    /// müşterinin kendisi. Kişi anahtarı <c>c:</c> müşteri; <paramref name="groupId"/> verilirse üretimdeki gibi <c>g:</c>
+    /// grup.</summary>
     public static async Task<Guid> RequestAsync(
-        Kit kit, string customer, Guid session, IReadOnlyList<Order> orders, decimal fee, DateTimeOffset at)
+        Kit kit, string customer, Guid session, IReadOnlyList<Order> orders, decimal fee, DateTimeOffset at,
+        string? groupId = null)
     {
         var id = Guid.NewGuid();
-        var personKey = PaymentPersonKey.ForCanonical(Guid.ParseExact(customer, "N"), null);
+        var personKey = PaymentPersonKey.ForCanonical(Guid.ParseExact(customer, "N"), groupId);
         var scope = $"{PaymentRequestRules.SessionScopePrefix}{session:N}";
         var productTotal = orders.Sum(o => o.Price);
         await kit.WithDbAsync(db =>

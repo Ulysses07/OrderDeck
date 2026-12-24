@@ -91,12 +91,12 @@ public sealed class UsernameFixPreviewService(
     /// Yalnız tam 8 bayta çözülen base64 kabul edilir; boş, base64 olmayan ya da başka uzunluktaki değer false (400
     /// <c>invalid-request</c>).
     /// </summary>
-    internal static bool TryParseVersion(string? token, out long changeSeq)
+    internal static bool TryParseVersion(string? version, out long changeSeq)
     {
         changeSeq = 0;
-        if (string.IsNullOrEmpty(token)) return false;
+        if (string.IsNullOrEmpty(version)) return false;
         Span<byte> bytes = stackalloc byte[sizeof(long)];
-        if (!Convert.TryFromBase64String(token, bytes, out var written) || written != sizeof(long)) return false;
+        if (!Convert.TryFromBase64String(version, bytes, out var written) || written != sizeof(long)) return false;
         changeSeq = BinaryPrimitives.ReadInt64BigEndian(bytes);
         return true;
     }
@@ -353,6 +353,9 @@ public sealed class UsernameFixPreviewService(
     /// Gruplu kişinin tanıtıcısı kartın iki dalı gibidir: siparişli kişide gösterilen ad olarak kişinin adı verilir, siparişsiz
     /// kişide hiç verilmez (<paramref name="personHasOrders"/>). Fark yalnız okunabilir adı olmayan kanal kimlikli temsil
     /// satırında görünür: siparişsiz kartta <c>YouTube …XXXX</c>, siparişlide kişinin adı.
+    /// <para>O satırda tanıtıcı ada ya da ad soyada düştüğü için ad soyad seçimine bağlı olabilir. Çağıran
+    /// (<see cref="RepresentativeAfterAsync"/>) iki seçimi yalnız ad için karşılaştırır, tanıtıcıyı ön seçimle verir: bilinen
+    /// fark, sözleşme değişmez (<see cref="UsernameFixRepresentativeDto"/>).</para>
     /// </summary>
     private static (string? Name, string? Handle) TitleOf(
         IReadOnlyList<PersonMembership.MemberRow> members, Func<Guid, WpfCustomerProjection?> rowOf,

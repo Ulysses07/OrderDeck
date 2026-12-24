@@ -10,6 +10,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -43,6 +44,8 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
     private readonly RivalOrderWriteInterceptor _rival = new();
     private readonly RivalIbanWriteInterceptor _ibanRival = new();
     private readonly SyncProbe _probe = new();
+    private readonly ReferencePhaseProjectionWrite _referenceWrite = new();
+    private string _cs = null!;
     private RetryRelationalFactory _factory = null!;
 
     public WpfCustomerSyncRetryTests(SqlServerContainerFixture sql) => _sql = sql;
@@ -50,9 +53,10 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         var cs = await _sql.CreateDatabaseAsync();
+        _cs = cs;
         _rival.ConnectionString = cs;
         _ibanRival.ConnectionString = cs;
-        _factory = new RetryRelationalFactory(cs, _rival, _ibanRival, _probe);
+        _factory = new RetryRelationalFactory(cs, _rival, _ibanRival, _probe, _referenceWrite);
     }
 
     public Task DisposeAsync()
@@ -382,6 +386,124 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
         (order.CustomerId, order.Price).Should().Be((w.ToString("N"), 25m), "taşıma taze satıra uygulandı");
     }
 
+    // ── Kilitsiz yolun dayanağı ve takma ad okumasının bekçisi (yazım düzeltmesi spec 2026-12-22 §9 #2, §10) ─────────────
+
+    /// <summary>
+    /// Kilitsiz yol yalnız "referans evresi projeksiyona yazmaz" kuralına dayanır; kural koda bağlıdır. Bugün o evre (taşıma,
+    /// yeniden kanıt) projeksiyon satırına dokunmaz; kanca, ona eklenecek bir yazımın yerine, referans evresinin her sipariş
+    /// okumasında izlenen asıl kaydın (A) adını değiştirir. Parti yalnız yeni bir kopya (B → A) ekler: projeksiyon evresinden
+    /// sonra güncellenen asıl kayıt yoktur. Küme referans evresinden sonra yeniden hesaplanır, A'yı bulur ve parti kilitsiz
+    /// kaydedilmez: kilitli yola geçer, A'nın müşteri kilidinde bekler (test onu özel tutar), kilit bırakılınca taze okumayla
+    /// bütünüyle yeniden uygulanır ve yazım kilit altında iner.
+    /// </summary>
+    [Fact]
+    public async Task Referans_evresinde_degisen_asil_kayit_kilitsiz_yazilmaz()
+    {
+        var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var licenseId = await SeedLicenseAsync(customerId);
+        var a = Guid.NewGuid();
+        (await client.PostAsJsonAsync(Url(licenseId), new { customers = new[] { Item(a, "mehmet") } }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        var b = Guid.NewGuid();
+        var marker = $"ad-{Guid.NewGuid():N}";
+        _referenceWrite.Arm(a, marker);
+
+        Task<HttpResponseMessage> push;
+        bool waited;
+        int writesBeforeLock;
+        await using (var holder = await LockHolder.CustomersAsync(_cs, licenseId, [a], SalesCommandLock.ExclusiveMode))
+        {
+            push = Task.Run(() => client.PostAsJsonAsync(Url(licenseId), new { customers = new[] { Item(b, "Mehmet") } }));
+            waited = await WaitsOnLockAsync(push);
+            // Sayaç bekleme görüldüğü an örneklenir: kilit bırakılmadan önceki yazımlar yalnız kilitsiz referans evresinindir.
+            writesBeforeLock = _referenceWrite.Writes;
+            await holder.ReleaseAsync();
+        }
+        var resp = await push.WaitAsync(TimeSpan.FromSeconds(30));
+        _referenceWrite.Disarm();
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        waited.Should().BeTrue("referans evresinde değişen asıl kayıt kümeye girer: parti A'nın müşteri kilidini bekler");
+        writesBeforeLock.Should().BeGreaterThanOrEqualTo(1, "kilitsiz referans evresinin yazımı partiyi kilide gönderdi");
+        _referenceWrite.Writes.Should().BeGreaterThan(writesBeforeLock, "kilit altındaki taze geçiş yeniden uyguladı");
+        (await resp.Content.ReadFromJsonAsync<SyncBody>())!.Redirects.Should().ContainSingle()
+            .Which.Should().Be(new RedirectBody(b, a));
+        using var verify = _factory.Services.CreateScope();
+        var row = await verify.ServiceProvider.GetRequiredService<LicenseDbContext>().WpfCustomerProjections.AsNoTracking()
+            .SingleAsync(p => p.Id == a);
+        row.FullName.Should().Be(marker, "yazım kilit alındıktan sonra, taze okumayla indi");
+    }
+
+    /// <summary>
+    /// Geriye dönük bağ eşleştirmesinin takma ad yedeği (§9 #2): eşleşmeyen bekleyen bağ varken takma ad okumasından
+    /// (<c>OfTargetsAsync</c>: partinin aday asıl kayıtları kadar parametre, en çok ~1000) önce lisansta etkin takma ad var mı diye
+    /// tek parametreli EXISTS sorulur. Takma adsız lisansta okuma koşmaz; etkin takma ad varken koşar (karşılaştırma kolu: aranan
+    /// sorgu metni gerçekten o okumadır, iddia boşuna geçmez).
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Takma_adsiz_lisansta_bekleyen_bag_icin_takma_ad_hedefleri_okunmaz(bool withAlias)
+    {
+        var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var licenseId = await SeedLicenseAsync(customerId);
+        await SeedPendingLinkAsync(licenseId, $"u-{Guid.NewGuid():N}");
+        if (withAlias) await SeedAliasAsync(licenseId, customerId);
+
+        _probe.Reset();
+        var resp = await client.PostAsJsonAsync(Url(licenseId),
+            new { customers = new[] { Item(Guid.NewGuid(), $"u-{Guid.NewGuid():N}") } });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        (await resp.Content.ReadFromJsonAsync<SyncBody>())!.RetroactiveMatches.Should().Be(0);
+        _probe.Events.Count(IsAliasTargetsRead).Should().Be(withAlias ? 1 : 0,
+            withAlias ? "etkin takma ad var: hedefleri okunur" : "lisansta etkin takma ad yok: hedef okuması koşmaz");
+    }
+
+    /// <summary><c>UsernameAliasReader.OfTargetsAsync</c>'in sorgusu: takma ad tablosu projeksiyonla birleşir (EXISTS bekçisi
+    /// ve <c>FindActiveAsync</c> birleşmez).</summary>
+    private static bool IsAliasTargetsRead(string commandText) =>
+        commandText.Contains("FROM [CustomerUsernameAliases]", StringComparison.Ordinal)
+        && commandText.Contains("JOIN [WpfCustomerProjections]", StringComparison.Ordinal);
+
+    /// <summary>İtişin bir uygulama kilidinde beklediğini SQL Server'dan okur; itiş beklemeden biterse hemen false.</summary>
+    private Task<bool> WaitsOnLockAsync(Task push) =>
+        AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, push, TimeSpan.FromSeconds(30));
+
+    /// <summary>Lisansta bekleyen (WpfCustomerId boş), ayrılmamış bir Shopper bağı; Shopper'ın telefonu üretilir.</summary>
+    private async Task SeedPendingLinkAsync(Guid licenseId, string username)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var shopper = new OrderDeck.LicenseServer.Domain.Shopper
+        {
+            Id = Guid.NewGuid(), Phone = TestPhone.NewE164(), PhoneVerifiedAt = now, PasswordHash = $"h-{Guid.NewGuid():N}",
+            CreatedAt = now, UpdatedAt = now,
+        };
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.Shoppers.Add(shopper);
+        db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+        {
+            Id = Guid.NewGuid(), ShopperId = shopper.Id, LicenseId = licenseId, Platform = "tiktok", Username = username,
+            JoinedAt = now,
+        });
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>Lisansta etkin bir kullanıcı adı takma adı (kaynak ve hedef üretilmiş Id'ler).</summary>
+    private async Task SeedAliasAsync(Guid licenseId, Guid tenantId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.CustomerUsernameAliases.Add(new CustomerUsernameAlias
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "tiktok", Username = $"ornek{Guid.NewGuid():N}",
+            SourceCustomerId = Guid.NewGuid(), TargetCustomerId = Guid.NewGuid(), CreatedAt = DateTimeOffset.UtcNow,
+            CreatedByCustomerId = tenantId,
+        });
+        await db.SaveChangesAsync();
+    }
+
     private static string Url(Guid licenseId) => $"/api/v1/licenses/{licenseId}/wpf-customers/sync";
 
     /// <summary>Yayıncının damgalı telefonla gönderimi (format 2).</summary>
@@ -640,6 +762,40 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
         {
             _events.Enqueue(Committed);
             return Task.CompletedTask;
+        }
+    }
+
+    /// <summary>
+    /// Referans evresine eklenecek bir projeksiyon yazımının yerine (bugün o evre projeksiyona yazmaz): kurulduysa, partinin her
+    /// sipariş okumasından (<c>CustomerIdentityMerger.RepointReferencesAsync</c>'in ilk sorgusu) hemen önce partinin kendi
+    /// izleyicisindeki asıl kaydın adını değiştirir. Yalnız izlenen satıra yazar, veritabanına değil; kurulmadıkça etkisiz.
+    /// </summary>
+    private sealed class ReferencePhaseProjectionWrite : DbCommandInterceptor
+    {
+        private sealed record Target(Guid CanonicalId, string FullName);
+
+        private Target? _target;
+        private int _writes;
+
+        /// <summary>Kancanın izleyicideki asıl kayda yazdığı sayı.</summary>
+        public int Writes => Volatile.Read(ref _writes);
+
+        public void Arm(Guid canonicalId, string fullName) => Volatile.Write(ref _target, new Target(canonicalId, fullName));
+
+        public void Disarm() => Volatile.Write(ref _target, null);
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (Volatile.Read(ref _target) is { } target
+                && command.CommandText.Contains("FROM [Orders]", StringComparison.Ordinal)
+                && eventData.Context?.ChangeTracker.Entries<WpfCustomerProjection>()
+                    .FirstOrDefault(e => e.Entity.Id == target.CanonicalId) is { } entry)
+            {
+                entry.Entity.FullName = target.FullName;
+                Interlocked.Increment(ref _writes);
+            }
+            return ValueTask.FromResult(result);
         }
     }
 

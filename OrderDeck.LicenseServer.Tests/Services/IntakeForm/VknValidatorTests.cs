@@ -78,7 +78,7 @@ public class VknValidatorTests
     // (toplam 0, kontrol hanesi 0). Kontrol haneleri elle hesaplandı. İki desen kaymayı
     // (t'deki "+ 9 − i") ve modülü bağlar: TestVkn ile doğrulayıcının ortak bir hatası
     // (ör. "t ≠ 0" koşulunun düşmesi) iki deseni birlikte tutturamaz. Ağırlığa bakmazlar
-    // (x her ağırlıkta 9 ya da 0); ağırlığı yandaki sıfır vektörü bağlar.
+    // (x her ağırlıkta 9 ya da 0); ağırlıkları aşağıdaki iki vektör birlikte bağlar.
     [Fact]
     public void Kontrol_hanesinin_t_sifir_ve_dokuz_dallari()
     {
@@ -95,9 +95,10 @@ public class VknValidatorTests
 
     // İlk dokuz hane sıfır: t = 9, 8, …, 1; x = t·2^(9−i) mod 9 = 9, 5, 5, 6, 7, 1, 6, 8, 2
     // (ilki "x = 9" dalı); toplam 49, kontrol hanesi (10 − 9) mod 10 = 1, elle hesaplandı.
-    // Toplam ağırlıklara bağlı: TestVkn ile doğrulayıcıya birlikte konan bir ağırlık hatası
-    // kontrol hanesini kaydırır (2^(8−i) ile toplam 47, hane 3), yukarıdaki iki desen ise
-    // bunu göremez.
+    // Küresel ağırlık hatalarını bağlar: TestVkn ile doğrulayıcıya birlikte konan 2^(8−i)
+    // toplamı 47'ye (hane 3), 2^(i+1) 55'e (hane 5) kaydırır; yukarıdaki iki desen bunları
+    // göremez. 0. konumu göremez: orada t = 9 ve 9·w her ağırlıkta 9'a bölünür, x hep 9
+    // ("x = 9" dalı); o konumu aşağıdaki t = 1 vektörü bağlar.
     [Fact]
     public void Kontrol_hanesinin_agirliklari_sifir_vektoruyle_bagli()
     {
@@ -106,6 +107,23 @@ public class VknValidatorTests
         allZero.Should().EndWith("1", "kontrol hanesi elle hesaplandı");
         VknValidator.Validate(allZero).Should().BeNull();
         VknValidator.Validate(WithLastDigitPlusOne(allZero)).Should().Be(VknValidator.VknInvalidMessage);
+    }
+
+    // İlk dokuz hane 2, 3, 4, 5, 6, 7, 8, 9, 0 (i. hane (i + 2) mod 10): her konumda t = 1,
+    // x yalnız ağırlıktır: x = 2^(9−i) mod 9 = 8, 4, 2, 1, 5, 7, 8, 4, 2; toplam 41, kontrol
+    // hanesi (10 − 1) mod 10 = 9, elle hesaplandı. Her konumun ağırlığını tek tek, mod 9
+    // bağlar, 0. konum dahil: bir konumun ağırlığı mod 9 kayarsa x orada 1–9 arasında başka
+    // bir değer alır, toplamın son hanesi ve kontrol hanesi de değişir. Sırayı göremez
+    // (toplam ağırlıkların sırasından bağımsız: 2^(i+1) aynı 41'i verir); onu yukarıdaki sıfır
+    // vektörü bağlar. İki vektör birbirini tamamlar.
+    [Fact]
+    public void Kontrol_hanesinin_her_konumdaki_agirligi_t_bir_vektoruyle_bagli()
+    {
+        var tOne = TestVkn.FromFirstNine(Enumerable.Range(2, 9).Select(d => d % 10).ToArray());
+
+        tOne.Should().EndWith("9", "kontrol hanesi elle hesaplandı");
+        VknValidator.Validate(tOne).Should().BeNull();
+        VknValidator.Validate(WithLastDigitPlusOne(tOne)).Should().Be(VknValidator.VknInvalidMessage);
     }
 
     [Fact]

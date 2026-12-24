@@ -5,6 +5,8 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// Form sayfası <c>IOptionsMonitor</c> ile her GET ve POST'ta okur. Bağlama hoşgörülü (Program.cs, F1 incelemesi): değer
 /// yalnız <c>bool.TryParse</c> tutarsa kullanılır, okunamayan değer (ör. "evet", "1") kapalı sayılır ve açılışta bir kez
 /// uyarılır. Bağlayıcı böyle bir değerde her okumada atar, form (müşterinin tek kayıt yolu) GET ve POST'ta 500 dönerdi.
+/// Bölüm bağlayıcıyla bağlanmaz: her özellik Program.cs'teki Configure'da elle okunur; yeni özellik orada eklenmeli (bool
+/// ise <see cref="ReadEnabled"/> gibi hoşgörülü).
 /// </summary>
 public sealed class IntakeFormOptions
 {

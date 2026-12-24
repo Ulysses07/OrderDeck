@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -37,9 +38,6 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// </summary>
 public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernameFixControllerTests.EnabledFactory>
 {
-    /// <summary>Kapatma anahtarının yapılandırma anahtarı (ortamda <c>CustomerUsernameFix__Enabled</c>).</summary>
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
     /// <summary>Önizlemenin üst düzey alanları: spec §16-2 ve plan Görev 4'ün ekleri (<c>aliasOwner</c>).</summary>
@@ -405,6 +403,46 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         (await kit.ReloadAsync(wrong)).MergedIntoId.Should().BeNull("404 hiçbir şey yazmaz");
     }
 
+    /// <summary>
+    /// Gövdenin biçim hataları (bozuk JSON; <c>requestId</c> boş dize ya da GUID olmayan metin) eyleme hiç girmez: çerçevenin
+    /// otomatik 400'üdür (<c>[ApiController]</c>, doğrulama ProblemDetails'i: <c>errors</c> alanı, başlık <c>invalid-request</c>
+    /// değil) ve kapatma anahtarından önce gelir, anahtar kapalıyken de 400'dür. Sözleşme bilinçlidir: belirtilen hata sırası iyi
+    /// biçimli gövdeler içindir, panel bilinmeyen 400'ü genel metne çevirir. Hiçbir şey yazılmaz.
+    /// </summary>
+    [Fact]
+    public async Task POST_govde_bicim_hatasi_cercevenin_400u_anahtardan_once_gelir()
+    {
+        await using var off = new ApiFactory();
+        off.Services.GetRequiredService<IOptionsMonitor<CustomerUsernameFixOptions>>().CurrentValue.Enabled
+            .Should().BeFalse("ön koşul: varsayılan yapılandırmada anahtar kapalı");
+        var closedKit = await CreateAsync(off);
+        var (closedWrong, _) = await PairAsync(closedKit);
+        var openKit = await CreateAsync(_factory);
+        var (openWrong, _) = await PairAsync(openKit);
+
+        var bodies = new (string Json, string Because)[]
+        {
+            ("{\"requestId\":", "bozuk JSON"),
+            ("{\"requestId\":\"\"}", "requestId boş dize"),
+            ("{\"requestId\":\"ornek-istek\"}", "requestId GUID değil"),
+        };
+        var sides = new[] { (closedKit, closedWrong, "anahtar kapalı"), (openKit, openWrong, "anahtar açık") };
+        foreach (var (kit, wrong, keyState) in sides)
+        {
+            foreach (var (json, because) in bodies)
+            {
+                using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+                using var resp = await kit.Sales.Client.PostAsync(FixPath(wrong.Id), content);
+                var raw = await resp.Content.ReadAsStringAsync();
+                resp.StatusCode.Should().Be(HttpStatusCode.BadRequest, $"{keyState}, {because}: {raw}");
+                var problem = Parse(raw);
+                problem.TryGetProperty("errors", out _).Should().BeTrue($"{keyState}, {because}: çerçevenin doğrulama yanıtı");
+                OptionalString(problem, "title").Should().NotBe("invalid-request", $"{keyState}, {because}: servisin kodu değil");
+            }
+            (await kit.ReloadAsync(wrong)).MergedIntoId.Should().BeNull($"{keyState}: hiçbir şey yazılmaz");
+        }
+    }
+
     /// <summary>T ile R kiracının farklı lisanslarındaysa uygulama 409 <c>different-license</c> (spec §6), iki yönde de;
     /// <c>no-store</c>, hiçbir şey yazılmaz.</summary>
     [Fact]
@@ -493,6 +531,9 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         var audit = (await RemovalAuditsAsync(kit)).Should().ContainSingle("tekrar ikinci denetim satırı yazmaz").Subject;
         (audit.TargetType, audit.TargetId).Should().Be((AuditTargets.Customer, kit.TenantId.ToString()),
             "customer hedefi kiracı hesabıdır");
+        var ownerEmail = await kit.Sales.ReadDbAsync(db => db.Customers.AsNoTracking()
+            .Where(c => c.Id == kit.TenantId).Select(c => c.Email).SingleAsync());
+        audit.AdminUsername.Should().Be(ownerEmail, "sahipte denetimin e-postası kiracınınkidir");
         var details = Parse(audit.Details!);
         FieldsOf(details).Should().BeEquivalentTo(RemovalDetailFields, "yalnız Id");
         (details.GetProperty("aliasId").GetGuid(), details.GetProperty("sourceId").GetGuid(),
@@ -604,8 +645,52 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         removed.RemovedByOperatorId.Should().Be(operatorId, "kaldıran eleman");
         var audit = (await RemovalAuditsAsync(kit)).Should().ContainSingle().Subject;
         Parse(audit.Details!).GetProperty("operatorId").GetGuid().Should().Be(operatorId, "denetimde eleman");
+        var staffEmail = await kit.Sales.ReadDbAsync(db => db.OperatorUsers.AsNoTracking()
+            .Where(o => o.Id == operatorId).Select(o => o.Email).SingleAsync());
+        audit.AdminUsername.Should().Be(staffEmail, "elemanda denetimin e-postası kaldıran elemanınkidir");
         (await CardFixAsync(kit, real.Id)).ValueKind.Should().Be(JsonValueKind.Null,
             "anahtar kapalı ve etkin takma ad kalmadı");
+    }
+
+    /// <summary>
+    /// Kaldır'ın tek kaydı denetim satırının kaydıdır (<see cref="IAuditService"/>: çağıranın işleminde kaydeder, istisnayı
+    /// yutmaz; bütün dal düzeltmesi W7H madde 69). Servis bir gün kaydetmezse (istisnayı yutan "en iyi çaba" sürümü gibi) an ve
+    /// kaldıran izleyicide kalır, Kaldır hiçbir şey yazmadan 204 dönerdi. Koruma: denetimden sonra izleyicide değişiklik
+    /// kalmışsa istisna; istek 500 (TestServer işlenmemiş istisnayı istemciye fırlatır), takma ad etkin kalır, denetim satırı
+    /// yok. Kaydetmeyen denetim, aynı veritabanını kullanan kopya host'a konur.
+    /// </summary>
+    [Fact]
+    public async Task Kaldir_denetim_kaydetmezse_500_takma_ad_etkin_kalir()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var real = await kit.RowAsync(realName);
+        var alias = await kit.AliasAsync(await kit.RowAsync(wrongName, shape: r => r.MergedIntoId = real.Id), real.Id);
+
+        HttpStatusCode status;
+        Exception? root = null;
+        await using (var host = _factory.WithWebHostBuilder(b =>
+                         b.ConfigureTestServices(s => s.AddScoped<IAuditService, UnsavedAudit>())))
+        {
+            using var client = host.CreateClient();
+            client.DefaultRequestHeaders.Authorization = kit.Sales.Client.DefaultRequestHeaders.Authorization;
+            try
+            {
+                using var resp = await client.DeleteAsync(AliasPath(real.Id, alias.Id));
+                status = resp.StatusCode;
+            }
+            catch (Exception e)
+            {
+                // TestServer işlenmemiş istisnayı istemciye fırlatır; prod'da 500.
+                (status, root) = (HttpStatusCode.InternalServerError, e.GetBaseException());
+            }
+        }
+
+        status.Should().Be(HttpStatusCode.InternalServerError, "kaydetmeyen denetim Kaldır'ı yazımsız bir 204'e çevirmez");
+        root.Should().BeOfType<InvalidOperationException>().Which.Message.Should().Contain("Kaldır'ının kaydı yapılmadı",
+            "düşen, Kaldır'ın korumasıdır: başka bir InvalidOperationException değil");
+        (await AliasRowAsync(kit, alias.Id)).RemovedAt.Should().BeNull("hiçbir şey yazılmaz: takma ad etkin kalır");
+        (await RemovalAuditsAsync(kit)).Should().BeEmpty();
     }
 
     /// <summary>
@@ -667,20 +752,6 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
     private static string PreviewPath(Guid wrongId, Guid realId) =>
         $"/api/panel/customers/{wrongId:N}/username-fix?into={realId:N}";
 
-    /// <summary>Kaldır'ın yolu: kartın hesabı ("N" hex) ve takma adın Id'si (kart alanındaki biçimiyle).</summary>
-    private static string AliasPath(Guid customerId, Guid aliasId) =>
-        $"/api/panel/customers/{customerId:N}/username-aliases/{aliasId}";
-
-    /// <summary>T → R düzeltmesi, panelin akışıyla (önizlemenin sürüm belirteçleri, sonra gönderim); yazılan takma adın Id'si.</summary>
-    private static async Task<Guid> FixAsync(
-        UsernameFixTestKit kit, WpfCustomerProjection wrong, WpfCustomerProjection real)
-    {
-        using var resp = await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real));
-        var raw = await resp.Content.ReadAsStringAsync();
-        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
-        return Parse(raw).GetProperty("aliasId").GetGuid();
-    }
-
     /// <summary>Takma adın kaydedilmiş hâli, izlenmeden.</summary>
     private static Task<CustomerUsernameAlias> AliasRowAsync(UsernameFixTestKit kit, Guid aliasId) =>
         kit.Sales.ReadDbAsync(db => db.CustomerUsernameAliases.AsNoTracking().SingleAsync(a => a.Id == aliasId));
@@ -692,13 +763,8 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
             .ToListAsync());
 
     /// <summary>Kiracının kartındaki <c>usernameFix</c> alanı (null olabilir).</summary>
-    private static async Task<JsonElement> CardFixAsync(UsernameFixTestKit kit, Guid customerId)
-    {
-        using var resp = await kit.Sales.Client.GetAsync($"/api/panel/customers/{customerId:N}");
-        var raw = await resp.Content.ReadAsStringAsync();
-        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
-        return Parse(raw).GetProperty("usernameFix");
-    }
+    private static async Task<JsonElement> CardFixAsync(UsernameFixTestKit kit, Guid customerId) =>
+        (await CardAsync(kit, customerId)).GetProperty("usernameFix");
 
     /// <summary>Uygun bir çift: formdan gelen telefonlu T ve sohbetten gelen telefonsuz R, aynı lisansta ve platformda.</summary>
     private static async Task<(WpfCustomerProjection Wrong, WpfCustomerProjection Real)> PairAsync(UsernameFixTestKit kit)

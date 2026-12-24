@@ -4,15 +4,14 @@ using AngleSharp;
 using AngleSharp.Html.Dom;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+using OrderDeck.LicenseServer.Services.IntakeForm;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -26,12 +25,14 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// §9 #7, §16-4, S4, S5 kural 7). Düzeltme ve takma adın Kaldır'ı kaynağı özel, form alınışı paylaşımlı kipte alır.
 /// <list type="bullet">
 ///   <item>Herkese açık form sayfası kilidi süresinde alamazsa girdiyi koruyup iletiyle yeniden çizilir; hiçbir şey
-///   yazılmaz, kilit bırakılınca aynı gönderim kaydedilir.</item>
+///   yazılmaz (alınışın bağlamı da reddedilen gönderimi izlemez), kilit bırakılınca aynı gönderim kaydedilir.</item>
 ///   <item>Kaldır serileşir: kilit dolunca 409 <c>busy</c> ve yazım yok; eşzamanlı iki Kaldır tek denetim satırı yazar; form
 ///   alınışı ile Kaldır birbirini bekler, ikinci gelen birincinin commit'inden sonra okur.</item>
 /// </list>
 /// Rakip kilit testin kendi işleminde, üretimdeki yardımcıyla tutulur; rakip istek bir kaydın hemen önünde başlar
 /// (<see cref="RaceSaveHook"/>) ve kilitte beklediği SQL Server'dan okunur (<see cref="AppLockWaiterProbe"/>; sabit süre yok).
+/// Bekleyip başaran yarışlarda Kaldır'ın kilit bütçesi geniştir (<see cref="UsernameFixTestKit.WideLockTimeout"/>); zaman
+/// aşımını sınayan test üretim bütçesinde kalır.
 /// Form yolu ve Kaldır kapatma anahtarından bağımsızdır: anahtar kapalıdır. Testcontainers kullandığı için canlı yayın
 /// sırasında ÇALIŞTIRILMAZ. Kimlikler, adlar ve metinler üretilir, telefonlar <see cref="TestPhone"/>'dan.
 /// </summary>
@@ -73,10 +74,16 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
         return Task.CompletedTask;
     }
 
-    /// <summary><see cref="RelationalApiFactory"/>; yarış kancası (<see cref="RaceSaveHook"/>) yalnız kurulunca tetiklenir.</summary>
-    private sealed class HookedFactory(string connectionString) : RelationalApiFactory(connectionString)
+    /// <summary><see cref="RelationalApiFactory"/>; yarış kancası (<see cref="RaceSaveHook"/>) yalnız kurulunca tetiklenir.
+    /// Varsayılan olarak kilit bütçesi geniştir (<see cref="UsernameFixTestKit.WideLockConfig"/>): bekleyip başaran yarışlar
+    /// yük altında yanlış nedenle <c>busy</c> almasın. Zaman aşımını sınayan test üretim bütçesiyle kendi fabrikasını kurar
+    /// (<paramref name="wideLocks"/> false).</summary>
+    private sealed class HookedFactory(string connectionString, bool wideLocks = true) : RelationalApiFactory(connectionString)
     {
         public RaceSaveHook Hook { get; } = new();
+
+        protected override IDictionary<string, string?> ExtraConfig =>
+            wideLocks ? new Dictionary<string, string?>(WideLockConfig) : base.ExtraConfig;
 
         protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook);
     }
@@ -106,8 +113,8 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
         var fields = await FormFieldsAsync(client, slug, handle, national, fullName);
 
         HttpResponseMessage resp;
-        await using (await LockHolder.KeyAsync(
-                         _cs, kit.LicenseId, UsernameFixTestKit.Instagram, WpfCustomerProjection.IdentityKeyOf(handle),
+        await using (await LockHolder.HoldAsync(_cs, SalesCommandLock.UsernameKeyResource(
+                         kit.LicenseId, UsernameFixTestKit.Instagram, WpfCustomerProjection.IdentityKeyOf(handle)),
                          SalesCommandLock.ExclusiveMode))
         {
             var post = client.PostAsync($"/r/{slug}?handler=Submit", new FormUrlEncodedContent(fields));
@@ -135,28 +142,71 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
         (await IysEventsAsync("+90" + national)).Should().BeTrue("kontrol: başarılı gönderim İYS olayını yazar");
     }
 
+    /// <summary>
+    /// Meşgul yolu istek kapsamındaki bağlamı temiz bırakır (bütün dal düzeltmesi W7H madde 67): alınış yazımın anahtar kilidini
+    /// süresinde alamaz, işlemi geri alınır ve <see cref="SalesCommandRejection"/> çağırana çıkar. Bağlam reddedilen gönderimi
+    /// ve İYS onayını izlemeye devam etseydi aynı istekte sonradan yapılan bir kayıt onları diske indirirdi. Servis form
+    /// sayfasının çağırdığı gibi kendi kapsamında çağrılır (SMS onaylı, doğrulanmış hesaplı lisans: İYS olayı ve onay satırı da
+    /// izleyiciye girer); retten sonra bağlamda eklenen, değişen ya da silinen varlık kalmaz ve aynı bağlamla yapılan kayıt
+    /// hiçbir satır yazmaz.
+    /// </summary>
+    [Fact]
+    public async Task Anahtar_kilidi_dolunca_alinisin_baglaminda_reddedilen_gonderim_kalmaz()
+    {
+        var kit = _kit;
+        var slug = await IntakeConfigAsync(kit);
+        var configId = await kit.Sales.ReadDbAsync(db => db.IntakeFormConfigs.AsNoTracking()
+            .Where(c => c.Slug == slug).Select(c => c.Id).SingleAsync());
+        var (handle, _) = NewSpellings();
+        var phone = TestPhone.NewE164();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var intake = scope.ServiceProvider.GetRequiredService<IntakeFormService>();
+
+        await using (await LockHolder.HoldAsync(_cs, SalesCommandLock.UsernameKeyResource(
+                         kit.LicenseId, UsernameFixTestKit.Instagram, WpfCustomerProjection.IdentityKeyOf(handle)),
+                         SalesCommandLock.ExclusiveMode))
+        {
+            var submit = () => intake.SaveSubmissionAsync(
+                configId, youTubeUsername: null, instagramUsername: handle, facebookUsername: null, tikTokUsername: null,
+                legacyUsername: handle, fullName: $"ad-{Guid.NewGuid():N}", address: $"adres-{Guid.NewGuid():N}",
+                phone: phone, email: $"e{Guid.NewGuid():N}@example.com", tckn: null, whatsAppConsent: false,
+                smsConsent: true, ipAddress: null, userAgent: null);
+            await submit.Should().ThrowAsync<SalesCommandRejection>("alınış yazımın anahtar kilidini süresinde alamadı");
+        }
+
+        db.ChangeTracker.Entries()
+            .Where(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted)
+            .Select(e => e.Metadata.ClrType.Name)
+            .Should().BeEmpty("işlem geri alındı: bağlam reddedilen gönderimi ve İYS onayını izlemez");
+        (await db.SaveChangesAsync()).Should().Be(0, "aynı bağlamla yapılan kayıt hiçbir satır yazmaz");
+        (await SubmissionsAsync(kit)).Should().BeEmpty("gönderim yazılmaz");
+        (await IysEventsAsync(phone)).Should().BeFalse("İYS onay olayı da yazılmaz");
+    }
+
     // ── Kaldır ────────────────────────────────────────────────────────────────
 
     /// <summary>
     /// Kaldır yazımın anahtar kilidini özel kipte alır (spec §16-4'e ek, bağlayıcı karar): sürmekte olan bir form alınışı
     /// kaynağı paylaşımlı tutarken Kaldır bekler, bekleme sınırı dolunca 409 <c>busy</c> alır (<c>no-store</c>) ve hiçbir
-    /// şey yazmaz. Kilit bırakılınca aynı istek 204 alır: yeniden denemek güvenlidir.
+    /// şey yazmaz. Kilit bırakılınca aynı istek 204 alır: yeniden denemek güvenlidir. Bütçe üretimdekidir (bu test kendi
+    /// fabrikasını kurar) ve SQL Server'ın saatiyle ölçülür (<see cref="TimedBusy"/>): bekleme bütçeyi doldurdu, bekleyen
+    /// görüldükten sonra yanıt gönderimin 5 sn'lik varsayılanından önce geldi.
     /// </summary>
     [Fact]
     public async Task Kaldir_anahtar_kilidi_dolunca_409_busy_hicbir_sey_yazilmaz()
     {
-        var kit = _kit;
+        await using var factory = new HookedFactory(_cs, wideLocks: false);
+        var kit = await CreateAsync(factory);
+        using var client = kit.Sales.Client;
         var pair = await FixedAsync(kit, NewPhone());
         var path = AliasPath(pair.Real.Id, pair.Alias.Id);
 
         HttpResponseMessage resp;
-        await using (await LockHolder.KeyAsync(
-                         _cs, kit.LicenseId, pair.Alias.Platform, pair.Alias.IdentityKey, SalesCommandLock.SharedMode))
-        {
-            var delete = kit.Sales.Client.DeleteAsync(path);
-            (await WaitsOnLockAsync(delete)).Should().BeTrue("Kaldır yazımın anahtar kilidinde bekler");
-            resp = await delete.WaitAsync(WaitLimit);
-        }
+        await using (await LockHolder.HoldAsync(_cs, SalesCommandLock.UsernameKeyResource(
+                         kit.LicenseId, pair.Alias.Platform, pair.Alias.IdentityKey), SalesCommandLock.SharedMode))
+            resp = await TimedBusy.SendAsync(_cs, () => client.DeleteAsync(path), UsernameFixService.CustomerLockTimeout,
+                "Kaldır yazımın anahtar kilidinde bekler");
 
         using (resp)
         {
@@ -274,10 +324,6 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
-    /// <summary>Kaldır'ın yolu: kartın hesabı ("N" hex) ve takma adın Id'si.</summary>
-    private static string AliasPath(Guid customerId, Guid aliasId) =>
-        $"/api/panel/customers/{customerId:N}/username-aliases/{aliasId}";
-
     /// <summary>Kaydedilmekte olan bağlam bu takma adı kaldırıyor mu (Kaldır'ın denetim satırıyla birlikte kaydı).</summary>
     private static bool Removes(DbContext saving, Guid aliasId) =>
         saving.ChangeTracker.Entries<CustomerUsernameAlias>()
@@ -380,61 +426,5 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
     /// İsteğin bir uygulama kilidinde beklediğini SQL Server'dan okur (<see cref="AppLockWaiterProbe"/>); istek beklemeden
     /// biterse false. Sabit süre varsayılmaz.
     /// </summary>
-    private async Task<bool> WaitsOnLockAsync(Task request)
-    {
-        using var stop = new CancellationTokenSource();
-        var probe = AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, stop.Token);
-        if (await Task.WhenAny(probe, request) == probe) return await probe;
-        stop.Cancel();
-        try
-        {
-            await probe;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
-        {
-            // Yoklama durduruldu; sonuç zaten belli.
-        }
-        return false;
-    }
-
-    /// <summary>
-    /// Testin kendi işleminde tuttuğu yazımın anahtar kilidi (sürmekte olan bir düzeltme ya da form alınışı gibi), üretimdeki
-    /// yardımcıyla. Çıkış işlemi geri alır, kilit bırakılır.
-    /// </summary>
-    private sealed class LockHolder : IAsyncDisposable
-    {
-        private readonly LicenseDbContext _db;
-        private readonly IDbContextTransaction _transaction;
-
-        private LockHolder(LicenseDbContext db, IDbContextTransaction transaction)
-        {
-            _db = db;
-            _transaction = transaction;
-        }
-
-        public static async Task<LockHolder> KeyAsync(
-            string connectionString, Guid licenseId, string platform, string identityKey, string mode)
-        {
-            var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connectionString).Options);
-            var holder = new LockHolder(db, await db.Database.BeginTransactionAsync());
-            try
-            {
-                await SalesCommandLock.AcquireAsync(db, SalesCommandLock.UsernameKeyResource(licenseId, platform, identityKey),
-                    SalesCommandLock.DefaultTimeout, CancellationToken.None, mode);
-                return holder;
-            }
-            catch
-            {
-                await holder.DisposeAsync();
-                throw;
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await _transaction.RollbackAsync();
-            await _transaction.DisposeAsync();
-            await _db.DisposeAsync();
-        }
-    }
+    private Task<bool> WaitsOnLockAsync(Task request) => AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, request, WaitLimit);
 }

@@ -31,8 +31,8 @@ namespace OrderDeck.LicenseServer.Tests.TestHelpers;
 ///
 /// <para>Bir CI parçasını yerelde birebir üretmek için (adet, build-test.yml'deki
 /// changes işinin sayısı olmalı):
-/// bash <c>ORDERDECK_TEST_SHARD=relational:0/4 dotnet test ...</c>,
-/// PowerShell <c>$env:ORDERDECK_TEST_SHARD='relational:0/4'; dotnet test ...</c>
+/// bash <c>ORDERDECK_TEST_SHARD=relational:0/6 dotnet test ...</c>,
+/// PowerShell <c>$env:ORDERDECK_TEST_SHARD='relational:0/6'; dotnet test ...</c>
 /// (değişken oturumda kalır; sonra <c>Remove-Item Env:ORDERDECK_TEST_SHARD</c>,
 /// yoksa bir sonraki "tam" koşu da parça olur). İlişkisel parça tam koşu gibi
 /// Docker ister.</para>

@@ -7,7 +7,6 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
@@ -86,7 +85,7 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         var real = await SeedCustomerAsync(licenseId, Real);
         var newcomer = Guid.NewGuid();
         Task<HttpResponseMessage> update;
-        await using (var fix = await LockHolder.AcquireAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
+        await using (var fix = await LockHolder.CustomersAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
         {
             // R'nin kilidi tutulurken önce yalnız yeni müşteri ekleyen parti: kilit almaz, hemen biter (R'yi isteseydi zaman
             // aşımında 409 dönerdi). Güncelleyen itişten önce gönderilir: onun bekleme süresiyle yarışmaz.
@@ -112,7 +111,7 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         var otherName = $"u-{Guid.NewGuid():N}";
         var other = await SeedCustomerAsync(licenseId, otherName);
         HttpResponseMessage resp;
-        await using (var fix = await LockHolder.AcquireAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
+        await using (var fix = await LockHolder.CustomersAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
         {
             // Beklerse zaman aşımında 409 dönerdi.
             resp = await client.PostAsJsonAsync(SyncUrl(licenseId), Batch(NameItem(other, otherName, "Yeni Ad")));
@@ -129,7 +128,7 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         var real = await SeedCustomerAsync(licenseId, Real);
         HttpResponseMessage resp;
         // Öbür bilgisayarın itişi R'nin kilidini paylaşımlı tutuyor (itişin kendi yardımcısıyla).
-        await using (var otherComputer = await LockHolder.AcquireAsync(_cs, licenseId, [real], SalesCommandLock.SharedMode))
+        await using (var otherComputer = await LockHolder.CustomersAsync(_cs, licenseId, [real], SalesCommandLock.SharedMode))
         {
             resp = await client.PostAsJsonAsync(SyncUrl(licenseId), Batch(NameItem(real, Real, "Yeni Ad")));
         }
@@ -147,7 +146,7 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         var pushedAt = now.AddHours(-1);
         var fixedAt = now.AddMinutes(-1);
         Task<HttpResponseMessage> push;
-        await using (var fix = await LockHolder.AcquireAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
+        await using (var fix = await LockHolder.CustomersAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
         {
             // İtişin ilk geçişi R'yi kilitsiz okudu ("Eski Ad"): onun damgasından yeni adı yazacaktı. Şimdi kilitte bekliyor.
             push = Task.Run(() => client.PostAsJsonAsync(SyncUrl(licenseId),
@@ -175,11 +174,13 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         var seededAt = DateTimeOffset.UtcNow.AddHours(-1);
         var real = await SeedCustomerAsync(licenseId, Real, fullName: "Eski Ad", fullNameChangedAt: seededAt);
         HttpResponseMessage resp;
-        var clock = Stopwatch.StartNew();
-        await using (var fix = await LockHolder.AcquireAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
+        DateTime start, end;
+        await using (var fix = await LockHolder.CustomersAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
         {
+            // Süre SQL Server'ın saatiyle: kilit süresini konteynerin saati sayar, sınayıcının saati ondan kayabilir.
+            start = await SqlServerClock.NowAsync(_cs);
             resp = await client.PostAsJsonAsync(SyncUrl(licenseId), Batch(NameItem(real, Real, "Yeni Ad")));
-            clock.Stop();
+            end = await SqlServerClock.NowAsync(_cs);
         }
 
         resp.StatusCode.Should().Be(HttpStatusCode.Conflict, await resp.Content.ReadAsStringAsync());
@@ -187,8 +188,8 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         problem.Title.Should().Be("sync-conflict", "bugünkü çakışma yanıtı: istemci partiyi sonraki turda yeniden gönderir");
         problem.Detail.Should().Be("Müşteri verisi eşzamanlı değişti; güncel durumla yeniden deneyin.");
         problem.Status.Should().Be(StatusCodes.Status409Conflict);
-        clock.Elapsed.Should().BeGreaterThanOrEqualTo(SalesCommandLock.DefaultTimeout - TimeSpan.FromMilliseconds(500),
-            "itiş kilidi zaman aşımına dek bekledi");
+        (end - start).Should().BeGreaterThanOrEqualTo(SalesCommandLock.DefaultTimeout - TimeSpan.FromMilliseconds(500),
+            "itiş kilidi zaman aşımına dek bekledi (sunucunun saatiyle)");
         var stored = await RowAsync(real);
         stored.FullName.Should().Be("Eski Ad", "satır yazılmadı");
         stored.FullNameChangedAt.Should().Be(seededAt);
@@ -230,7 +231,7 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         var provisional = await SeedCustomerAsync(licenseId, Real, createdByShopper: true);
         var w = Guid.NewGuid();
         Task<HttpResponseMessage> push;
-        await using (var fix = await LockHolder.AcquireAsync(_cs, licenseId, [provisional], SalesCommandLock.ExclusiveMode))
+        await using (var fix = await LockHolder.CustomersAsync(_cs, licenseId, [provisional], SalesCommandLock.ExclusiveMode))
         {
             // Yayıncı kişiyi kendi Id'siyle (W) gönderir: devralmada geçici satır aynı geçişte kopyaya döner. Özgün hâli asıl
             // kayıttır, güncellenen kümeye girer.
@@ -258,10 +259,10 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         var phone = TestPhone.NewE164();
         var batch = Batch(PhoneItem(wrong, Wrong, phone));
         HttpResponseMessage blocked;
-        await using (var holdsReal = await LockHolder.AcquireAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
+        await using (var holdsReal = await LockHolder.CustomersAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
         {
             Task<HttpResponseMessage> push;
-            await using (var fix = await LockHolder.AcquireAsync(_cs, licenseId, [wrong], SalesCommandLock.ExclusiveMode))
+            await using (var fix = await LockHolder.CustomersAsync(_cs, licenseId, [wrong], SalesCommandLock.ExclusiveMode))
             {
                 push = Task.Run(() => client.PostAsJsonAsync(SyncUrl(licenseId), batch));
                 (await WaitsOnHeldLockAsync(push, fix)).Should().BeTrue("T'yi güncelleyen itiş T'nin kilidinde bekler");
@@ -294,9 +295,9 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         var wrong = await SeedCustomerAsync(licenseId, Wrong);
         var phone = TestPhone.NewE164();
         Task<HttpResponseMessage> push;
-        await using (var holdsReal = await LockHolder.AcquireAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
+        await using (var holdsReal = await LockHolder.CustomersAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
         {
-            await using (var fix = await LockHolder.AcquireAsync(_cs, licenseId, [wrong], SalesCommandLock.ExclusiveMode))
+            await using (var fix = await LockHolder.CustomersAsync(_cs, licenseId, [wrong], SalesCommandLock.ExclusiveMode))
             {
                 push = Task.Run(() => client.PostAsJsonAsync(SyncUrl(licenseId), Batch(PhoneItem(wrong, Wrong, phone))));
                 (await WaitsOnHeldLockAsync(push, fix)).Should().BeTrue("T'yi güncelleyen itiş T'nin kilidinde bekler");
@@ -328,9 +329,9 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         var other = await SeedCustomerAsync(licenseId, $"u-{Guid.NewGuid():N}");
         var phone = TestPhone.NewE164();
         Task<HttpResponseMessage> push;
-        await using (var holdsReal = await LockHolder.AcquireAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
+        await using (var holdsReal = await LockHolder.CustomersAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
         {
-            await using (var fix = await LockHolder.AcquireAsync(_cs, licenseId, [wrong], SalesCommandLock.ExclusiveMode))
+            await using (var fix = await LockHolder.CustomersAsync(_cs, licenseId, [wrong], SalesCommandLock.ExclusiveMode))
             {
                 push = Task.Run(() => client.PostAsJsonAsync(SyncUrl(licenseId), Batch(PhoneItem(wrong, Wrong, phone))));
                 (await WaitsOnHeldLockAsync(push, fix)).Should().BeTrue("T'yi güncelleyen itiş T'nin kilidinde bekler");
@@ -355,15 +356,18 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
     public async Task Kume_icin_bekleme_suresi_tek_butcedir()
     {
         // Süre bütün küme içindir: her sp_getapplock kalan süreyle bekler, birinci kaynakta geçen süre ikincinin beklemesinden
-        // düşer. Birinci kaynak bütçenin yarısında bırakılır, ikincisi hiç bırakılmaz. Tek bütçede ret bütçe dolunca gelir;
-        // çağrı başına süre olsaydı ikinci kaynakta bir bütçe daha beklenir, ret en erken bütçenin bir buçuk katında gelirdi.
+        // düşer. Bütçe 4 sn; birinci kaynak 3. saniyede bırakılır, ikincisi hiç bırakılmaz. Tek bütçede ret bütçe dolunca (~4 sn)
+        // gelir; çağrı başına süre olsaydı ikinci kaynakta bir bütçe daha beklenir, ret en erken 7. saniyede (3 sn + bütçe)
+        // gelirdi. Eşik 5,5 sn: iki sonucun ortası, iki yanda da 1,5 sn pay (yüklü koşucuda istemci gecikmesi).
         var licenseId = Guid.NewGuid();
         var x = Guid.NewGuid();
         var y = Guid.NewGuid();
         var (first, second) = string.CompareOrdinal(x.ToString("N"), y.ToString("N")) < 0 ? (x, y) : (y, x);
-        var budget = TimeSpan.FromSeconds(3);
-        await using var holdsSecond = await LockHolder.AcquireAsync(_cs, licenseId, [second], SalesCommandLock.ExclusiveMode);
-        await using var holdsFirst = await LockHolder.AcquireAsync(_cs, licenseId, [first], SalesCommandLock.ExclusiveMode);
+        var budget = TimeSpan.FromSeconds(4);
+        var firstHeld = TimeSpan.FromSeconds(3);
+        var threshold = TimeSpan.FromSeconds(5.5);
+        await using var holdsSecond = await LockHolder.CustomersAsync(_cs, licenseId, [second], SalesCommandLock.ExclusiveMode);
+        await using var holdsFirst = await LockHolder.CustomersAsync(_cs, licenseId, [first], SalesCommandLock.ExclusiveMode);
         await using var requester = NewDb();
         await using var requesting = await requester.Database.BeginTransactionAsync();
         var session = ((SqlConnection)requester.Database.GetDbConnection()).ServerProcessId;
@@ -372,15 +376,19 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         var acquire = Task.Run(() => SalesCommandLock.AcquireCustomersAsync(
             requester, licenseId, [second, first], budget, CancellationToken.None, SalesCommandLock.SharedMode));
         (await WaitsOnHeldLockAsync(acquire, holdsFirst)).Should().BeTrue("istekçi sıradaki birinci kaynakta bekler");
-        await Task.Delay(budget / 2);
+        var untilRelease = firstHeld - clock.Elapsed;
+        if (untilRelease > TimeSpan.Zero) await Task.Delay(untilRelease);
+        // İkinci yoklama bırakmadan önce başlar: istekçinin ikinci kaynakta kalan süresi (~1 sn) bütünüyle yoklamaya kalır.
+        // Yoklama yalnız ikinci tutucunun kaynağındaki bekleyeni sayar: istekçi birincide beklerken yanlış pozitif vermez.
+        var waitsSecond = WaitsOnHeldLockAsync(acquire, holdsSecond);
         await holdsFirst.ReleaseAsync();
-        (await WaitsOnHeldLockAsync(acquire, holdsSecond)).Should().BeTrue("birinci kaynak alındı, istekçi ikincide bekler");
+        (await waitsSecond).Should().BeTrue("birinci kaynak alındı, istekçi ikincide bekler");
 
         var act = () => acquire.WaitAsync(WaitLimit);
         await act.Should().ThrowAsync<SalesCommandRejection>();
         clock.Stop();
-        clock.Elapsed.Should().BeLessThan(budget + budget / 4,
-            "ikinci kaynak yalnız kalan süreyle beklendi; çağrı başına süreyle ret en erken bütçenin bir buçuk katında gelirdi");
+        clock.Elapsed.Should().BeLessThan(threshold,
+            "ikinci kaynak yalnız kalan süreyle beklendi; çağrı başına süreyle ret en erken 3 sn + bütçe (7 sn) sonra gelirdi");
         (await AppLocksOfAsync(session)).Should().Be((1, 0), "ret o ana dek alınan kilidi işlem bitene dek bırakmaz");
         await requesting.RollbackAsync();
     }
@@ -472,31 +480,13 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
 
     /// <summary>İtişin bir uygulama kilidinde beklediğini SQL Server'dan okur. İtiş beklemeden biterse (kilit almadı ya da
     /// beklemedi) hemen false; sabit süre varsayılmaz.</summary>
-    private Task<bool> WaitsOnLockAsync(Task push) =>
-        WaitsWhileRunningAsync(push, ct => AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, ct));
+    private Task<bool> WaitsOnLockAsync(Task push) => AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, push, WaitLimit);
 
     /// <summary><see cref="WaitsOnLockAsync"/> gibi, ama yalnız <paramref name="holder"/>'ın tuttuğu bir kaynaktaki bekleme sayılır:
     /// bekleyen istek tutucunun verilmiş kilidiyle aynı kaynaktadır (<c>sys.dm_tran_locks.resource_description</c>; uygulama
     /// kilidinde adın başı ve tam adın özeti). Başka bir kaynaktaki bekleme sayılmaz.</summary>
     private Task<bool> WaitsOnHeldLockAsync(Task push, LockHolder holder) =>
-        WaitsWhileRunningAsync(push, ct => WaitForWaiterOnAsync(holder.Session, ct));
-
-    private static async Task<bool> WaitsWhileRunningAsync(Task push, Func<CancellationToken, Task<bool>> waitForWaiter)
-    {
-        using var stop = new CancellationTokenSource();
-        var probe = waitForWaiter(stop.Token);
-        if (await Task.WhenAny(probe, push) == probe) return await probe;
-        stop.Cancel();
-        try
-        {
-            await probe;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
-        {
-            // Yoklama durduruldu; sonuç zaten belli.
-        }
-        return false;
-    }
+        AppLockWaiterProbe.WaitsWhileRunningAsync(push, ct => WaitForWaiterOnAsync(holder.Session, ct));
 
     /// <summary>Bu veritabanında, <paramref name="holderSession"/> oturumunun tuttuğu bir uygulama kilidinde bekleyen istek
     /// görülene ya da <see cref="WaitLimit"/> dolana kadar yoklar (<see cref="AppLockWaiterProbe"/> deseni).</summary>
@@ -600,69 +590,5 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         await using var reader = await cmd.ExecuteReaderAsync();
         await reader.ReadAsync();
         return (reader.GetInt32(0), reader.GetInt32(1));
-    }
-
-    /// <summary>
-    /// Testin kendi işleminde tuttuğu müşteri kilitleri: yazım düzeltmesinin özel kilidi ya da öbür bilgisayarın itişinin
-    /// paylaşımlı kilidi, üretimdeki yardımcıyla (<see cref="SalesCommandLock.AcquireCustomersAsync"/>). Bağlam
-    /// (<see cref="Db"/>) aynı işlemdedir. <see cref="CommitAsync"/> bağlamın yazımını kaydedip commit eder; <see cref="ReleaseAsync"/>
-    /// ve çıkış geri alır. Üçü de kilitleri bırakır.
-    /// </summary>
-    private sealed class LockHolder : IAsyncDisposable
-    {
-        private readonly IDbContextTransaction _transaction;
-        private bool _finished;
-
-        private LockHolder(LicenseDbContext db, IDbContextTransaction transaction)
-        {
-            Db = db;
-            _transaction = transaction;
-        }
-
-        public LicenseDbContext Db { get; }
-
-        /// <summary>Kilitleri tutan SQL Server oturumu.</summary>
-        public int Session => ((SqlConnection)Db.Database.GetDbConnection()).ServerProcessId;
-
-        public static async Task<LockHolder> AcquireAsync(
-            string connectionString, Guid licenseId, IReadOnlyCollection<Guid> customers, string mode)
-        {
-            var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connectionString).Options);
-            var transaction = await db.Database.BeginTransactionAsync();
-            var holder = new LockHolder(db, transaction);
-            try
-            {
-                await SalesCommandLock.AcquireCustomersAsync(
-                    db, licenseId, customers, TimeSpan.FromSeconds(5), CancellationToken.None, mode);
-                return holder;
-            }
-            catch
-            {
-                await holder.DisposeAsync();
-                throw;
-            }
-        }
-
-        public async Task CommitAsync()
-        {
-            await Db.SaveChangesAsync();
-            await _transaction.CommitAsync();
-            _finished = true;
-        }
-
-        /// <summary>Yazmadan bırakır: işlem geri alınır.</summary>
-        public async Task ReleaseAsync()
-        {
-            if (_finished) return;
-            _finished = true;
-            await _transaction.RollbackAsync();
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await ReleaseAsync();
-            await _transaction.DisposeAsync();
-            await Db.DisposeAsync();
-        }
     }
 }
