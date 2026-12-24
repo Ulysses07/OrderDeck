@@ -689,12 +689,12 @@ public sealed class CustomerUnitMergeTests
 
         CustomerUnitMerge.Apply(t, new CustomerSyncState
         {
-            InvoiceTitle = "Örnek Tekstil A.Ş.", InvoiceTaxNumber = vkn, InvoiceTaxOffice = "Bornova",
+            InvoiceTitle = "Örnek Tekstil 2 Ltd. Şti.", InvoiceTaxNumber = vkn, InvoiceTaxOffice = "Bornova",
             InvoiceEInvoiceDeclared = false, InvoiceAddressSameAsShipping = true,
             InvoiceCity = null, InvoiceDistrict = null, InvoiceAddress = null, InvoiceChangedAt = T2,
         }).Should().BeTrue();
 
-        (t.InvoiceTitle, t.InvoiceTaxNumber, t.InvoiceTaxOffice).Should().Be(("Örnek Tekstil A.Ş.", vkn, "Bornova"));
+        (t.InvoiceTitle, t.InvoiceTaxNumber, t.InvoiceTaxOffice).Should().Be(("Örnek Tekstil 2 Ltd. Şti.", vkn, "Bornova"));
         t.InvoiceEInvoiceDeclared.Should().BeFalse();
         t.InvoiceAddressSameAsShipping.Should().BeTrue();
         t.InvoiceCity.Should().BeNull("eski fatura ili yeni blokla gider");
@@ -714,7 +714,7 @@ public sealed class CustomerUnitMergeTests
         blank.InvoiceChangedAt.Should().BeNull("doldurma damgalamaz");
 
         // Dolu damgasız hedefin eksik parçası gelen bloktan tamamlanmaz: başka bir şirketin dairesi karışırdı.
-        var filled = new CustomerSyncState { InvoiceTitle = "Başka Unvan", InvoiceTaxNumber = TestVkn.NewValid() };
+        var filled = new CustomerSyncState { InvoiceTitle = "Örnek Tekstil 2 Ltd. Şti.", InvoiceTaxNumber = TestVkn.NewValid() };
         var filledBefore = InvoiceOf(filled);
         CustomerUnitMerge.Apply(filled, incoming).Should().BeFalse();
         InvoiceOf(filled).Should().Equal(filledBefore);
@@ -749,7 +749,7 @@ public sealed class CustomerUnitMergeTests
 
         CustomerUnitMerge.Apply(t, new CustomerSyncState
         {
-            InvoiceTitle = "artık unvan", InvoiceTaxNumber = "   ", InvoiceTaxOffice = "artık daire",
+            InvoiceTitle = "Örnek Tekstil 2 Ltd. Şti.", InvoiceTaxNumber = "   ", InvoiceTaxOffice = "artık daire",
             InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
             InvoiceCity = "Ankara", InvoiceDistrict = "Çankaya", InvoiceAddress = "artık adres", InvoiceChangedAt = T2,
         }).Should().BeTrue();
@@ -781,7 +781,7 @@ public sealed class CustomerUnitMergeTests
     public void Esit_damgada_farkli_sunucu_blogu_yalniz_incomingWinsTie_iken_yazilir()
     {
         var server = WithSeparateInvoiceAddress(T1);
-        server.InvoiceTitle = "Sunucu Unvanı A.Ş.";
+        server.InvoiceTitle = "Örnek Tekstil 2 Ltd. Şti.";
 
         // Kopya→asıl birleştirmesinde (incomingWinsTie YOK) eşit damga yankıdır: sunucuyla aynı.
         var merged = WithSeparateInvoiceAddress(T1);

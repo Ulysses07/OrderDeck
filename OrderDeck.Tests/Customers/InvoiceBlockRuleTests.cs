@@ -26,7 +26,7 @@ public sealed class InvoiceBlockRuleTests
     {
         var older = new InvoiceBlock(Title, TestVkn.NewValid(), "Kadıköy", EInvoiceDeclared: true,
             AddressSameAsShipping: false, City: "İzmir", District: "Konak", Address: "Atatürk Cd. 1");
-        var newer = new InvoiceBlock("Deneme Ticaret A.Ş.", TestTckn.NewValid(), "Beşiktaş", EInvoiceDeclared: false,
+        var newer = new InvoiceBlock("Örnek Tekstil 2 Ltd. Şti.", TestTckn.NewValid(), "Beşiktaş", EInvoiceDeclared: false,
             AddressSameAsShipping: true, City: null, District: null, Address: null);
         var candidates = new[] { Candidate("a", older, 100), Candidate("b", newer, 200) };
 
@@ -61,7 +61,7 @@ public sealed class InvoiceBlockRuleTests
     [Fact]
     public void Damgasiz_dolu_blok_yalniz_damgali_aday_yokken_secilir()
     {
-        var unstamped = Company("Deneme Ticaret A.Ş.");
+        var unstamped = Company("Örnek Tekstil 2 Ltd. Şti.");
         var stamped = Company();
 
         InvoiceBlockRule.PickForPerson(new[] { Candidate("a", unstamped, null) }).Should().Be(unstamped);
@@ -87,7 +87,7 @@ public sealed class InvoiceBlockRuleTests
     [Fact]
     public void Esit_damgada_Id_sirasi_belirler()
     {
-        var x = Company("Deneme Ticaret A.Ş.");
+        var x = Company("Örnek Tekstil 2 Ltd. Şti.");
         var y = Company();
 
         InvoiceBlockRule.PickForPerson(new[] { Candidate("b", x, 100), Candidate("a", y, 100) }).Should().Be(y);

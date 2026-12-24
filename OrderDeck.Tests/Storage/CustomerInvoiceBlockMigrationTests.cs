@@ -189,7 +189,7 @@ public sealed class CustomerInvoiceBlockMigrationTests
         // yazılmaz. SyncSeq yine ilerliyorsa bunu yalnız Customer_syncseq_au'nun "UPDATE OF" listesi açıklar.
         var parts = new (string Column, object Value)[]
         {
-            ("InvoiceTitle", "Deneme Ticaret A.Ş."), ("InvoiceTaxNumber", TestVkn.NewValid()),
+            ("InvoiceTitle", "Örnek Tekstil 2 Ltd. Şti."), ("InvoiceTaxNumber", TestVkn.NewValid()),
             ("InvoiceTaxOffice", "Beşiktaş"), ("InvoiceEInvoiceDeclared", 1), ("InvoiceAddressSameAsShipping", 1),
             ("InvoiceCity", "Ankara"), ("InvoiceDistrict", "Çankaya"), ("InvoiceAddress", "Kızılay Mh. 2"),
         };

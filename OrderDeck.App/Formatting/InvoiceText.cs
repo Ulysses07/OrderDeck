@@ -14,6 +14,8 @@ public static class InvoiceText
 {
     private const string TaxOfficeSuffix = "Vergi Dairesi";
 
+    private const string Separator = " · ";
+
     /// <summary>Sonu ayrı bir sözcük olarak (öncesinde boşluk ya da başlangıç) "V.D." ya da "VD", harf duyarsız.</summary>
     private static readonly Regex AbbreviatedSuffix =
         new(@"(?:^|\s)(?:V\.D\.|VD)\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -31,24 +33,53 @@ public static class InvoiceText
     /// Kartın fatura satırı: "{tür} · {unvan} · VKN/TCKN {vergi no} · {daire} Vergi Dairesi", beyan varsa
     /// " · e-Fatura mükellefi (beyan)", sonra " · Fatura adresi: " ve "kargo adresiyle aynı" ya da
     /// "{adres}, {ilçe} / {il}". Vergi no olduğu gibi yazılır (baştaki sıfır korunur). Daire adı eki zaten taşıyorsa
-    /// (<see cref="TaxOfficeText"/>) ek tekrarlanmaz; daire boşsa daire bölümü ayracıyla birlikte yazılmaz.
+    /// (<see cref="TaxOfficeText"/>) ek tekrarlanmaz. Boş parça ayracıyla birlikte yazılmaz: unvan ya da daire boşsa o bölüm;
+    /// ayrı fatura adresinde yalnız dolu parçalar birleşir, hiçbiri yoksa adres bölümü yazılmaz. Eksik blok
+    /// (<see cref="InvoiceBlock.IsComplete"/> değil) da kartta görünür.
     /// </summary>
     public static string CardLine(InvoiceBlock b)
     {
-        var line = $"{KindLabel(b)} · {b.Title} · VKN/TCKN {b.TaxNumber}";
-        if (!string.IsNullOrWhiteSpace(b.TaxOffice)) line += $" · {TaxOfficeText(b.TaxOffice)}";
-        if (b.EInvoiceDeclared) line += " · e-Fatura mükellefi (beyan)";
-        return line + " · Fatura adresi: "
-            + (b.AddressSameAsShipping ? "kargo adresiyle aynı" : $"{b.Address}, {b.District} / {b.City}");
+        var parts = new List<string> { KindLabel(b) };
+        if (!string.IsNullOrWhiteSpace(b.Title)) parts.Add(b.Title);
+        parts.Add($"VKN/TCKN {b.TaxNumber}");
+        if (!string.IsNullOrWhiteSpace(b.TaxOffice)) parts.Add(TaxOfficeText(b.TaxOffice));
+        if (b.EInvoiceDeclared) parts.Add("e-Fatura mükellefi (beyan)");
+        var address = b.AddressSameAsShipping
+            ? "kargo adresiyle aynı"
+            : JoinFilled(", ", b.Address, JoinFilled(" / ", b.District, b.City));
+        if (address.Length > 0) parts.Add($"Fatura adresi: {address}");
+        return string.Join(Separator, parts);
     }
 
-    /// <summary>Daire ve "Vergi Dairesi" eki. Ad eki zaten taşıyorsa ek yazılmaz: "Vergi Dairesi" ile bitiyorsa (harf
-    /// duyarsız, Türkçe kuralla ya da değişmez kültürle: Türkçe kuralda ASCII "I", "ı"nın büyüğüdür, İngilizce klavyeyle
-    /// yazılmış "VERGI DAIRESI" ancak değişmez kültürle eşleşir) ya da sonu ayrı bir sözcük olarak "V.D." ya da "VD".</summary>
+    /// <summary>Dolu (boş ya da yalnız boşluk olmayan) parçalar, aralarında <paramref name="separator"/>; hiçbiri dolu değilse "".</summary>
+    private static string JoinFilled(string separator, params string?[] parts)
+        => string.Join(separator, parts.Where(p => !string.IsNullOrWhiteSpace(p)));
+
+    /// <summary>Daire ve "Vergi Dairesi" eki. Ad eki zaten taşıyorsa ek yazılmaz: "Vergi Dairesi" adın herhangi bir yerinde
+    /// ayrı sözcük olarak geçiyorsa (resmî ad "… Vergi Dairesi Müdürlüğü"; harf duyarsız, Türkçe kuralla ya da değişmez
+    /// kültürle: Türkçe kuralda ASCII "I", "ı"nın büyüğüdür, İngilizce klavyeyle yazılmış "VERGI DAIRESI" ancak değişmez
+    /// kültürle eşleşir) ya da sonu ayrı bir sözcük olarak "V.D." ya da "VD".</summary>
     private static string TaxOfficeText(string office)
-        => TrFormats.TR.CompareInfo.IsSuffix(office, TaxOfficeSuffix, CompareOptions.IgnoreCase)
-           || CultureInfo.InvariantCulture.CompareInfo.IsSuffix(office, TaxOfficeSuffix, CompareOptions.IgnoreCase)
+        => ContainsWord(TrFormats.TR.CompareInfo, office, TaxOfficeSuffix)
+           || ContainsWord(CultureInfo.InvariantCulture.CompareInfo, office, TaxOfficeSuffix)
            || AbbreviatedSuffix.IsMatch(office)
             ? office
             : $"{office} {TaxOfficeSuffix}";
+
+    /// <summary><paramref name="text"/>, <paramref name="word"/>'ü ayrı sözcük olarak (eşleşmenin iki yanında harf ya da
+    /// rakam yok) taşıyor mu; harf duyarsız, <paramref name="compare"/>'in kuralıyla.</summary>
+    private static bool ContainsWord(CompareInfo compare, string text, string word)
+    {
+        for (var start = 0; start < text.Length;)
+        {
+            var at = compare.IndexOf(text.AsSpan(start), word, CompareOptions.IgnoreCase, out var length);
+            if (at < 0) return false;
+            at += start;
+            var end = at + length;
+            if ((at == 0 || !char.IsLetterOrDigit(text[at - 1])) && (end >= text.Length || !char.IsLetterOrDigit(text[end])))
+                return true;
+            start = at + 1;
+        }
+        return false;
+    }
 }

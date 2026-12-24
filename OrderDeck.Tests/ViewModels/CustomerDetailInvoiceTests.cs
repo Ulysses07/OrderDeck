@@ -37,7 +37,7 @@ namespace OrderDeck.Tests.ViewModels;
 public sealed class CustomerDetailInvoiceTests : IDisposable
 {
     private const string Title = "Örnek Tekstil Ltd. Şti.";
-    private const string OtherTitle = "Deneme Ticaret A.Ş.";
+    private const string OtherTitle = "Örnek Tekstil 2 Ltd. Şti.";
     private const string FullName = "Örnek Müşteri";
     private const string IgHandle = "ornek_hesap";
     private const string TtHandle = "ornekhesap";

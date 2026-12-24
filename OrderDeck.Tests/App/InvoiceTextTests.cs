@@ -9,8 +9,9 @@ namespace OrderDeck.Tests.App;
 /// Müşteri kartının fatura satırı (spec 2026-12-23 §8; plan Görev 10): tür, unvan, vergi no, vergi dairesi, varsa
 /// e-Fatura beyanı ve fatura adresi tek satırda, " · " ile. Tür adı prototipin kart satırından: 10 haneli vergi no
 /// "Kurumsal (şirket)", 11 haneli "Kurumsal (şahıs şirketi)", blok yoksa "Bireysel". Beyan yoksa "Hayır" yazılmaz
-/// (prototipten bilinçli sapma, Görev 12 Step 5). Daire adı zaten "Vergi Dairesi" ile ya da ayrı sözcük olarak "V.D." /
-/// "VD" ile bitiyorsa ek tekrarlanmaz; daire boşsa daire bölümü yazılmaz.
+/// (prototipten bilinçli sapma, Görev 12 Step 5). Daire adı "Vergi Dairesi"ni ayrı sözcük olarak herhangi bir yerde taşıyorsa
+/// ya da ayrı sözcük olarak "V.D." / "VD" ile bitiyorsa ek tekrarlanmaz. Boş parça (unvan, daire, ayrı fatura adresinin il,
+/// ilçe ya da adresi) ayracıyla birlikte yazılmaz.
 /// </summary>
 public sealed class InvoiceTextTests
 {
@@ -61,6 +62,29 @@ public sealed class InvoiceTextTests
     }
 
     [Fact]
+    public void Vergi_Dairesi_adin_icinde_sozcuk_olarak_gecerse_ek_yazilmaz()
+    {
+        var vkn = TestVkn.NewValid();
+
+        // Resmî ad "… Vergi Dairesi Müdürlüğü" (büyük mükelleflerde "… Vergi Dairesi Başkanlığı"): ek adın ortasında, ayrı
+        // sözcük olarak. Türkçe büyük harfli yazım Türkçe kuralla, İngilizce klavyeyle büyük harf değişmez kültürle eşleşir.
+        foreach (var office in new[]
+                 {
+                     "Kadıköy Vergi Dairesi Müdürlüğü", "KADIKÖY VERGİ DAİRESİ MÜDÜRLÜĞÜ", "KADIKOY VERGI DAIRESI MUDURLUGU",
+                     "Büyük Mükellefler Vergi Dairesi Başkanlığı",
+                 })
+            InvoiceText.CardLine(SameAddress(vkn, office)).Should().Be(
+                $"Kurumsal (şirket) · Örnek Tekstil Ltd. Şti. · VKN/TCKN {vkn} · {office}"
+                + " · Fatura adresi: kargo adresiyle aynı",
+                $"\"{office}\" daire adını sözcük olarak taşıyor");
+
+        // Başka bir sözcüğün parçası olarak geçen "Vergi Dairesi" eki taşımaz: ek yazılır.
+        InvoiceText.CardLine(SameAddress(vkn, "Kadıköy Vergi Dairesinin Şubesi")).Should().Be(
+            $"Kurumsal (şirket) · Örnek Tekstil Ltd. Şti. · VKN/TCKN {vkn} · Kadıköy Vergi Dairesinin Şubesi Vergi Dairesi"
+            + " · Fatura adresi: kargo adresiyle aynı");
+    }
+
+    [Fact]
     public void Kisaltmayla_biten_daire_adina_ek_yazilmaz()
     {
         var vkn = TestVkn.NewValid();
@@ -85,6 +109,39 @@ public sealed class InvoiceTextTests
 
         InvoiceText.CardLine(SameAddress(vkn, "")).Should().Be(
             $"Kurumsal (şirket) · Örnek Tekstil Ltd. Şti. · VKN/TCKN {vkn} · Fatura adresi: kargo adresiyle aynı");
+    }
+
+    [Fact]
+    public void Unvan_bossa_unvan_bolumu_ayraciyla_yazilmaz()
+    {
+        // Eksik blok kartta da görünür (Dönem Raporu onu "Eksik" sayar). NULL unvan kolonu (FromColumns "" yapar) boş ayraç
+        // basmaz.
+        var vkn = TestVkn.NewValid();
+        var block = InvoiceBlock.FromColumns(null, vkn, "Kadıköy", eInvoiceDeclared: false, addressSameAsShipping: true,
+            city: null, district: null, address: null)!;
+
+        InvoiceText.CardLine(block).Should().Be(
+            $"Kurumsal (şirket) · VKN/TCKN {vkn} · Kadıköy Vergi Dairesi · Fatura adresi: kargo adresiyle aynı");
+    }
+
+    [Fact]
+    public void Ayri_fatura_adresinin_eksik_parcasi_bos_ayrac_basmaz()
+    {
+        // Ayrı fatura adresinde yalnız dolu parçalar birleştirilir ("{adres}, {ilçe} / {il}" düzeni); hiçbiri yoksa adres
+        // bölümü yazılmaz.
+        var vkn = TestVkn.NewValid();
+        var head = $"Kurumsal (şirket) · Örnek Tekstil Ltd. Şti. · VKN/TCKN {vkn} · Kadıköy Vergi Dairesi";
+        foreach (var (city, district, address, tail) in new (string?, string?, string?, string)[]
+                 {
+                     ("İzmir", null, "Atatürk Cd. No 1", " · Fatura adresi: Atatürk Cd. No 1, İzmir"),
+                     (null, "Bornova", "Atatürk Cd. No 1", " · Fatura adresi: Atatürk Cd. No 1, Bornova"),
+                     ("İzmir", "Bornova", null, " · Fatura adresi: Bornova / İzmir"),
+                     (null, null, "Atatürk Cd. No 1", " · Fatura adresi: Atatürk Cd. No 1"),
+                     (null, null, null, ""),
+                 })
+            InvoiceText.CardLine(new InvoiceBlock(Title, vkn, "Kadıköy", EInvoiceDeclared: false,
+                    AddressSameAsShipping: false, City: city, District: district, Address: address))
+                .Should().Be(head + tail, $"il {city ?? "yok"}, ilçe {district ?? "yok"}, adres {address ?? "yok"}");
     }
 
     [Fact]

@@ -431,7 +431,7 @@ public class PeriodReportBuilderTests
     {
         // Eski blok ayrı adresli ve beyanlı, yenisi kargo adresiyle aynı: alan alan seçim yenisinin boş il/ilçe/adresini
         // ve beyanını eskisinden doldururdu.
-        var older = new InvoiceBlock("Deneme Ticaret A.Ş.", Vkn(), "Konak", EInvoiceDeclared: true,
+        var older = new InvoiceBlock("Örnek Tekstil 2 Ltd. Şti.", Vkn(), "Konak", EInvoiceDeclared: true,
             AddressSameAsShipping: false, City: "İzmir", District: "Bornova", Address: "Atatürk Cd. No 1");
         var newer = Company();
 
@@ -603,7 +603,7 @@ public class PeriodReportBuilderTests
         // Raporun kişisi bugünkü anahtarla (GroupId kırpılır): "g" ile " g" aynı kişi. Kartın CustomerGroup'u (ham GroupId)
         // bu kenar durumda ayrışır; bilinçli sınır, hiçbir yazım yolu kenarında boşluklu GroupId üretmez.
         var older = Company();
-        var newer = Company(title: "Deneme Ticaret A.Ş.");
+        var newer = Company(title: "Örnek Tekstil 2 Ltd. Şti.");
 
         var invoices = PeriodReportBuilder.InvoicesByPerson(new[]
         {
@@ -618,5 +618,46 @@ public class PeriodReportBuilderTests
         PeriodReportBuilder.PersonKeyOf("c", "  ").Should().Be("c");
         PeriodReportBuilder.Build(new[] { Row("a", "instagram", "ornek_hesap", groupId: "g", fullName: "Örnek Müşteri") },
             invoices).Single().Invoice.Should().Be(newer);
+    }
+
+    [Fact]
+    public void Gun_grubunda_adres_ve_e_posta_yoksa_fatura_kisinin_donem_secimini_alir()
+    {
+        // F3 incelemesi (T11 N1): blok Instagram'da (bloğu yazan formun adresi A, e-postası a); sonra X hesabından Bireysel form
+        // (adres B, e-posta b; X'in dönem satırı 02.07); 01.07'de adsız, adressiz TikTok alışverişi. 01.07'nin gün grubunda adres
+        // ve e-posta yok: fatura kişinin bütün dönem satırlarından yapılan seçimi (Detay) alır, bloğu yazan formun eski adresini
+        // değil. Aynı dışa aktarmada aynı şirkete iki ayrı fatura adresi çıkmaz.
+        const string oldEmail = "a@example.com";
+        const string newEmail = "b@example.com";
+        var rows = new[]
+        {
+            Row("tt", "tiktok", "ornekhesap", groupId: "g1", day: "2026-07-01", lastSeenAt: 300),
+            Row("x", "facebook", "ornek.fb", groupId: "g1", fullName: "Örnek Müşteri", address: "Yeni Adres B",
+                city: "Ankara", district: "Çankaya", email: newEmail, day: "2026-07-02", lastSeenAt: 200),
+        };
+        var invoices = Invoices(
+            Candidate("ig", "g1", Company(), changedAt: 1_000, fullName: "Örnek Müşteri", address: "Eski Adres A",
+                city: "İstanbul", district: "Kadıköy", email: oldEmail),
+            Candidate("tt", "g1", null, changedAt: null),
+            Candidate("x", "g1", null, changedAt: null, fullName: "Örnek Müşteri", address: "Yeni Adres B", city: "Ankara",
+                district: "Çankaya", email: newEmail));
+
+        var person = PeriodReportBuilder.Build(rows, invoices).Should().ContainSingle().Subject;
+        (person.Address, person.City, person.District, person.Email)
+            .Should().Be(("Yeni Adres B", "Ankara", "Çankaya", newEmail), "ön koşul: Detay dönem satırlarından seçer");
+
+        var byDay = PeriodReportBuilder.BuildInvoices(rows, invoices).ToDictionary(i => i.Day);
+
+        byDay.Keys.Should().BeEquivalentTo(new[] { "2026-07-01", "2026-07-02" });
+        // 28–30 ve 33. sütunlar (EInvoiceTemplate.BuyerCity, BuyerDistrict, BuyerStreet, BuyerEmail).
+        foreach (var (day, invoice) in byDay)
+            (invoice.BuyerCity, invoice.BuyerDistrict, invoice.BuyerStreet, invoice.Email)
+                .Should().Be((person.City, person.District, person.Address, person.Email), $"{day}: Detay'la aynı");
+
+        // Hiçbir dönem satırı adres ve e-posta taşımıyorsa bloğu yazan formun satırınınki (bugünkü yedek).
+        var bare = new[] { Row("tt", "tiktok", "ornekhesap", groupId: "g1", day: "2026-07-01", lastSeenAt: 300) };
+        var only = PeriodReportBuilder.BuildInvoices(bare, invoices).Should().ContainSingle().Subject;
+        (only.BuyerCity, only.BuyerDistrict, only.BuyerStreet, only.Email)
+            .Should().Be(("İstanbul", "Kadıköy", "Eski Adres A", oldEmail));
     }
 }

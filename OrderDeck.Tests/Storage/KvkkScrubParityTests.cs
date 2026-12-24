@@ -22,7 +22,9 @@ namespace OrderDeck.Tests.Storage;
 /// masaüstündeki düz adıyla: <c>TcknProtected</c> → <c>Tckn</c>, <c>InvoiceTaxNumberProtected</c> → <c>InvoiceTaxNumber</c>),
 /// masaüstünde <see cref="CustomerSyncState"/>'in değer alanlarıyla aynı adlı <c>Customer</c> kolonları. DisplayName
 /// masaüstünde "[Silindi]" olur, boşalmış sayılır. AvatarUrl yalnız yereldir (senkron birimi değil), karşılaştırmanın dışında.
-/// Damgalar (…ChangedAt) iki tarafta da kalır, karşılaştırılmaz.
+/// Damgalar (…ChangedAt) iki tarafta da kalır, karşılaştırılmaz. Masaüstü yarısı göç 056'nın geri dönüş savunması
+/// (<c>Customer_purge_invoice_au</c>) düşürülmüş veritabanında koşar: liste tek başına ölçülür, tetikleyicinin telafisi
+/// listeden düşen fatura atamasını örtmez (tetikleyicinin kendi sınaması <see cref="CustomerInvoiceBlockMigrationRollbackTests"/>).
 /// </summary>
 public sealed class KvkkScrubParityTests
 {
@@ -110,6 +112,11 @@ public sealed class KvkkScrubParityTests
             .ToList();
         var before = Row(db, id);
         foreach (var name in names) IsEmpty(before[name]).Should().BeFalse($"ön koşul: Customer satırında {name} dolu");
+
+        // Masaüstü listesi tek başına ölçülür: göç 056'nın geri dönüş savunması (Customer_purge_invoice_au) PurgedAt
+        // yazılınca bloğu kendisi boşaltır, listeden düşen bir fatura atamasını örterdi.
+        using (var c = db.Open())
+            c.Execute("DROP TRIGGER Customer_purge_invoice_au");
 
         customers.ScrubPersonalData(id).Should().Be(1);
 

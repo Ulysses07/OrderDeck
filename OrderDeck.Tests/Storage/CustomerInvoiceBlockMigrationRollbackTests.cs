@@ -16,7 +16,8 @@ namespace OrderDeck.Tests.Storage;
 /// Customer SQL'leri (<see cref="V0915"/>) dolu bloklu satırda, o sürümdeki bağlamlarıyla koşulur. v0.9.15 bağlantıya
 /// bugünküyle aynı uygulama fonksiyonlarını kaydeder (<c>SqliteSearchFunctions</c> o etiketten beri değişmedi): test
 /// bağlantısı eski ikilinin bağlantısının yerine geçer. Bu sürümün silme yolları bloğu aynı UPDATE'te boşaltır, orada
-/// tetikleyicinin koşulu tutmaz (<see cref="CustomerIntakeInvoiceTests"/>).
+/// tetikleyicinin koşulu tutmaz: bunu tetikleyici düşürülmüş veritabanında
+/// <see cref="CustomerIntakeInvoiceTests.KVKK_bosaltmasi_fatura_blogunu_bosaltir"/> ve <see cref="KvkkScrubParityTests"/> sınar.
 /// </summary>
 public sealed class CustomerInvoiceBlockMigrationRollbackTests
 {

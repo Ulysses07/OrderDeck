@@ -19,7 +19,8 @@ namespace OrderDeck.Tests.Services.IntakeForm;
 /// Tek seferlik fatura yetişmesi (spec 2026-12-23 §8; plan Görev 9, <see cref="IntakeFormSyncService.BackfillInvoiceBlocksOnceAsync"/>):
 /// bu özellikten önceki sürüm Kurumsal formun fatura alanlarını bilmeden uyguladı ve form imlecini formun ötesine taşıdı. Yeni
 /// sürüm bütün form kayıtlarını bir kez baştan okur, bloğu formun var olan kimlik satırlarına formun damgasıyla yazar. Düzenek
-/// <see cref="IntakeFormSyncServiceTests"/>'inki: sahte API, oynatma bitmiş (damgalı kip), izleyicisiz (akış beklenmez).
+/// <see cref="IntakeFormSyncServiceTests"/>'inki: sahte API, varsayılan olarak oynatma bitmiş (damgalı kip) ve izleyicisiz (akış
+/// beklenmez); U14 bağlantısının testleri izleyiciyi ve oynatmanın durumunu kendisi verir.
 /// </summary>
 public sealed class IntakeFormInvoiceBackfillTests
 {
@@ -55,18 +56,22 @@ public sealed class IntakeFormInvoiceBackfillTests
         public void Dispose() => Db.Dispose();
     }
 
-    private static Fx Build(Func<HttpRequestMessage, HttpResponseMessage> responder)
+    /// <param name="tracker">Müşteri akışının durum izleyicisi; boşsa akış beklenmez.</param>
+    /// <param name="replayDone">Oynatma bitti (damgalı kip); değilse oynatma işareti ve form imleci yok: taze bilgisayarın ilk
+    /// oynatması.</param>
+    private static Fx Build(Func<HttpRequestMessage, HttpResponseMessage> responder, SyncStatusTracker? tracker = null,
+        bool replayDone = true)
     {
         var db = new InMemorySqlite();
         new MigrationRunner(db).Run();
         var repo = new CustomerRepository(db);
         var cursors = new SyncCursorRepository(db);
         // Oynatma bitti: formlar damgalı kipte (taze bilgisayarın doldurma kipi depo testlerinde).
-        cursors.Upsert(ReplayMarkerName, Lisans, seq: 2);
+        if (replayDone) cursors.Upsert(ReplayMarkerName, Lisans, seq: 2);
         var http = new FakeHttpMessageHandler(responder);
         var api = new LicenseApiClient(new HttpClient(http) { BaseAddress = new Uri("https://test.local") }, new LicenseTokenStore());
         var log = new CapturingLogger<IntakeFormSyncService>();
-        var svc = new IntakeFormSyncService(api, repo, cursors, new StubLicenseProvider(Lisans), new FakeClock(), log);
+        var svc = new IntakeFormSyncService(api, repo, cursors, new StubLicenseProvider(Lisans), new FakeClock(), log, tracker);
         return new Fx(svc, repo, cursors, http, log, db);
     }
 
@@ -262,5 +267,52 @@ public sealed class IntakeFormInvoiceBackfillTests
             "ön koşul: tamamlanma satırı yazıldı");
         foreach (var entry in fx.Log.Entries)
             entry.Full.Should().NotContain(Title).And.NotContain(vkn).And.NotContain(TaxOffice);
+    }
+
+    // ── U14 bağlantısı (F3 incelemesi T9 K3; ad backfill'inin karşılığı IntakeFormReplayTests'te) ──
+
+    [Fact]
+    public async Task Ilk_tam_musteri_akisindan_once_istek_atmaz_isaret_yazmaz_yetisince_kosar()
+    {
+        // Yetişme de bu süreçteki ilk tam müşteri akışını bekler: önce sunucu gerçeği iner (başka bilgisayarın, bu bilgisayar
+        // eski sürümdeyken yaptığı kaldırma dahil; Review Focus 4). Beklerken hiçbir şey uygulanmaz, "bitti" yazılmaz: arka
+        // plan işi sonraki turda yeniden dener.
+        var vkn = TestVkn.NewValid();
+        var tracker = new SyncStatusTracker();
+        using var fx = Build(_ => Page(Form(At, vkn, IgHandle)), tracker);
+        var row = Chat(fx, "instagram", IgHandle);
+
+        (await fx.Svc.BackfillInvoiceBlocksOnceAsync()).Should().Be(0);
+
+        fx.Http.Requests.Should().BeEmpty("önce sunucu gerçeği iner");
+        fx.Cursors.Get(MarkerName, Lisans).Should().BeNull("beklerken işaret yazılmaz");
+        fx.Repo.GetById(row)!.Invoice.Should().BeNull();
+
+        tracker.MarkPullSucceeded(DateTimeOffset.UtcNow, Lisans);
+        (await fx.Svc.BackfillInvoiceBlocksOnceAsync()).Should().Be(1);
+
+        fx.Repo.GetById(row)!.Invoice.Should().Be(BlockOf(vkn));
+        Seq(fx).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Oynatma_surerken_eski_formun_blogu_doldurma_kipinde_yazilir_damga_yazilmaz()
+    {
+        // Taze bilgisayarın ilk tam oynatması sürerken (oynatma işareti ve form imleci yok) oynatmanın başlangıcından önce
+        // gönderilmiş formun bloğu doldurma kipinde: yalnız boş ve damgasız bloğa, damga yazılmaz (U14). Kip sabit değil,
+        // oynatmanın durumundan: oynatma bittiyse damgalı (Eski_surumun_gectigi_formun_blogu_kimlik_satirlarina_yazilir_...).
+        var vkn = TestVkn.NewValid();
+        var tracker = new SyncStatusTracker();
+        tracker.MarkPullSucceeded(DateTimeOffset.UtcNow, Lisans);
+        using var fx = Build(_ => Page(Form(At, vkn, IgHandle)), tracker, replayDone: false);
+        var row = Chat(fx, "instagram", IgHandle);
+
+        (await fx.Svc.BackfillInvoiceBlocksOnceAsync()).Should().Be(1);
+
+        fx.Cursors.Get(ReplayMarkerName, Lisans)!.Seq.Should().Be(1, "ön koşul: oynatma sürüyor, form oynatmanın başlangıcından önce");
+        var c = fx.Repo.GetById(row)!;
+        c.Invoice.Should().Be(BlockOf(vkn), "boş ve damgasız blok doldurulur");
+        c.InvoiceChangedAt.Should().BeNull("doldurma kipi damga yazmaz");
+        Seq(fx).Should().Be(1);
     }
 }

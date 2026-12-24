@@ -37,9 +37,10 @@ public enum CustomerPullOutcome
 /// duyarlı eşliyor ve Shopper'ın geçici beyanını sıradan müşteri olarak indiriyordu. Geçici
 /// satır yerelde hiç açılmaz; eski ingest'in açtığı miras satırı dönüştürülür (kural 7, U9).
 ///
-/// <para><b>Tur:</b> lisans başına bir kez fatura bloğu için akışın geri sarması (plan 2026-12-23 Görev 9), yerel bakım
-/// (kalmış kilit satırı — U15; süreç başına bir kez kimlik anahtarı onarımı — U6 — ve hedefi yerelde çözülen takılı bekleyen
-/// yönlendirmelerin uygulanması — göç 055, W8D madde 31), gönderim, sonra akış. İmleç
+/// <para><b>Tur:</b> yerel bakım (kalmış kilit satırı — U15; süreç başına bir kez kimlik anahtarı onarımı — U6 — ve hedefi
+/// yerelde çözülen takılı bekleyen yönlendirmelerin uygulanması — göç 055, W8D madde 31), gönderim, sonra akış; lisans başına
+/// bir kez fatura bloğu için akışın geri sarması akışın ilk sayfasında (<see cref="CompleteInvoiceRewind"/>, plan 2026-12-23
+/// Görev 9). İmleç
 /// SyncCursor(<see cref="CursorName"/>, LicenseKey).Seq = sunucunun rowversion'ı; öğe uygulandıkça
 /// ilerler, sayfa başına kaydedilir, BOŞ sayfaya kadar döner (dolu olmayan sayfa son sayılmaz —
 /// S11) — en fazla <see cref="MaxPagesPerRound"/> sayfa, kalanı sonraki tur. Durma (U5) ve meşgul
@@ -92,7 +93,7 @@ public sealed class CustomerChangesPullService
     private const int PageSize = 500;
 
     /// <summary>Fatura bloğu için akışın bir kerelik geri sarmasının işareti (lisans başına; Seq 1 = yapıldı;
-    /// <see cref="RewindFeedForInvoiceOnce"/>). Kalıcı ad: değişirse her bilgisayar akışı bir kez daha baştan okurdu.</summary>
+    /// <see cref="CompleteInvoiceRewind"/>). Kalıcı ad: değişirse her bilgisayar akışı bir kez daha baştan okurdu.</summary>
     private const string InvoiceRewindMarkerName = "customer-changes-invoice-rewind";
     private const long InvoiceRewindDone = 1;
 
@@ -266,7 +267,6 @@ public sealed class CustomerChangesPullService
         }
 
         OnLicenseSeen(licenseKey);
-        RewindFeedForInvoiceOnce(licenseKey);
         // Gönderimden ÖNCE: kalmış bir kilit satırında gönderimin taşımaları da (SyncApplyScope
         // ikinci kilit satırına çarpar) düşerdi.
         RunLocalMaintenance(licenseKey);
@@ -345,6 +345,8 @@ public sealed class CustomerChangesPullService
         try
         {
             var failing = _sync.GetFeedFailureIds();
+            // Fatura bloğu için bir kerelik geri sarma bekliyorsa ilk sayfa KAYITLI imleçle istenir (CompleteInvoiceRewind).
+            var invoiceRewindPending = InvoiceRewindPending(licenseKey);
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
@@ -362,6 +364,16 @@ public sealed class CustomerChangesPullService
                     await _push.RewindAsync(licenseKey, ct).ConfigureAwait(false);
                     after = 0;
                     _cursors.Upsert(CursorName, licenseKey, seq: 0);
+                }
+
+                if (invoiceRewindPending)
+                {
+                    invoiceRewindPending = false;
+                    if (CompleteInvoiceRewind(licenseKey, after))
+                    {
+                        after = 0;
+                        continue;                             // akış baştan: bu sayfa uygulanmaz (o turda bir fazla istek)
+                    }
                 }
 
                 if (page.Items.Count == 0) break;
@@ -622,27 +634,47 @@ public sealed class CustomerChangesPullService
         }
     }
 
+    /// <summary>Bu lisansın fatura bloğu için akış geri sarması bekliyor mu (<see cref="CompleteInvoiceRewind"/>).</summary>
+    private bool InvoiceRewindPending(string licenseKey)
+        => (_cursors.Get(InvoiceRewindMarkerName, licenseKey)?.Seq ?? 0) < InvoiceRewindDone;
+
     /// <summary>
     /// Fatura bloğu için akışın bir kerelik geri sarması (spec 2026-12-23 §8 tek seferlik yetişme; plan Görev 9). Bu
-    /// özellikten önceki sürüm akıştaki fatura bloğunu bilmeden geçti ve imleci ötesine taşıdı. Bu lisansın işareti
-    /// (<see cref="InvoiceRewindMarkerName"/>) yoksa ve akış imleci varsa imleç baştan alınır: akış bir kez baştan okunur,
-    /// önceki sürümün geçtiği bloklar iner. Yeniden uygulama damga kurallarıyla zararsızdır (CursorReset gibi). Taze kurulumda
-    /// (akış imleci yok) geri sarılacak bir şey yoktur, yalnız işaret yazılır. <see cref="RequestFullResyncAsync"/>'ten farkı:
-    /// gönderim imleci (<see cref="WpfCustomerProjectionSyncService.CursorName"/>), akış hata kayıtları, form imleci ve
-    /// oynatma işareti (U14) değişmez; yerel satırlar yeniden gönderilmez. Önce imleç, sonra işaret: arada kesilen tur sonraki
-    /// turda bir kez daha geri sarar (zararsız). Günlükte kişi verisi yok.
+    /// özellikten önceki sürüm akıştaki fatura bloğunu bilmeden geçti ve imleci ötesine taşıdı: bu lisansın işareti
+    /// (<see cref="InvoiceRewindMarkerName"/>) yazılı değilse akış bir kez baştan okunur, önceki sürümün geçtiği bloklar iner.
+    /// Yeniden uygulama damga kurallarıyla zararsızdır.
+    /// <para>Akış geçişinin içinde, turun ilk sayfasından sonra (F3 incelemesi T9 K1): sayfa KAYITLI imleçle istendi, sunucu
+    /// yedekten döndüyse sıfırlamasını (<c>CursorReset</c>) bu turda da gördü; o zaman var olan yol koştu (akış ve gönderim
+    /// baştan, <paramref name="after"/> 0) ve burada yalnız işaret yazılır. Sıfırlama gelmediyse imleç 0 kaydedilir, işaret
+    /// yazılır ve akış 0'dan istenir (bedeli o turda bir fazla istek). İmleç zaten 0'sa ya da yoksa (taze kurulum; 055 aynı
+    /// sürümde geri sardı; önceki tur imleçle işaret arasında kesildi) yazım ve bilgi satırı yok, yalnız işaret (T9 S4/K4).</para>
+    /// <para><see cref="RequestFullResyncAsync"/>'ten farkı: gönderim imleci (<see cref="WpfCustomerProjectionSyncService.CursorName"/>),
+    /// akış hata kayıtları, form imleci ve oynatma işareti (U14) değişmez; sunucu sıfırlamadıkça yerel satırlar yeniden
+    /// gönderilmez. Önce imleç, sonra işaret: arada kesilen tur sonraki turda bir kez daha geri sarar (zararsız). Günlükte kişi
+    /// verisi yok.</para>
+    /// <para>Yerel yazımın hatası turu düşürmez (T9 S2): günlüğe yazılır, tur bu sayfayla (kayıtlı imleçten) sürer; işaret
+    /// yazılmadığı için sonraki tur yeniden dener.</para>
     /// </summary>
-    private void RewindFeedForInvoiceOnce(string licenseKey)
+    /// <param name="after">Turun ilk sayfasının istendiği imleç; sunucu sıfırladıysa 0 (sıfırlama yolu imleci zaten yazdı).</param>
+    /// <returns>true: imleç 0'a alındı, akış baştan istenmeli (bu sayfa uygulanmaz).</returns>
+    private bool CompleteInvoiceRewind(string licenseKey, long after)
     {
-        if ((_cursors.Get(InvoiceRewindMarkerName, licenseKey)?.Seq ?? 0) >= InvoiceRewindDone) return;
-
-        var feed = _cursors.Get(CursorName, licenseKey);
-        if (feed is not null) _cursors.Upsert(CursorName, licenseKey, seq: 0);
-        _cursors.Upsert(InvoiceRewindMarkerName, licenseKey, seq: InvoiceRewindDone);
-        if (feed is not null)
+        var rewind = after > 0;
+        try
+        {
+            if (rewind) _cursors.Upsert(CursorName, licenseKey, seq: 0);
+            _cursors.Upsert(InvoiceRewindMarkerName, licenseKey, seq: InvoiceRewindDone);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning(ex,
+                "Fatura bloğu için akış geri sarması yazılamadı; tur kayıtlı imleçten sürer, sonraki turda yeniden denenir");
+            return false;
+        }
+        if (rewind)
             _log.LogInformation(
-                "Müşteri akışı fatura bloğu için bir kez baştan alınıyor (imleç {After} → 0); gönderim imleci değişmez",
-                feed.Seq);
+                "Müşteri akışı fatura bloğu için bir kez baştan alınıyor (imleç {After} → 0); gönderim imleci değişmez", after);
+        return rewind;
     }
 
     /// <summary>U6 (süreç başına bir kez), U15 (her tur) ve takılı bekleyen yönlendirmeler (süreç başına bir kez, U15'ten sonra:

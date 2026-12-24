@@ -521,10 +521,23 @@ public sealed class CustomerSyncRepositoryTests : IDisposable
         var provisional = NewId();
         Legacy(provisional, "ayse", displayName: "Ayşe Y", phone: TestPhone.NewE164(), address: "Adres", notes: "kapıda");
         var real = Local("Ayse_Gercek");
+        // Miras satırında formdan yazılmış damgalı tam fatura bloğu: Shopper beyanı değildir, dönüşüm onu bütün taşır.
+        var block = SeparateAddressBlock();
+        WriteInvoice(provisional, block, T1);
+        var invoice = InvoiceColumns(provisional);
+        invoice.Should().Be(new InvoiceColumnsRow
+        {
+            InvoiceTitle = block.Title, InvoiceTaxNumber = block.TaxNumber, InvoiceTaxOffice = block.TaxOffice,
+            InvoiceEInvoiceDeclared = 1, InvoiceAddressSameAsShipping = 0,
+            InvoiceCity = block.City, InvoiceDistrict = block.District, InvoiceAddress = block.Address, InvoiceChangedAt = T1,
+        }, "ön koşul: miras satırında damgalı tam blok");
 
         _sync.ApplyProvisional(provisional, claims: null, Now).Should().Be(FeedApplyResult.Converted);
 
-        var c = _customers.GetById(IdOf("ayse"))!;
+        var converted = IdOf("ayse");
+        converted.Should().NotBe(provisional, "ön koşul: miras satırı yeni yerel Id'ye dönüştü");
+        InvoiceColumns(converted).Should().Be(invoice, "fatura bloğu dönüşümde dokuz kolonuyla birebir taşınır");
+        var c = _customers.GetById(converted)!;
         c.DisplayName.Should().BeNull();
         c.Phone.Should().BeNull();
         c.Address.Should().BeNull("beyan sunucuda boşaltıldı, bilinmez → beyan olabilen damgasız birimlerin hepsi düşer");
@@ -1138,7 +1151,7 @@ public sealed class CustomerSyncRepositoryTests : IDisposable
         var block = SeparateAddressBlock();
         WriteInvoice(canonical, block, T1);
         var copy = Local("ayse");
-        WriteInvoice(copy, SeparateAddressBlock("Deneme Ticaret A.Ş."), T2);
+        WriteInvoice(copy, SeparateAddressBlock("Örnek Tekstil 2 Ltd. Şti."), T2);
         // Kopya KVKK ile silinmiş: blok değerleri boşaldı, damgası (T2, asılınkinden yeni) kaldı (akıştan inen silme
         // kilit altında yazar; damga tetikleyicisi susar).
         Guarded(@"UPDATE Customer SET InvoiceTitle = NULL, InvoiceTaxNumber = NULL, InvoiceTaxOffice = NULL,
@@ -1153,6 +1166,30 @@ public sealed class CustomerSyncRepositoryTests : IDisposable
         var c = _customers.GetById(canonical)!;
         c.Invoice.Should().Be(block, "silinmiş kaynaktaki damgalı boş blok bilinçli kaldırma değildir (S15)");
         c.InvoiceChangedAt.Should().Be(T1);
+    }
+
+    [Fact]
+    public void Mezar_tasli_kimlige_akistan_inen_satirin_fatura_blogu_bosalir()
+    {
+        // Kimliği KVKK ile silinmiş satır akıştan dolu blokla iner: mezar taşı boşaltması (ScrubIfTombstonedSql) bloğun sekiz
+        // değerini de boşaltır, damgası öbür birimlerin damgaları gibi kalır. Bloğu yalnız bu sürümün boşaltma atamaları
+        // boşaltabilsin: göç 056'nın geri dönüş savunması (Customer_purge_invoice_au) PurgedAt yazılınca bloğu kendisi boşaltırdı.
+        using (var conn = _db.Open())
+            conn.Execute("DROP TRIGGER Customer_purge_invoice_au");
+        _customers.RecordPurge("tiktok", "silinen", purgedAtUnix: 5000);
+        var id = NewId();
+
+        _sync.ApplyServerCustomer(Server(id, "silinen", new CustomerSyncState
+        {
+            InvoiceTitle = "Örnek Tekstil Ltd. Şti.", InvoiceTaxNumber = TestVkn.NewValid(), InvoiceTaxOffice = "Kadıköy",
+            InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
+            InvoiceCity = "İzmir", InvoiceDistrict = "Bornova", InvoiceAddress = "Fatura Cd. 1", InvoiceChangedAt = T1,
+        }), NothingPushed, Now).Should().Be(FeedApplyResult.Inserted);
+
+        Stamp(id, "PurgedAt").Should().Be(5000, "ön koşul: satır mezar taşıyla silinmiş olarak açıldı");
+        InvoiceColumns(id).Should().Be(new InvoiceColumnsRow { InvoiceChangedAt = T1 },
+            "silinen kişiye fatura bilgisi inmez: sekiz değer boş, damga kalır");
+        GuardRows().Should().Be(0);
     }
 
     // ── bakım: kimlik anahtarı, zehirli akış öğesi, miras ödeme işi ────

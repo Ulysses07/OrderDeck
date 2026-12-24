@@ -20,7 +20,7 @@ namespace OrderDeck.Tests.Storage;
 public sealed class CustomerIntakeInvoiceTests : IDisposable
 {
     private const string Title = "Örnek Tekstil Ltd. Şti.";
-    private const string OtherTitle = "Deneme Ticaret A.Ş.";
+    private const string OtherTitle = "Örnek Tekstil 2 Ltd. Şti.";
     private const string FullName = "Örnek Müşteri";
 
     /// <summary>Formun iki kimliği: Instagram ve TikTok. İkinci yazımın kimlik anahtarı birincininkinden farklı.</summary>
@@ -112,6 +112,13 @@ public sealed class CustomerIntakeInvoiceTests : IDisposable
     {
         using var c = _db.Open();
         return c.ExecuteScalar<int>("SELECT COUNT(*) FROM SyncApplyGuard");
+    }
+
+    /// <summary>Göç 056'nın geri dönüş KVKK savunmasını (<c>Customer_purge_invoice_au</c>) bu test veritabanında kaldırır.</summary>
+    private void DropPurgeInvoiceTrigger()
+    {
+        using var c = _db.Open();
+        c.Execute("DROP TRIGGER Customer_purge_invoice_au");
     }
 
     /// <summary>"Şirket faturasını kaldır"ın bıraktığı hâl: sekiz parça boş, açık damga (damgalı boş blok).</summary>
@@ -306,6 +313,10 @@ public sealed class CustomerIntakeInvoiceTests : IDisposable
     [InlineData("ApplyPurgedCanonical")]
     public void KVKK_bosaltmasi_fatura_blogunu_bosaltir(string path)
     {
+        // Bloğu yalnız bu sürümün boşaltma atamaları (ScrubAssignments) boşaltabilsin: göç 056'nın geri dönüş savunması
+        // (Customer_purge_invoice_au) PurgedAt yazılınca bloğu kendisi boşaltır, listeden düşen bir fatura atamasını
+        // örterdi. Tetikleyicinin kendi sınaması önceki sürümün SQL'iyle (CustomerInvoiceBlockMigrationRollbackTests).
+        DropPurgeInvoiceTrigger();
         string id;
         if (path == "ApplyPurgedCanonical")
         {

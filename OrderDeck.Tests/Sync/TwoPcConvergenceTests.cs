@@ -204,6 +204,18 @@ public sealed class TwoPcConvergenceTests
                     new { removedAtMs, platform, key = CustomerIdentity.KeyOrNull(username) });
         }
 
+        /// <summary>"Şirket faturasını kaldır"ın üretim yolu: kartın çağırdığı depo yöntemi
+        /// (<see cref="CustomerRepository.TryClearInvoiceForPerson"/>), beklenen küme kartın okumasıyla (kişinin silinmemiş
+        /// üyelerinin Id ve blok damgası, <see cref="CustomerRepository.GetPaymentPersonForCard"/>). Dönen: yazıldı mı.</summary>
+        public bool ClearInvoiceForPerson(string platform, string username, long nowMs)
+        {
+            var id = RowOf(platform, username).Id;
+            var (person, members) = Customers.GetPaymentPersonForCard(id);
+            var purged = person.Members.Where(m => m.Purged).Select(m => m.Id).ToHashSet(StringComparer.Ordinal);
+            var expected = members.Where(m => !purged.Contains(m.Id)).Select(m => (m.Id, m.InvoiceChangedAt)).ToList();
+            return Customers.TryClearInvoiceForPerson(id, expected, nowMs);
+        }
+
         /// <summary>Kimliğin yerel satırı (bloğu ve damgasıyla).</summary>
         public Customer RowOf(string platform, string username) => Customers.FindByPlatformAndUsername(platform, username)!;
 
@@ -785,7 +797,8 @@ public sealed class TwoPcConvergenceTests
     }
 
     /// <summary>
-    /// Review Focus 4: kaldırılan şirket faturası geri gelmez. A, Kurumsal formu işler ve bloğu kaldırır; geç işleyen B
+    /// Review Focus 4: kaldırılan şirket faturası geri gelmez. A, Kurumsal formu işler ve bloğu kartın kaldırma yoluyla
+    /// (<see cref="Pc.ClearInvoiceForPerson"/>) kaldırır; geç işleyen B
     /// aynı (kaldırmadan önce gönderilmiş) formu A'nın kaldırmasını çekmeden önce ya da çektikten sonra uygular. Turlardan
     /// sonra iki bilgisayarda da kişinin bloğu yok (kartın kuralı, <see cref="InvoiceBlockRule.PickForPerson"/>);
     /// kaldırmadan sonra gönderilmiş yeni Kurumsal form bloğu iki bilgisayara da getirir.
@@ -808,7 +821,7 @@ public sealed class TwoPcConvergenceTests
 
         a.FormWithInvoice(oldForm, oldAt, oldBlock, identity);
         await a.TourAsync();
-        a.RemoveInvoice(removedAt, identity);
+        a.ClearInvoiceForPerson("tiktok", "ornek_kisi", removedAt).Should().BeTrue("ön koşul: kart kişinin bloğunu kaldırdı");
         await a.TourAsync();
 
         if (order == "kaldirmayi_cekmeden_once")
@@ -832,7 +845,7 @@ public sealed class TwoPcConvergenceTests
         }
         server.CanonicalOf("tiktok", "ornek_kisi")!.InvoiceTaxNumber.Should().BeNull("eski form sunucuda da kaldırmayı yenmez");
 
-        var newBlock = SeparateAddressBlock("Deneme Ticaret A.Ş.") with
+        var newBlock = SeparateAddressBlock("Örnek Tekstil 2 Ltd. Şti.") with
         {
             AddressSameAsShipping = true, City = null, District = null, Address = null,
         };
@@ -868,8 +881,8 @@ public sealed class TwoPcConvergenceTests
         var newerAt = now.AddMinutes(-20).ToUnixTimeMilliseconds();
         var otherAt = now.AddMinutes(-10).ToUnixTimeMilliseconds();
         var older = SeparateAddressBlock();
-        var newer = SeparateAddressBlock("Deneme Ticaret A.Ş.");
-        var other = SeparateAddressBlock("Başka Tekstil Ltd. Şti.");
+        var newer = SeparateAddressBlock("Örnek Tekstil 2 Ltd. Şti.");
+        var other = SeparateAddressBlock("Örnek Tekstil 3 Ltd. Şti.");
         a.FormWithInvoice(Guid.NewGuid(), olderAt, older, ("tiktok", "ornek_kisi"));
         await a.TourAsync();
         await b.TourAsync();                                   // B'de eski blok

@@ -215,13 +215,23 @@ public static class PeriodReportBuilder
     /// dışarıda bırakılır — isimsiz satır şablona yüklenemez, yüklemeyi tümden hataya düşürür; eksik şirket bilgisi de
     /// ne eksik şirket faturasına ne varsayılan TCKN'li bireysel faturaya düşer. <paramref name="invoices"/>
     /// <see cref="Build"/>'dekiyle aynı. Sıralama şablondaki gibi tarih/saat artan.
+    /// <para>Bloklu kişinin gün grubunda kargo adresi ya da e-posta yoksa fatura kişinin bütün dönem satırlarından yapılan
+    /// seçimi alır (Detay'ınki, <see cref="ContactOf"/>); bloğu yazan formun satırınınkine ancak hiçbir dönem satırı değer
+    /// taşımıyorsa düşülür (o seçimin kendi yedeği). Gün başına yedek, aynı dışa aktarmada aynı şirkete iki ayrı fatura
+    /// adresi çıkarırdı (F3 incelemesi T11 N1). Bloğu olmayan kişide gün grubu bugünkü gibi.</para>
     /// </summary>
     public static IReadOnlyList<PeriodInvoiceRow> BuildInvoices(
         IEnumerable<PeriodAccountRow> rows, IReadOnlyDictionary<string, PersonInvoice>? invoices = null)
     {
-        return rows
+        var list = rows.ToList();
+        var periodContacts = list
+            .GroupBy(r => PersonKeyOf(r.CustomerId, r.GroupId), StringComparer.Ordinal)
+            .Select(g => (Person: g, Invoice: InvoiceOf(invoices, g.Key)))
+            .Where(p => p.Invoice is not null)
+            .ToDictionary(p => p.Person.Key, p => ContactOf(p.Person, p.Invoice), StringComparer.Ordinal);
+        return list
             .GroupBy(r => (Person: PersonKeyOf(r.CustomerId, r.GroupId), r.Day))
-            .Select(g => BuildInvoice(g, InvoiceOf(invoices, g.Key.Person)))
+            .Select(g => BuildInvoice(g, InvoiceOf(invoices, g.Key.Person), periodContacts.GetValueOrDefault(g.Key.Person)))
             .Where(inv => inv is not null)
             .Select(inv => inv!)
             .OrderBy(inv => inv.IssuedAt)
@@ -271,6 +281,22 @@ public static class PeriodReportBuilder
     private static PersonInvoice? InvoiceOf(IReadOnlyDictionary<string, PersonInvoice>? invoices, string personKey)
         => invoices is not null && invoices.TryGetValue(personKey, out var invoice) ? invoice : null;
 
+    /// <summary>Kişinin dönemdeki kargo adresi ve e-postası (<see cref="ContactOf"/>).</summary>
+    private sealed record Contact(string? Address, string? City, string? District, string? Email);
+
+    /// <summary>Kişinin dönemdeki kargo adresi ve e-postası, Detay'ın kuralıyla (<see cref="BuildPerson"/>'daki gibi
+    /// <see cref="ShippingAddressOf"/> ve <see cref="EmailOf"/>, kişinin bütün dönem satırlarından).</summary>
+    private static Contact ContactOf(IEnumerable<PeriodAccountRow> rows, PersonInvoice? invoice)
+    {
+        var pick = PickerFor(rows);
+        var (address, city, district) = ShippingAddressOf(rows, pick, invoice);
+        return new Contact(address, city, district, EmailOf(pick, invoice));
+    }
+
+    /// <summary>Satır kargo adresinin üç parçasından (sokak, il, ilçe) en az birini taşıyor mu.</summary>
+    private static bool HasShippingAddress(PeriodAccountRow r)
+        => Clean(r.Address) is not null || Clean(r.City) is not null || Clean(r.District) is not null;
+
     /// <summary>Boş ya da yalnız boşluk → null; değilse kırpılmış değer.</summary>
     private static string? Clean(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
@@ -299,7 +325,7 @@ public static class PeriodReportBuilder
 
         var latest = rows
             .OrderByDescending(r => r.LastSeenAt)
-            .FirstOrDefault(r => Clean(r.Address) is not null || Clean(r.City) is not null || Clean(r.District) is not null);
+            .FirstOrDefault(HasShippingAddress);
         return latest is null
             ? (invoice.OwnerAddress, invoice.OwnerCity, invoice.OwnerDistrict)
             : (Clean(latest.Address), Clean(latest.City), Clean(latest.District));
@@ -359,8 +385,9 @@ public static class PeriodReportBuilder
         return CustomerIdentity.HandleOf(latest.Platform, latest.Username, latest.DisplayName, latest.FullName);
     }
 
+    /// <param name="periodContact">Bloklu kişinin dönem seçimi (<see cref="ContactOf"/>); bloğu olmayan kişide null.</param>
     private static PeriodInvoiceRow? BuildInvoice(
-        IGrouping<(string Person, string Day), PeriodAccountRow> g, PersonInvoice? invoice)
+        IGrouping<(string Person, string Day), PeriodAccountRow> g, PersonInvoice? invoice, Contact? periodContact)
     {
         var pick = PickerFor(g);
         var fullName = FullNameOf(pick, invoice);
@@ -369,7 +396,10 @@ public static class PeriodReportBuilder
         // Fatura saati: o gün basılan son etiketin anı — satış o an tamamlanmış
         // sayılır. Yerel saate çevrilir, şablon yerel tarih/saat bekliyor.
         var lastPrinted = g.Max(r => r.LastPrintedAt);
-        var shipping = ShippingAddressOf(g, pick, invoice);
+        // Bloklu kişide gün grubunda adres ya da e-posta yoksa kişinin dönem seçimi (T11 N1; bkz. BuildInvoices).
+        var shipping = periodContact is not null && !g.Any(HasShippingAddress)
+            ? (periodContact.Address, periodContact.City, periodContact.District)
+            : ShippingAddressOf(g, pick, invoice);
 
         return new PeriodInvoiceRow(
             PersonKey:   g.Key.Person,
@@ -382,7 +412,7 @@ public static class PeriodReportBuilder
             Address:     shipping.Address,
             City:        shipping.City,
             District:    shipping.District,
-            Email:       EmailOf(pick, invoice),
+            Email:       pick(r => r.Email) ?? periodContact?.Email,
             Invoice:     invoice?.Block);
     }
 }
