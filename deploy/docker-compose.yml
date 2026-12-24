@@ -270,16 +270,20 @@ services:
       # yönlendirmeyi kaybeder: yanlış yazılmış satır (T) orada öksüz kalır,
       # gerçek hesabın (R) KVKK silmesi ona ulaşmaz, aynı yazımlı başka bir
       # kayıt inerse T ona karışabilir. Açmadan önce her lisansta:
-      # (1) Admin → lisans → Aktivasyonlar'da ("Tümünü gör + yönet" sayfası;
-      # Sürüm sütunu yalnız orada) Durum'u Aktif olan her cihazın Sürüm'ü
-      # 0.9.16 ya da üstü (sürüm her lisans doğrulamasında güncellenir).
+      # (1) Admin → Müşteriler → müşteri → lisansın "Detay"ı → Aktivasyonlar
+      # bölümünde "Tümünü gör + yönet" (Sürüm ve Durum sütunları o sayfada):
+      # Durum'u Aktif olan her cihazın Sürüm'ü 0.9.16 ya da üstü (sürüm her
+      # lisans doğrulamasında güncellenir).
       # (2) `sales-sync off-broadcast status --license <id>` son 14 günde
-      # görülmüş ve bilgisayarı iptal edilmemiş kopyaları sürümleriyle listeler
-      # (satırdaki hüküm OffBroadcast:MinClientVersion'a göredir; `sürüm=`
-      # değerine bak), iptal edilenleri yalnız sayar; listede 0.9.16'dan eski
-      # kopya yok. `sales-sync status` bütün kopyaları basar ama iptal edilmiş
-      # bilgisayarı ayırmaz, bu karar için tek başına yetmez. Şüphe kalırsa
-      # anahtar açılmaz. Geri dönüşte false güvenlidir.
+      # görülmüş ve bilgisayarı iptal edilmemiş kopyaları sürümleriyle
+      # listeler, iptal edilenleri yalnız sayar; listede 0.9.16'dan eski kopya
+      # yok (satırlardaki "güncel"/"ESKİ" hükmü, "eski, boş ya da bozuk sürümlü"
+      # sayısı ve "Açılış koşulları tutuyor." / "Açılış koşulu tutmuyor: …"
+      # satırı OffBroadcast:MinClientVersion'a göredir, bu kararı VERMEZ: her
+      # kopyanın `sürüm=` değerine bak; `sürüm=boş` ya da ayrıştırılamayan
+      # sürüm eski sayılır). `sales-sync status` bütün kopyaları basar ama
+      # iptal edilmiş bilgisayarı ayırmaz, bu karar için tek başına yetmez.
+      # Şüphe kalırsa anahtar açılmaz. Geri dönüşte false güvenlidir.
       CustomerUsernameFix__Enabled: "${CustomerUsernameFix__Enabled:-false}"
       # Şirket adına fatura (spec 2026-12-23 §7, §11): kapatma anahtarı.
       # Açıkken kayıt formu "Fatura türü: Bireysel | Kurumsal" bölümünü çizer

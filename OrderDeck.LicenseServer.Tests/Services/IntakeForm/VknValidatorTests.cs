@@ -16,8 +16,8 @@ public class VknValidatorTests
 {
     // TestVkn'in üretimi doğrulayıcıyla tutarlı kalmalı: başka testler (form, senkron,
     // Dönem Raporu) üretilen değerin GEÇERLİ olduğunu varsayıyor. Algoritmanın kendisi
-    // depo dışında doğrulandı; iki dalı ve ağırlıkları aşağıda elle hesaplanmış kontrol
-    // haneleriyle bağlı.
+    // depo dışında doğrulandı; iki dalı ve ağırlıkların bir kısım hataları aşağıda elle
+    // hesaplanmış kontrol haneleriyle yakalanıyor.
     [Fact]
     public void Uretilen_gecerli_VKN_kabul_edilir()
     {
@@ -78,7 +78,8 @@ public class VknValidatorTests
     // (toplam 0, kontrol hanesi 0). Kontrol haneleri elle hesaplandı. İki desen kaymayı
     // (t'deki "+ 9 − i") ve modülü bağlar: TestVkn ile doğrulayıcının ortak bir hatası
     // (ör. "t ≠ 0" koşulunun düşmesi) iki deseni birlikte tutturamaz. Ağırlığa bakmazlar
-    // (x her ağırlıkta 9 ya da 0); ağırlıkları aşağıdaki iki vektör birlikte bağlar.
+    // (x her ağırlıkta 9 ya da 0). Ağırlık hatalarının yalnız bir kısmını aşağıdaki iki
+    // vektör yakalar; hangilerini yakaladıkları ve neyi göremedikleri orada.
     [Fact]
     public void Kontrol_hanesinin_t_sifir_ve_dokuz_dallari()
     {
@@ -95,10 +96,12 @@ public class VknValidatorTests
 
     // İlk dokuz hane sıfır: t = 9, 8, …, 1; x = t·2^(9−i) mod 9 = 9, 5, 5, 6, 7, 1, 6, 8, 2
     // (ilki "x = 9" dalı); toplam 49, kontrol hanesi (10 − 9) mod 10 = 1, elle hesaplandı.
-    // Küresel ağırlık hatalarını bağlar: TestVkn ile doğrulayıcıya birlikte konan 2^(8−i)
-    // toplamı 47'ye (hane 3), 2^(i+1) 55'e (hane 5) kaydırır; yukarıdaki iki desen bunları
-    // göremez. 0. konumu göremez: orada t = 9 ve 9·w her ağırlıkta 9'a bölünür, x hep 9
-    // ("x = 9" dalı); o konumu aşağıdaki t = 1 vektörü bağlar.
+    // 2^(8−i) ve 2^(i+1) gibi küresel ağırlık hatalarını yakalar: TestVkn ile doğrulayıcıya
+    // birlikte konan 2^(8−i) toplamı 47'ye (hane 3), 2^(i+1) 55'e (hane 5) kaydırır;
+    // yukarıdaki iki desen bunları göremez. Ağırlıkların her yeniden sıralamasını yakalamaz
+    // (aşağıdaki örnek). 0. konumu göremez: orada t = 9 ve 9·w her ağırlıkta 9'a bölünür, x
+    // hep 9 ("x = 9" dalı); o konumdaki tek başına bir ağırlık hatasını aşağıdaki t = 1
+    // vektörü yakalar.
     [Fact]
     public void Kontrol_hanesinin_agirliklari_sifir_vektoruyle_bagli()
     {
@@ -111,11 +114,13 @@ public class VknValidatorTests
 
     // İlk dokuz hane 2, 3, 4, 5, 6, 7, 8, 9, 0 (i. hane (i + 2) mod 10): her konumda t = 1,
     // x yalnız ağırlıktır: x = 2^(9−i) mod 9 = 8, 4, 2, 1, 5, 7, 8, 4, 2; toplam 41, kontrol
-    // hanesi (10 − 1) mod 10 = 9, elle hesaplandı. Her konumun ağırlığını tek tek, mod 9
-    // bağlar, 0. konum dahil: bir konumun ağırlığı mod 9 kayarsa x orada 1–9 arasında başka
-    // bir değer alır, toplamın son hanesi ve kontrol hanesi de değişir. Sırayı göremez
-    // (toplam ağırlıkların sırasından bağımsız: 2^(i+1) aynı 41'i verir); onu yukarıdaki sıfır
-    // vektörü bağlar. İki vektör birbirini tamamlar.
+    // hanesi (10 − 1) mod 10 = 9, elle hesaplandı. Tek bir konumdaki ağırlık hatasını (mod 9)
+    // yakalar, 0. konum dahil: o konumun ağırlığı mod 9 kayarsa x orada 1–9 arasında başka bir
+    // değer alır, toplam en çok 8 kayar, son hanesi ve kontrol hanesi de değişir. Sırayı
+    // göremez (toplam ağırlıkların sırasından bağımsız: 2^(i+1) aynı 41'i verir). Ağırlıkların
+    // keyfi bir yeniden sıralamasını iki vektör birlikte de bağlamaz: ör. 5–8. konumlarda
+    // 16, 8, 4, 2 yerine 4, 2, 8, 16 sıfır vektörünün toplamını 49'dan 59'a çıkarır, kontrol
+    // hanesi yine 1; buradaki toplam sıradan bağımsız, yine 41.
     [Fact]
     public void Kontrol_hanesinin_her_konumdaki_agirligi_t_bir_vektoruyle_bagli()
     {

@@ -1126,30 +1126,32 @@ public sealed class CustomerChangesPullServiceTests
         fx.Log.Entries.Count(e => e.Message.Contains("Yerel bakım")).Should().Be(1);
     }
 
-    [Fact]
-    public async Task Yerel_bakimda_uygulanamayan_hedef_geri_alinir_atlanir_obur_hedef_tasinir_gunlukte_sayi_ve_yigin_izi()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Yerel_bakimda_uygulanamayan_hedef_geri_alinir_atlanir_obur_hedef_tasinir_gunlukte_sayi_ve_yigin_izi(bool badFirst)
     {
         // Bütün dal düzeltmesi W9D madde 21 (W8D inceleme K3): yerel bakımın hedefleri tek tek uygulanır (hedef başına SAVEPOINT). Bir
         // hedefin uygulaması fırlatırsa — burada silinmiş hedefin kopyasının etiketine ait belirsiz gönderim kaydı bozuk JSON, ayar
         // açıkken metin boşaltması onu okur — yalnız o hedef geri alınır ve atlanır, öbürü taşınır. Günlükte atlanan hedef sayısı ve
-        // serinin ilk hatasının yığın izi; Id yok.
+        // serinin ilk hatasının yığın izi; Id yok. W10D madde 9 (W9D inceleme K3): hedefler Id'lerinin ordinal sırasıyla uygulanır,
+        // iki sıra da koşar. İyi hedef önce gelince geri alma, onun bırakılmış (RELEASE) yazımlarını bozmamalı.
+        var (first, second) = OrdinalPair();
+        var (goodTarget, badTarget) = badFirst ? (second, first) : (first, second);
         using var fx = Build(after => Page(after));
         SetScrubOrderText(fx, true);
         var repo = new CustomerSyncRepository(fx.Db);
         var goodCopy = LocalRow(fx, "ornekhesap");
-        var goodTarget = Guid.NewGuid();
         repo.ApplyFeedRedirect(goodCopy, goodTarget.ToString("N"), long.MaxValue, 1_791_000_000)
             .Should().Be(FeedApplyResult.Ignored, "ön koşul: R1 yerelde yok, T1 bekler");
         LocalRow(fx, "ornek_hesap", goodTarget);                 // eski sürüm R1'i bekleyen satırı uygulamadan açtı
         var badCopy = LocalRow(fx, "ornekhesap2");
-        var badTarget = Guid.NewGuid();
         repo.ApplyFeedRedirect(badCopy, badTarget.ToString("N"), long.MaxValue, 1_791_000_000)
             .Should().Be(FeedApplyResult.Ignored, "ön koşul: R2 yerelde yok, T2 bekler");
         LocalRow(fx, "ornek_hesap2", badTarget);
         fx.Customers.RecordPurge("tiktok", "ornek_hesap2", 1_790_000_000);   // R2 yerelde silinmiş, karar T2'ye ulaşmadı
         var label = SoldLabel(fx, badCopy, "ornekhesap2", remote: true);
-        using (var conn = fx.Db.Open())
-            conn.Execute("INSERT INTO Settings (Key, Value) VALUES ('push-attempt:' || @label, '{bozuk')", new { label });
+        BrokenAttempt(fx, label);
         await fx.Push.SyncOnceAsync(CancellationToken.None);     // iki kopya da gönderilmiş
 
         (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
@@ -1201,6 +1203,76 @@ public sealed class CustomerChangesPullServiceTests
         failures[1].Exception.Should().BeNull("aynı seride yığın izi yinelenmez");
         fx.Log.Entries.Should().ContainSingle(e => e.Message.Contains("Yerel bakım"))
             .Which.Message.Should().Contain("1 bekleyen kopya");
+    }
+
+    [Fact]
+    public async Task Yerel_bakimin_atlama_uyarisi_hata_turunu_yazar_yigin_izi_adim_hatasindan_ayri_seride_bir_kez()
+    {
+        // Bütün dal düzeltmesi W10D madde 8 (W9D inceleme K2): hedef atlama uyarısı her zaman hata türünü yazar (SQLite hatasında kodu
+        // da). Atlama serisinin bayrağı, adımın bütünüyle düştüğü hata serisininkinden ayrıdır; iki seride de yığın izi serinin ilk
+        // uyarısında bir kez. Turlar: (1) adım düşer; (2) bir hedef bozuk belirsiz gönderim kaydı yüzünden atlanır, öbürünün kaynağı
+        // ödeme akışında olduğu için tutulur; (3) tutulan hedefin yeniden denemesinde adım düşer; (4) kira bitti, tutulan hedef de bozuk
+        // kayıt yüzünden atlanır. Günlükte Id yok.
+        var busy = new CustomerBusySet();
+        using var fx = Build(after => Page(after), busy: busy);
+        SetScrubOrderText(fx, true);
+        var repo = new CustomerSyncRepository(fx.Db);
+        var badCopy = LocalRow(fx, "ornekhesap2");
+        var badTarget = Guid.NewGuid();
+        repo.ApplyFeedRedirect(badCopy, badTarget.ToString("N"), long.MaxValue, 1_791_000_000)
+            .Should().Be(FeedApplyResult.Ignored, "ön koşul: R2 yerelde yok, T2 bekler");
+        LocalRow(fx, "ornek_hesap2", badTarget);
+        fx.Customers.RecordPurge("tiktok", "ornek_hesap2", 1_790_000_000);   // R2 yerelde silinmiş, karar T2'ye ulaşmadı
+        BrokenAttempt(fx, SoldLabel(fx, badCopy, "ornekhesap2", remote: true));
+        var heldCopy = LocalRow(fx, "ornekhesap3");
+        var heldTarget = Guid.NewGuid();
+        repo.ApplyFeedRedirect(heldCopy, heldTarget.ToString("N"), long.MaxValue, 1_791_000_000)
+            .Should().Be(FeedApplyResult.Ignored, "ön koşul: R3 yerelde yok, T3 bekler");
+        LocalRow(fx, "ornek_hesap3", heldTarget);
+        fx.Customers.RecordPurge("tiktok", "ornek_hesap3", 1_790_000_000, out _, out _, customerId: heldTarget.ToString("N"));
+        fx.Count("SELECT COUNT(*) FROM Customer WHERE Id = @heldCopy AND PurgedAt IS NOT NULL", new { heldCopy })
+            .Should().Be(1, "ön koşul: R3'ün kararı bekleyen T3'ü de boşalttı");
+        BrokenAttempt(fx, SoldLabel(fx, heldCopy, "ornekhesap3", remote: true));
+        var lease = await busy.EnterAsync(heldCopy);
+
+        FailOpen(fx.Faults, 3, new InvalidOperationException("enjekte bakım hatası"));
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);      // (1)
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);      // (2)
+        FailOpen(fx.Faults, 2, new InvalidOperationException("enjekte bakım hatası"));
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);      // (3)
+        lease.Dispose();
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);      // (4)
+
+        (Exists(fx, badCopy), Exists(fx, heldCopy)).Should().Be((true, true), "ön koşul: iki hedef de geri alındı ve atlandı");
+        var failures = fx.Log.Entries.Where(e => e.Message.Contains("yerel bakımı")).ToList();
+        failures.Should().HaveCount(2, "adım (1) ve (3) turlarında bütünüyle düştü");
+        failures.Should().OnlyContain(e => e.Exception != null,
+            "araya giren atlama adım hatası serisini sürdürmez: (3) yeni bir seridir, yığın izi yazılır");
+        var skips = fx.Log.Entries.Where(e => e.Message.Contains("hedefin bekleyen kopyaları uygulanamadı")).ToList();
+        skips.Should().HaveCount(2, "(2) ve (4) turlarında birer hedef atlandı");
+        skips.Should().OnlyContain(e => e.Level == LogLevel.Warning);
+        skips[0].Exception.Should().BeOfType<SqliteException>("adım hatası serisi atlama serisinin ilk yığın izini bastırmaz");
+        skips[1].Exception.Should().BeNull("atlama serisinde yığın izi bir kez");
+        skips.Should().OnlyContain(e => e.Message.Contains("(ilk hata: SqliteException, SQLite 1)"),
+            "atlama uyarısı yığın izi olsun olmasın hata türünü ve SQLite kodunu (bozuk JSON: SQLITE_ERROR) yazar");
+        skips.Should().OnlyContain(e => !e.Message.Contains(badCopy) && !e.Message.Contains(badTarget.ToString("N"))
+                && !e.Message.Contains(heldCopy) && !e.Message.Contains(heldTarget.ToString("N")),
+            "günlük yalnız sayı ve hata türü taşır");
+    }
+
+    /// <summary>Etiketin bozuk JSON'lu belirsiz gönderim kaydı: ayar açıkken silinmiş asıl kaydın kopyasının metin boşaltması onu okur
+    /// ve fırlatır (o hedefin uygulaması düşer).</summary>
+    private static void BrokenAttempt(Fixture fx, string labelId)
+    {
+        using var conn = fx.Db.Open();
+        conn.Execute("INSERT INTO Settings (Key, Value) VALUES ('push-attempt:' || @labelId, '{bozuk')", new { labelId });
+    }
+
+    /// <summary>İki yeni Guid, <c>"N"</c> biçimlerinin ordinal sırasıyla: yerel bakımın hedefleri bu sırayla uygulanır.</summary>
+    private static (Guid First, Guid Second) OrdinalPair()
+    {
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        return string.CompareOrdinal(a.ToString("N"), b.ToString("N")) < 0 ? (a, b) : (b, a);
     }
 
     [Fact]

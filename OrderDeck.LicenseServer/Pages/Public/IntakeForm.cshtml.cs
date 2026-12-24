@@ -787,9 +787,6 @@ public class IntakeFormModel : PageModel
         .Where(p => p.Name.StartsWith("Invoice", StringComparison.Ordinal))
         .ToArray();
 
-    /// <summary>Fatura girdilerinin adları (<c>Input.</c> öneksiz): <see cref="ResetInvoiceInput"/>'un sıfırladıkları.</summary>
-    public static IReadOnlyList<string> InvoiceInputNames { get; } = InvoiceProperties.Select(p => p.Name).ToArray();
-
     /// <summary>
     /// Bireysel sayılan gönderimde (tür alanı yok, boş, tanınmayan değer,
     /// "personal" ya da anahtar kapalı) her fatura girdisini yeni bir
