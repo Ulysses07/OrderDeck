@@ -18,7 +18,7 @@ public sealed class BankOptions
     // Saklama tablosu (KVKK K-6, Ö-14, not karar 5; süreler öneri, avukat onaylamalı) — BankDataRetentionJob. Hareketin
     // süreleri İŞLEM tarihinden işler; IBAN durumu (IbanStateRetentionMonths) son havaleden, karar olayı
     // (DecisionEventRetentionMonths) yazılışından. Değiştirirsen ya da süre eklersen gizlilik politikasının Bölüm 5'ini (iki
-    // kopya) de değiştir: bu iki süre (S4) henüz metinde yok.
+    // kopya) de değiştir.
 
     /// <summary>Ham kayıt (beyaz listeli, <see cref="BankRawJsonRedactor"/>): 30 gün.</summary>
     public int RawJsonRetentionDays { get; set; } = 30;

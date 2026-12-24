@@ -28,7 +28,8 @@ export default function PrivacyEn() {
         <strong>Note:</strong> This English text is a convenience translation. The Turkish version at{' '}
         <a href="/gizlilik-politikasi/">orderdeckapp.com/gizlilik-politikasi</a>, effective {TURKISH_EFFECTIVE_DATE},
         prevails. It currently contains sections not yet reflected here, including Section 1.4 on the processing of
-        broadcasters&apos; bank account transactions, and the related retention periods and rights.
+        broadcasters&apos; bank account transactions, Section 1.5 on where the server is hosted and on transfers of
+        personal data abroad, and the related retention periods and rights.
       </p>
       <p>
         This Privacy Policy describes how the <strong>{BRAND}</strong> Windows desktop
@@ -219,22 +220,22 @@ export default function PrivacyEn() {
       </ul>
 
       <h2>6. User rights</h2>
-      <p>Under GDPR and Türkiye's KVKK you have the right to:</p>
-      <ul>
-        <li>Access your data</li>
-        <li>Request correction</li>
-        <li>Request deletion (full account closure)</li>
-        <li>Object to processing</li>
-        <li>Data portability</li>
-      </ul>
       <p>
-        To exercise any of these rights, write to{' '}
-        <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>. We respond within 30 days.
+        You may exercise your rights under Article 11 of Türkiye&apos;s Personal Data Protection Law No. 6698 (KVKK);
+        for example, you may learn whether your personal data is processed, request information about it, and request
+        its correction or deletion (including full account closure).
+      </p>
+      <p>
+        You may submit a request in writing to the postal address above, to our registered electronic mail (KEP)
+        address, with a secure electronic signature or mobile signature, or by email to{' '}
+        <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> from an email address that you have previously given
+        us and that is registered in our system. We conclude requests within 30 days at the latest and reply in
+        writing or by email.
       </p>
 
       <h2>7. Data security</h2>
       <p>
-        Transit is encrypted with TLS 1.2+. Backups are encrypted with AES-256-GCM. JWT
+        Transit is encrypted with TLS 1.2+. Backups are stored encrypted with AES-256. JWT
         tokens are signed with a secure secret. That said, no method of internet
         transmission is 100% secure; you are also responsible for keeping your password
         confidential.
