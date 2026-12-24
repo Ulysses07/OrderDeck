@@ -227,10 +227,17 @@ OrderReturns__MinClientVersion=
 # sürümdeki bilgisayar, hedefi yerelde olmayan yönlendirmeyi kaybeder: yanlış
 # yazılmış satır (T) orada öksüz kalır, gerçek hesabın (R) KVKK silmesi ona
 # ulaşmaz, aynı yazımlı başka bir kayıt inerse T ona karışabilir. Açmadan önce
-# her lisansın replika sürümlerini `sales-sync status --license <id>` ile
-# denetle (etkinleştirmesi iptal edilmiş bilgisayar sayılmaz). Geri dönüşte
-# false güvenlidir. Açmak ya da geri dönüşte kapatmak için `true`/`false` yaz ve
-# `docker compose up -d license-server`.
+# her lisansta: (1) Admin → lisans → Aktivasyonlar'da ("Tümünü gör + yönet"
+# sayfası; Sürüm sütunu yalnız orada) Durum'u Aktif olan her cihazın Sürüm'ü
+# 0.9.16 ya da üstü (sürüm her lisans doğrulamasında güncellenir).
+# (2) `sales-sync off-broadcast status --license <id>` son 14 günde görülmüş ve
+# bilgisayarı iptal edilmemiş kopyaları sürümleriyle listeler (satırdaki hüküm
+# OffBroadcast:MinClientVersion'a göredir; `sürüm=` değerine bak), iptal
+# edilenleri yalnız sayar; listede 0.9.16'dan eski kopya yok.
+# `sales-sync status` bütün kopyaları basar ama iptal edilmiş bilgisayarı
+# ayırmaz, bu karar için tek başına yetmez. Şüphe kalırsa anahtar açılmaz.
+# Geri dönüşte false güvenlidir. Açmak ya da geri dönüşte kapatmak için
+# `true`/`false` yaz ve `docker compose up -d license-server`.
 CustomerUsernameFix__Enabled=
 
 # Ortak bakiye (spec 2026-10-11 §7.2). docker-compose.yml'de listeli.

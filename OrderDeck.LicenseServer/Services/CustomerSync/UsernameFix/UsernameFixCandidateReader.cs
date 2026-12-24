@@ -18,8 +18,8 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 /// <para><b>Terim</b> kırpılır, baştaki <c>@</c> atılır. Boşsa yalnız T'nin aynı platformdaki grup üyeleri (T asıl ve
 /// grupluysa); aranabilir karakteri (<see cref="IsSearchable"/>) <see cref="MinQueryLength"/>'ten azsa boş liste. Aranabilir
 /// karakter şunlardır: izin listesindeki aralıkların (<see cref="SearchableRanges"/>) harf ve rakamları, <c>_</c> ve
-/// <c>.</c>; hepsi harmanda ağırlıklıdır (ilişkisel test denetler). Ağırlıklı olup listede olmayanlar sayılmaz: ör. Vietnamca
-/// harfler (Latin Genişletilmiş Ek, U+1E00–U+1EF9), İbrani, Ermeni, Gürcü ve CJK harfleri.
+/// <c>.</c>; hepsi harmanda ağırlıklıdır (ilişkisel test denetler). Ağırlıklı olup listede olmayanlar sayılmaz: ör. Latin
+/// Genişletilmiş Ek harfleri (U+1E00–U+1E9A, U+1EA0–U+1EF9; Vietnamca harfler dahil), İbrani, Ermeni, Gürcü ve CJK harfleri.
 /// Eşleşme kullanıcı adı, görünen ad ya da ad soyadın terimi düz metin olarak içermesidir
 /// (<see cref="string.Contains(string)"/>; SQL'de jokerler harf olarak aranır, harf büyüklüğü kolonun harmanına göre
 /// önemsizdir); Türkçe büyük <c>İ</c> için kimlik anahtarı terimin anahtarını
@@ -121,9 +121,10 @@ public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixS
     /// <c>_</c>, <c>.</c>) sayılır. Hepsi kullanıcı adı, görünen ad ve ad soyad kolonlarının harmanında (veritabanının
     /// varsayılanı <c>SQL_Latin1_General_CP1_CI_AS</c>; bu kolonlara harman verilmez) ağırlık taşır ve her sayılan karakter
     /// gerçek SQL Server'da denetlenir (<c>UsernameFixCandidateRelationalTests</c>). Liste, harmanın ağırlık verdiği harflerin
-    /// yalnız bir alt kümesidir: ağırlıklı olup listede olmayanlar sayılmaz (ör. Vietnamca harfler U+1E00–U+1EF9, İbrani,
-    /// Ermeni, Gürcü ve CJK harfleri) ve yalnız onlardan oluşan terim boş liste alır. Bu bloklarda da sonradan eklenmiş
-    /// harflerin ağırlığı yoktur (ör. U+01F6, U+0218, U+040D, U+04D8); aralıklar onları dışarıda bırakır.
+    /// yalnız bir alt kümesidir: ağırlıklı olup listede olmayanlar sayılmaz (ör. Latin Genişletilmiş Ek harfleri
+    /// (U+1E00–U+1E9A, U+1EA0–U+1EF9; Vietnamca harfler dahil), İbrani, Ermeni, Gürcü ve CJK harfleri) ve yalnız onlardan
+    /// oluşan terim boş liste alır. Bu bloklarda da sonradan eklenmiş harflerin ağırlığı yoktur (ör. U+01F6, U+0218, U+040D,
+    /// U+04D8); aralıklar onları dışarıda bırakır.
     /// </summary>
     private static readonly (int First, int Last)[] SearchableRanges =
     [

@@ -67,8 +67,8 @@ public sealed class PanelUsernameFixController : ControllerBase
     /// projeksiyonu yok. T kopya ya da silinmişse 404 değil, boş listedir. Hiçbir şey yazmaz.
     /// </summary>
     /// <param name="wrongId">T: kartın hesabı ya da gruplu kartta "Bağlı hesaplar"da seçilen hesap.</param>
-    /// <param name="q">Aranan metin: kırpılır, baştaki <c>@</c> atılır; boşsa grup üyeleri, iki aranabilir karakteri (harf,
-    /// rakam, <c>_</c>, <c>.</c>) yoksa boş liste.</param>
+    /// <param name="q">Aranan metin: kırpılır, baştaki <c>@</c> atılır; boşsa grup üyeleri, iki aranabilir karakteri (izin
+    /// listesindeki harf ve rakamlar, <c>_</c>, <c>.</c>; <see cref="UsernameFixCandidateReader"/>) yoksa boş liste.</param>
     /// <param name="ct">İptal.</param>
     [HttpGet("{wrongId}/username-fix/candidates")]
     [PanelAccess(PanelSection.Customers)]
