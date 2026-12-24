@@ -51,6 +51,10 @@ export default function PrivacyTr() {
         <li>Lisans anahtarı, makine kimliği (parmak izi)</li>
         <li>Ödeme tutarı, lisans ve güncelleme paketi durumu</li>
         <li>IP adresi ve giriş zamanı (güvenlik kayıtları için, 90 gün içinde silinir)</li>
+        <li>
+          Yayıncının, kayıt formunda ve müşteri uygulamasında gösterilen veri sorumlusu bilgileri (ad ya da unvan, posta
+          adresi, KVKK başvuru e-postası, varsa KEP adresi) ve bunların önceki sürümleri
+        </li>
       </ul>
       <p>
         Lisans bedeline ilişkin fatura ve ödeme kayıtları, vergi ve ticaret mevzuatının öngördüğü süre boyunca muhasebe
@@ -71,15 +75,16 @@ export default function PrivacyTr() {
         <li><strong>{BRAND} sunucularına gönderilmez</strong>, üçüncü kişilerle paylaşılmaz</li>
       </ul>
       <p>
-        <strong>İstisnalar:</strong> yayıncının <strong>siparişe/etikete dönüştürdüğü</strong> yorumlar ve çekilişe
-        katılan izleyiciler. Sipariş kaydına dönüşen yorumun metni, yayıncının işini yürütebilmesi (sipariş, kargo,
-        itiraz takibi) için sipariş kaydının bir parçası olarak saklanır. Yorumu yazan ya da çekilişe katılan izleyici
-        için bir müşteri kaydı da açılır: platformu, kullanıcı adı ya da kimliği (YouTube'da kanal kimliği), görünen adı
-        ve varsa profil resminin adresi. Çekilişe katılanın yorumu saklanmaz; katılımı (katılma zamanı ve kazanıp
-        kazanmadığı) yayıncının bilgisayarında kaydedilir. Sipariş ve müşteri kayıtları yayıncının bilgisayarında
-        tutulur ve {BRAND} sunucusuna da aktarılır (Bölüm 1.6); profil resminin adresi sunucudaki müşteri kopyasına
-        girmez. Ham chat akışının kendisi hiçbir zaman toplu olarak sunucuya gönderilmez. Ayrıntı
-        için <a href="/veri-silme">Veri Silme</a> sayfasına bakın.
+        <strong>İstisnalar:</strong> yayıncının <strong>siparişe/etikete dönüştürdüğü</strong> yorumlar, çekilişe
+        katılan izleyiciler ve yayıncının sohbetten kara listeye aldığı izleyiciler. Sipariş kaydına dönüşen yorumun
+        metni, yayıncının işini yürütebilmesi (sipariş, kargo, itiraz takibi) için sipariş kaydının bir parçası olarak
+        saklanır. Yorumu yazan, çekilişe katılan ya da kara listeye alınan izleyici için bir müşteri kaydı da açılır.
+        Kayıtta platformu, kullanıcı adı ya da kimliği (YouTube'da kanal kimliği), varsa görünen adı ve profil resminin
+        adresi bulunur. Kara listeye alınanın kaydına yayıncının yazdığı kara liste nedeni de girer. Çekilişe katılanın
+        yorumu saklanmaz; katılımı (katılma zamanı ve kazanıp kazanmadığı) yayıncının bilgisayarında kaydedilir. Sipariş
+        ve müşteri kayıtları yayıncının bilgisayarında tutulur ve {BRAND} sunucusuna da aktarılır (Bölüm 1.6); profil
+        resminin adresi sunucudaki müşteri kopyasına girmez. Ham chat akışının kendisi hiçbir zaman toplu olarak
+        sunucuya gönderilmez. Ayrıntı için <a href="/veri-silme">Veri Silme</a> sayfasına bakın.
       </p>
       <p>
         Instagram'da yorumuna &quot;!kayıt&quot; yazan izleyiciye, yayıncının kayıt formunun bağlantısını özel mesajla
@@ -97,16 +102,21 @@ export default function PrivacyTr() {
       <ul>
         <li>Platform kullanıcı adları (Instagram, YouTube, Facebook, TikTok — alıcının bildirdiği)</li>
         <li>
-          Alıcı formdaki opsiyonel &quot;Google ile bağla&quot; veya &quot;Facebook ile bağla&quot; butonunu kullanırsa:
-          kendi hesabının doğrulanmış kimliği. YouTube'da kanal adı, kullanıcı adı (handle) ve kanal kimliği alınır;
-          kayda kullanıcı adı ve kanal kimliği girer, kanal adı yalnızca formda gösterilir. Facebook'ta kimlik ve
-          görünen ad alınır; kayda yalnızca görünen ad girer. Ayrıntılar: YouTube için Bölüm 2.2, Facebook için
-          Bölüm 1.5
+          Alıcı formdaki opsiyonel &quot;YouTube ile bağlan&quot; (Google hesabıyla giriş) ya da
+          &quot;Facebook ile devam et&quot; butonunu kullanırsa: kendi hesabının doğrulanmış kimliği. YouTube'da kanalın
+          temel bilgileri gelir; bunlardan kanal adı, kullanıcı adı (handle) ve kanal kimliği kullanılır, gerisi
+          (örneğin kanal açıklaması ve profil resminin adresi) hemen atılır. Kayda kullanıcı adı ve kanal kimliği girer,
+          kanal adı yalnızca formda gösterilir. Facebook'ta kimlik ve görünen ad gelir; kayda yalnızca görünen ad girer.
+          Ayrıntılar: YouTube için Bölüm 2.2, Facebook için Bölüm 1.5
         </li>
         <li>Ad soyad, e-posta, telefon (WhatsApp) numarası ve kargo adresi</li>
         <li>Fatura için opsiyonel T.C. Kimlik Numarası (yalnızca alıcı girmek isterse)</li>
         <li>WhatsApp ve/veya SMS ile bilgilendirme mesajı almaya dair açık rıza (onay kutuları)</li>
-        <li>Formu gönderdiği andaki IP adresi ve tarayıcı bilgisi (güvenlik ve denetim için; 90 gün sonra silinir)</li>
+        <li>
+          Formu gönderdiği andaki IP adresi ve tarayıcı bilgisi (güvenlik ve denetim için; form kaydındaki kopyası 90
+          gün sonra silinir). Alıcı SMS izni verdiyse bu bilgiler, telefon numarası ve izin zamanıyla birlikte iznin
+          ispatı olarak SMS izin kayıtlarında da saklanır (Bölüm 5)
+        </li>
       </ul>
       <p>Bu veriler iki ayrı amaçla işlenir:</p>
       <ul>
@@ -338,8 +348,10 @@ export default function PrivacyTr() {
           dosyalar ürün fotoğrafları, yayın paylaşımlarının fotoğraf ve videoları ve müşterilerin yüklediği
           dekontlardır. Saklama süreleri Bölüm 5'te yazar. Yedekler ve dosyalar Cloudflare'in Doğu Avrupa (EEUR)
           bölgesinde saklanır. Cloudflare'in veri işleme eki, verilerin ABD dahil Avrupa dışında da işlenebileceğini
-          öngörür. Yayıncı paneli ve müşteri uygulaması bu dosyaları doğrudan Cloudflare R2'den açar; panel fotoğrafları
-          da doğrudan oraya yükler. Masaüstü uygulaması da katalogdaki ürünlerin kapak fotoğraflarını imzalı bir adresle
+          öngörür. Yayıncı paneli ürün fotoğraflarını ve yayın paylaşımlarını, müşteri uygulaması yayın paylaşımlarını
+          doğrudan Cloudflare R2'den açar. Panel ürün fotoğraflarını ve yayın paylaşımlarının dosyalarını da doğrudan
+          oraya yükler. Dekontları sunucu, müşteri uygulamasından alıp kaydeder; dekontlar yalnızca saklanır, hiçbir
+          uygulamada açılmaz. Masaüstü uygulaması da katalogdaki ürünlerin kapak fotoğraflarını imzalı bir adresle
           doğrudan Cloudflare R2'den indirir. Bu sırada kullanıcının IP adresi Cloudflare'e gider; panelde ve müşteri
           uygulamasında tarayıcı bilgisi de gider. Amaç verilerin yedeklenmesi ve dosyaların saklanmasıdır.
         </li>
@@ -360,7 +372,7 @@ export default function PrivacyTr() {
         </li>
         <li>
           YouTube Data API (YouTube LLC, ABD): kayıt formunda yazılan YouTube kullanıcı adı, kanalın doğrulanması için
-          sunucumuz tarafından YouTube'a sorulur; &quot;Google ile bağla&quot; akışı Bölüm 2.2'de anlatılır. Kanal
+          sunucumuz tarafından YouTube'a sorulur; &quot;YouTube ile bağlan&quot; akışı Bölüm 2.2'de anlatılır. Kanal
           bulunursa kanalın profil resmi alıcının tarayıcısına doğrudan Google'ın sunucusundan yüklenir. Bu sırada
           alıcının IP adresi ve tarayıcı bilgisi Google'a gider. Amaç alıcının doğru kanalı seçtiğini görmesidir.
         </li>
@@ -368,7 +380,7 @@ export default function PrivacyTr() {
           Instagram ve Facebook Graph API (Meta Platforms Ireland Limited, İrlanda, ve Meta Platforms, Inc., ABD).
           Yayıncı masaüstü uygulamasını Instagram ya da Facebook hesabına bağladığında, Meta'nın verdiği tek kullanımlık
           yetki kodu sunucumuz üzerinden Meta'ya gönderilir. Karşılığında alınan erişim anahtarı yayıncının
-          bilgisayarına iletilir; sunucu bu anahtarı saklamaz. Kayıt formunda alıcı &quot;Facebook ile bağla&quot;
+          bilgisayarına iletilir; sunucu bu anahtarı saklamaz. Kayıt formunda alıcı &quot;Facebook ile devam et&quot;
           butonunu kullanırsa, alıcının yetki kodu da sunucumuzdan Meta'ya gönderilir. Meta'dan alıcının Facebook
           kimliği ve görünen adı alınır; yalnızca ad kayda girer, erişim anahtarı hemen atılır. Veriler Meta'nın veri
           merkezlerinde, ABD dahil yurt dışında işlenir. Amaç hesabın bağlanması ve alıcının adının doğrulanmasıdır.
@@ -380,7 +392,10 @@ export default function PrivacyTr() {
         Yayıncının masaüstü uygulamasındaki müşteri kayıtlarının bir kopyası {BRAND} sunucusunda da tutulur. Amaç,
         kayıtların yayıncının bütün bilgisayarlarında ve yayıncı panelinde aynı olmasıdır (eşitleme). Kopya, müşteri
         uygulaması hesabının yayıncıdaki kayda bağlanmasında ve havale eşleştirmesinde (Bölüm 1.4) de kullanılır.
-        Kayıtlar örneğin siparişe dönüşen bir yorumdan, çekilişten, kayıt formundan ya da müşteri uygulamasından açılır.
+        Yayıncı SMS (Netgsm) hesabını bağladığında ve panelden istediğinde, kopyadaki telefon numaralarının SMS izin
+        durumu Netgsm aracılığıyla İleti Yönetim Sistemi'nde (İYS) sorgulanır. İYS'de izni görünen numaralar SMS izin
+        kayıtlarına eklenir (Bölüm 5). Kayıtlar örneğin şu yollarla açılır: siparişe dönüşen bir yorum, çekiliş,
+        sohbetten kara listeye alma, kayıt formu ya da müşteri uygulaması.
       </p>
       <p>Kopyada şunlar bulunur:</p>
       <ul>
@@ -427,10 +442,10 @@ export default function PrivacyTr() {
       <ul>
         <li>Kullanıcının kendi makinesinde işlenir</li>
         <li>
-          Bölüm 1.2'deki istisna dışında {BRAND} sunucularına aktarılmaz. Siparişe dönüştürülen yorumların metni ile
-          yorumu yazanın ya da çekilişe katılan izleyicinin kanal kimliği ve görünen adı, sipariş ve müşteri
-          kayıtlarıyla birlikte sunucuya aktarılır (Bölüm 1.6). Masaüstü uygulamasının sunucuya yüklediği şifreli
-          yedekler de bu kayıtları içerir (Bölüm 5)
+          Bölüm 1.2'deki istisnalar dışında {BRAND} sunucularına aktarılmaz. Siparişe dönüştürülen yorumların metni ile
+          yorumu yazanın, çekilişe katılanın ya da kara listeye alınan izleyicinin kanal kimliği ve görünen adı, sipariş
+          ve müşteri kayıtlarıyla birlikte sunucuya aktarılır (Bölüm 1.6). Masaüstü uygulamasının sunucuya yüklediği
+          şifreli yedekler de bu kayıtları içerir (Bölüm 5)
         </li>
         <li>
           Sunucudaki bu bilgileri yayıncı ve yetkili çalışanları görür; {BRAND} yöneticisi de havale eşleştirme
@@ -448,19 +463,19 @@ export default function PrivacyTr() {
         adresinden izni iptal edebilir.
       </p>
 
-      <h3>2.2. Kayıt formunda &quot;Google ile bağla&quot; (alıcının kendi kanalı)</h3>
+      <h3>2.2. Kayıt formunda &quot;YouTube ile bağlan&quot; (alıcının kendi kanalı)</h3>
       <p>
-        Alıcı kayıt formunda (Bölüm 1.3) alıcı, YouTube kullanıcı adını elle yazmak
-        yerine dilerse &quot;Google ile bağla&quot; butonunu kullanabilir. Bu akışta tek
-        bir OAuth kapsamı istenir:
+        Kayıt formunda (Bölüm 1.3) alıcı, YouTube kanalını dilerse &quot;YouTube ile bağlan&quot; butonuyla, Google
+        hesabına giriş yaparak bağlayabilir. Bu akışta tek bir OAuth kapsamı istenir:
       </p>
       <ul>
         <li>
-          <code>https://www.googleapis.com/auth/youtube.readonly</code> — Sunucu tarafında
-          tek bir <code>channels.list(mine=true)</code> çağrısıyla yalnızca alıcının{' '}
-          <strong>kendi</strong> kanalının adı, handle'ı (customUrl) ve kanal kimliği
-          okunur. Abonelikler, oynatma listeleri, videolar, analitik veya başka hiçbir
-          veri okunmaz; hiçbir şey yazılmaz, değiştirilmez veya silinmez.
+          <code>https://www.googleapis.com/auth/youtube.readonly</code> — Sunucu tarafında tek
+          bir <code>channels.list(mine=true)</code> çağrısı yapılır. Yanıttan yalnızca
+          alıcının <strong>kendi</strong> kanalının adı, handle'ı (customUrl) ve kanal kimliği alınır; yanıttaki diğer
+          kanal bilgileri (örneğin açıklama ve profil resminin adresi) kullanılmadan hemen atılır. Abonelikler, oynatma
+          listeleri, videolar, analitik veya başka hiçbir veri okunmaz; hiçbir şey yazılmaz, değiştirilmez veya
+          silinmez.
         </li>
       </ul>
       <p>Bu akışta:</p>
@@ -504,7 +519,12 @@ export default function PrivacyTr() {
       <ul>
         <li>Kullanıcının açtığı canlı yayın sayfasındaki chat mesajlarını okur</li>
         <li>Mesajları yerel WebSocket bağlantısı ile masaüstü uygulamasına iletir</li>
-        <li>Hiçbir veriyi başka bir adrese göndermez</li>
+        <li>Chat mesajlarını başka bir adrese göndermez</li>
+        <li>
+          TikTok sayfasındaki mesajları bulmaya yarayan güncel ayarları yaklaşık 10 dakikada bir {BRAND} sunucusundan
+          indirir. Bu istek chat verisi taşımaz; isteğin IP adresi ve tarayıcı bilgisi sunucu erişim loglarına girer
+          (Bölüm 5)
+        </li>
       </ul>
 
       <h2>4. Çerezler ve site analitiği</h2>
@@ -517,14 +537,16 @@ export default function PrivacyTr() {
       <h2>5. Veri saklama süreleri</h2>
       <ul>
         <li>
-          Hesap verileri (e-posta, lisans): hesap silinene kadar. Lisans bedeline ilişkin fatura ve ödeme kayıtları,
-          vergi ve ticaret mevzuatının öngördüğü süre boyunca muhasebe kayıtlarında saklanır. Bu süreler Vergi Usul
-          Kanunu m. 253'e göre 5 yıl, Türk Ticaret Kanunu m. 82'ye göre 10 yıldır. Hesap silinse de bu kayıtlar silinmez
+          Hesap verileri (e-posta, lisans, veri sorumlusu bilgileri ve önceki sürümleri): hesap silinene kadar. Lisans
+          bedeline ilişkin fatura ve ödeme kayıtları, vergi ve ticaret mevzuatının öngördüğü süre boyunca muhasebe
+          kayıtlarında saklanır. Bu süreler Vergi Usul Kanunu m. 253'e göre 5 yıl, Türk Ticaret Kanunu m. 82'ye göre 10
+          yıldır. Hesap silinse de bu kayıtlar silinmez
         </li>
         <li>
           Kayıt formu ile toplanan alıcı bilgileri (sunucudaki form kaydı): yayıncının hesabı silinene kadar. Formu
-          gönderenin IP adresi ve tarayıcı bilgisi 90 gün sonra silinir. Müşteri uygulamasından gelen silme talebi bu
-          kaydı silmez. Form bilgileri yayıncının müşteri kaydına da işlenir (aşağıdaki satır)
+          gönderenin IP adresi ve tarayıcı bilgisi form kaydından 90 gün sonra silinir; SMS izni verildiyse bu bilgiler
+          SMS izin kayıtlarında daha uzun süre kalır (aşağıda). Müşteri uygulamasından gelen silme talebi bu kaydı
+          silmez. Form bilgileri yayıncının müşteri kaydına da işlenir (aşağıdaki satır)
         </li>
         <li>
           Yayıncının müşteri kayıtlarının sunucudaki kopyası (Bölüm 1.6): yayıncının hesabı silinene kadar. Müşteri
@@ -532,6 +554,15 @@ export default function PrivacyTr() {
           telefon, e-posta, adres, T.C. kimlik numarası ve izinler silinir. Kullanıcı adı, yayıncının notları, kara
           liste bilgisi, grup bilgisi ve alıcı ödemeli işareti kalır. Silme kararı yayıncının bilgisayarlarına da
           iletilir. Birleştirilen kaydın kişisel bilgileri birleştirmede silinir
+        </li>
+        <li>
+          SMS izin kayıtları (kayıt formu ve müşteri uygulaması; İYS): güncel izin kaydı (telefon numarası ve izin
+          durumu) yayıncının SMS hesabı açık kaldıkça saklanır. Yayıncının SMS hesabı kapatılınca ya da yayıncının
+          hesabı silinince (ayrılış) bu kayıt 30 gün sonra silinir. İzin, ret ve İYS bildirimlerinin ispat kayıtları
+          (telefon numarası, zaman, IP adresi, tarayıcı bilgisi ve İYS'nin yanıtı) ayrılışa kadar saklanır ve ayrılıştan
+          3 yıl sonra silinir. Bu süre Ticari İletişim ve Ticari Elektronik İletiler Hakkında Yönetmelik m. 13'ten
+          gelir. Yayıncısı belirlenemeyen ispat kayıtları kendiliğinden silinmez. Müşteri uygulamasından gelen silme
+          talebi bu kayıtları silmez; bağlı her yayıncı için izni geri çeker (ret) ve bunu da aynı bilgilerle kaydeder
         </li>
         <li>
           Sipariş ve ödeme kayıtları (sunucudaki kopya): yayıncının hesabı silinene kadar. Müşteri uygulamasından gelen
@@ -606,16 +637,18 @@ export default function PrivacyTr() {
           yayıncının müşteri, sipariş, ödeme, kargo ve çekiliş kayıtlarını içerir): yeni yedek geldikçe son 5 yedek
           saklanır, daha eskileri silinir. Ayrıca her ayın ilk yedeği 12 ay saklanır; yayıncının en yeni yedeği bu
           süreyle silinmez. Yayıncı yedek yüklemeyi bırakırsa son 5 yedeği hesabı silinene kadar kalır. Cloudflare
-          R2'deki kopya her gece sunucudakiyle eşitlenir; sunucudan silinen yedek bu eşitlemede R2'den de silinir. Çok
-          sayıda yedek birden silinirse (örneğin bir hesap silindiğinde) eşitleme güvenlik için durur; R2'deki silme,
-          yöneticinin elle onayıyla tamamlanır. Yayıncının hesabı silinince bütün yedekleri silinir. Silme talebiyle
-          silinen bilgiler, daha önce alınmış yedeklerde o yedek silinene kadar kalır
+          R2'deki kopya her gece sunucudakiyle eşitlenir; sunucudan silinen yedek bu eşitlemede R2'den de silinir.
+          Sunucudaki yedek sayısı R2'dekinin yarısının altına düşerse (örneğin çok yedeği olan bir hesap silindiğinde)
+          eşitleme güvenlik için durur; R2'deki silme, yöneticinin elle onayıyla tamamlanır. Yayıncının hesabı silinince
+          bütün yedekleri silinir. Silme talebiyle silinen bilgiler, daha önce alınmış yedeklerde o yedek silinene kadar
+          kalır
         </li>
         <li>
           Müşterilerin müşteri uygulamasından yüklediği dekontlar (PDF dosyası; ödeyenin ve ödeme alıcısının adı,
-          IBAN'lar, tutar, tarih ve banka referansı içerebilir): müşterinin silme talebi uygulanana ya da yayıncının hesabı
-          silinene kadar. Dosyalar Cloudflare R2'de saklanır. Dekonttan okunan metnin tamamı, gönderimden 30 gün sonra
-          silinir
+          IBAN'lar, tutar, tarih ve banka referansı içerebilir): müşterinin silme talebi uygulanana ya da yayıncının
+          hesabı silinene kadar. Dosyalar Cloudflare R2'de saklanır. Dekonttan okunan metnin tamamı, gönderimden 30 gün
+          sonra silinir. Gönderimin kaydında IP adresi ve tarayıcı bilgisi 90 gün sonra silinir; kaydın kendisi
+          (gönderim zamanı ve sonucu) yayıncının hesabı silinse de kalır
         </li>
         <li>
           Ürün fotoğrafları (yayıncının panelden yüklediği; Cloudflare R2): yayıncı fotoğrafı ya da ürünü silene kadar.
@@ -648,10 +681,21 @@ export default function PrivacyTr() {
         <a href="https://www.kvkk.gov.tr/Icerik/2036/Ilgili-Kisinin-Haklari" target="_blank" rel="noreferrer">
           KVKK'nın 11. maddesi
         </a>{' '}
-        kapsamındaki haklarınızı kullanabilirsiniz; örneğin kişisel verilerinizin işlenip işlenmediğini öğrenebilir,
-        bunlar hakkında bilgi isteyebilir, düzeltilmelerini ya da silinmelerini (hesabın tamamen kapatılması dahil)
-        isteyebilirsiniz.
+        kapsamında, ilgili veri sorumlusuna başvurarak şu haklarınızı kullanabilirsiniz:
       </p>
+      <ul>
+        <li>Kişisel verilerinizin işlenip işlenmediğini öğrenme</li>
+        <li>İşlenmişse buna ilişkin bilgi isteme</li>
+        <li>İşlenme amacını ve verilerin bu amaca uygun kullanılıp kullanılmadığını öğrenme</li>
+        <li>Verilerinizin yurt içinde ya da yurt dışında aktarıldığı üçüncü kişileri bilme</li>
+        <li>Eksik ya da yanlış işlenmişse düzeltilmesini isteme</li>
+        <li>KVKK m. 7'deki şartlarla silinmesini ya da yok edilmesini isteme (hesabın tamamen kapatılması dahil)</li>
+        <li>Düzeltme ve silme işlemlerinin, verilerin aktarıldığı üçüncü kişilere bildirilmesini isteme</li>
+        <li>
+          Verilerin yalnızca otomatik sistemlerle analiz edilmesi sonucunda aleyhinize bir sonuç çıkmasına itiraz etme
+        </li>
+        <li>Verilerin kanuna aykırı işlenmesi yüzünden zarara uğrarsanız zararın giderilmesini isteme</li>
+      </ul>
       <p>
         Başvurunuzu yazılı olarak Gazi Mah. Yeşilırmak Cad. No:172/A Kepez/ANTALYA adresine iletebilirsiniz. Başvurunuzu
         emarglobal@hs01.kep.tr kayıtlı elektronik posta (KEP) adresimize ya da güvenli elektronik imza veya mobil imza

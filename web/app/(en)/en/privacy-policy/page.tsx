@@ -56,6 +56,10 @@ export default function PrivacyEn() {
         <li>License key, machine fingerprint</li>
         <li>Payment amount, license and update-pack status</li>
         <li>IP address and login timestamp (for security logs, deleted within 90 days)</li>
+        <li>
+          The broadcaster&apos;s data controller details shown on the registration form and in the customer app (name or
+          trade name, postal address, email address for KVKK requests, KEP address if any) and their earlier versions
+        </li>
       </ul>
       <p>
         Invoice and payment records for the license fee are kept in accounting records for the period required by tax
@@ -76,16 +80,18 @@ export default function PrivacyEn() {
         <li><strong>Never sent to {BRAND} servers</strong> and never shared with third parties</li>
       </ul>
       <p>
-        <strong>Exceptions:</strong> comments the broadcaster <strong>converts into an order/label</strong>, and viewers
-        who join a giveaway. The text of a comment converted into an order is kept as part of the order record, so the
-        broadcaster can run their business (orders, shipping, dispute tracking). A customer record is also created for
-        the viewer who wrote the comment or joined the giveaway: their platform, username or ID (on YouTube, the channel
-        ID), display name and, if available, the address of their profile picture. The comment of a viewer who joins a
-        giveaway is not kept; their participation (when they joined and whether they won) is recorded on the
-        broadcaster&apos;s computer. Order and customer records are kept on the broadcaster&apos;s computer and are also
-        transferred to the {BRAND} server (Section 1.6); the address of the profile picture is not included in the
-        customer copy on the server. The raw chat stream itself is never sent to our servers in bulk. See
-        the <a href="/en/data-deletion">Data Deletion</a> page for details.
+        <strong>Exceptions:</strong> comments the broadcaster <strong>converts into an order/label</strong>, viewers who
+        join a giveaway, and viewers the broadcaster blacklists from the chat. The text of a comment converted into an
+        order is kept as part of the order record, so the broadcaster can run their business (orders, shipping, dispute
+        tracking). A customer record is also created for the viewer who wrote the comment, joined the giveaway or was
+        blacklisted. The record contains their platform, username or ID (on YouTube, the channel ID) and, if available,
+        their display name and the address of their profile picture. The record of a blacklisted viewer also contains
+        the blacklist reason written by the broadcaster. The comment of a viewer who joins a giveaway is not kept; their
+        participation (when they joined and whether they won) is recorded on the broadcaster&apos;s computer. Order and
+        customer records are kept on the broadcaster&apos;s computer and are also transferred to the {BRAND} server
+        (Section 1.6); the address of the profile picture is not included in the customer copy on the server. The raw
+        chat stream itself is never sent to our servers in bulk. See the <a href="/en/data-deletion">Data
+        Deletion</a> page for details.
       </p>
       <p>
         On Instagram there is also a feature that sends the broadcaster&apos;s registration form link by private message
@@ -103,18 +109,22 @@ export default function PrivacyEn() {
       <ul>
         <li>Platform usernames (Instagram, YouTube, Facebook, TikTok — as declared by the buyer)</li>
         <li>
-          If the buyer chooses the optional &quot;Sign in with Google&quot; or &quot;Sign in with Facebook&quot; button
-          on the form: the verified identity of their own account. For YouTube, the channel title, username (handle) and
-          channel ID are received; the username and channel ID are recorded, and the channel title is only shown on the
-          form. For Facebook, the ID and display name are received; only the display name is recorded. Details:
-          Section 2.2 for YouTube and Section 1.5 for Facebook
+          If the buyer chooses the optional &quot;YouTube ile bağlan&quot; (&quot;Connect with YouTube&quot;, signing in
+          with a Google account) or &quot;Facebook ile devam et&quot; (&quot;Continue with Facebook&quot;) button on the
+          form: the verified identity of their own account. For YouTube, the channel&apos;s basic information is
+          received. Of this, the channel title, username (handle) and channel ID are used; the rest (for example, the
+          channel description and the address of the profile picture) is discarded immediately. The username and channel
+          ID are recorded, and the channel title is only shown on the form. For Facebook, the ID and display name are
+          received; only the display name is recorded. Details: Section 2.2 for YouTube and Section 1.5 for Facebook
         </li>
         <li>Full name, email, phone (WhatsApp) number, and shipping address</li>
         <li>Optional Turkish national ID (T.C. Kimlik No) for invoicing (only if the buyer chooses to provide it)</li>
         <li>Explicit consent to receive informational messages via WhatsApp and/or SMS (checkboxes)</li>
         <li>
-          The IP address and browser information at the time the form is submitted (for security and audit; deleted
-          after 90 days)
+          The IP address and browser information at the time the form is submitted (for security and audit; the copy in
+          the form record is deleted after 90 days). If the buyer gave SMS consent, this information is also kept in the
+          SMS consent records, together with the phone number and the time of consent, as proof of the consent (Section
+          5)
         </li>
       </ul>
       <p>This data is processed for two separate purposes:</p>
@@ -366,11 +376,13 @@ export default function PrivacyEn() {
           The uploaded files are product photos, the photos and videos of live-stream posts, and receipts uploaded by
           customers. Retention periods are given in Section 5. The backups and files are stored in Cloudflare&apos;s
           Eastern Europe (EEUR) region. Cloudflare&apos;s data processing addendum provides that data may also be
-          processed outside Europe, including in the USA. The broadcaster panel and the customer app open these files
-          directly from Cloudflare R2; the panel also uploads photos directly there. The desktop application also
-          downloads the cover photos of catalog products directly from Cloudflare R2 through a signed address. In doing
-          so, the user&apos;s IP address goes to Cloudflare; in the panel and the customer app, browser information goes
-          there too. The purpose is backing up data and storing files.
+          processed outside Europe, including in the USA. The broadcaster panel opens product photos and live-stream
+          posts, and the customer app opens live-stream posts, directly from Cloudflare R2. The panel also uploads
+          product photos and the files of live-stream posts directly there. The server receives receipts from the
+          customer app and stores them; receipts are only stored and are not opened in any app. The desktop application
+          also downloads the cover photos of catalog products directly from Cloudflare R2 through a signed address. In
+          doing so, the user&apos;s IP address goes to Cloudflare; in the panel and the customer app, browser
+          information goes there too. The purpose is backing up data and storing files.
         </li>
         <li>
           Firebase Cloud Messaging (Google LLC, USA), notifications in the broadcaster panel and the customer app: the
@@ -391,20 +403,22 @@ export default function PrivacyEn() {
         </li>
         <li>
           YouTube Data API (YouTube LLC, USA): the YouTube username entered in the registration form is looked up with
-          YouTube by our server to verify the channel; the &quot;Sign in with Google&quot; flow is described in Section
-          2.2. If the channel is found, the channel&apos;s profile picture is loaded into the buyer&apos;s browser directly
-          from Google&apos;s server. In doing so, the buyer&apos;s IP address and browser information go to Google. The
-          purpose is for the buyer to see that they have selected the right channel.
+          YouTube by our server to verify the channel; the &quot;YouTube ile bağlan&quot;
+          (&quot;Connect with YouTube&quot;) flow is described in Section 2.2. If the channel is found, the
+          channel&apos;s profile picture is loaded into the buyer&apos;s browser directly from Google&apos;s server. In
+          doing so, the buyer&apos;s IP address and browser information go to Google. The purpose is for the buyer to
+          see that they have selected the right channel.
         </li>
         <li>
-          Instagram and Facebook Graph API (Meta Platforms Ireland Limited, Ireland, and Meta Platforms, Inc., USA). When a
-          broadcaster connects the desktop application to an Instagram or Facebook account, the one-time authorization
-          code issued by Meta is sent to Meta through our server. The access token received in return is passed to the
-          broadcaster&apos;s computer; the server does not store it. If a buyer uses the &quot;Sign in with
-          Facebook&quot; button on the registration form, the buyer&apos;s authorization code is also sent from our server
-          to Meta. The buyer&apos;s Facebook ID and display name are received from Meta; only the name is recorded, and the
-          access token is discarded immediately. The data is processed in Meta&apos;s data centers abroad, including in
-          the USA. The purpose is connecting the account and verifying the buyer&apos;s name.
+          Instagram and Facebook Graph API (Meta Platforms Ireland Limited, Ireland, and Meta Platforms, Inc., USA).
+          When a broadcaster connects the desktop application to an Instagram or Facebook account, the one-time
+          authorization code issued by Meta is sent to Meta through our server. The access token received in return is
+          passed to the broadcaster&apos;s computer; the server does not store it. If a buyer uses the
+          &quot;Facebook ile devam et&quot; (&quot;Continue with Facebook&quot;) button on the registration form, the
+          buyer&apos;s authorization code is also sent from our server to Meta. The buyer&apos;s Facebook ID and display
+          name are received from Meta; only the name is recorded, and the access token is discarded immediately. The
+          data is processed in Meta&apos;s data centers abroad, including in the USA. The purpose is connecting the
+          account and verifying the buyer&apos;s name.
         </li>
       </ul>
 
@@ -413,8 +427,11 @@ export default function PrivacyEn() {
         A copy of the customer records in the broadcaster&apos;s desktop application is also kept on the {BRAND} server.
         The purpose is to keep the records the same on all of the broadcaster&apos;s computers and in the broadcaster
         panel (synchronisation). The copy is also used to link a customer app account to the broadcaster&apos;s record
-        and for bank-transfer matching (Section 1.4). Records are created, for example, from a comment converted into an
-        order, from a giveaway, from the registration form or from the customer app.
+        and for bank-transfer matching (Section 1.4). When the broadcaster connects their SMS (Netgsm) account, and when
+        they ask for it in the panel, the SMS consent status of the phone numbers in the copy is looked up in the
+        Message Management System (İYS) through Netgsm. Numbers that have consent in İYS are added to the SMS consent
+        records (Section 5). Records are created, for example, in these ways: a comment converted into an order, a
+        giveaway, blacklisting from the chat, the registration form or the customer app.
       </p>
       <p>The copy contains:</p>
       <ul>
@@ -461,7 +478,7 @@ export default function PrivacyEn() {
         </li>
         <li>
           <code>https://www.googleapis.com/auth/youtube.force-ssl</code> — for delete
-          and ban moderation actions, executed only when the operator explicitly clicks
+          and ban moderation actions, executed only when the user explicitly clicks
           inside the application
         </li>
       </ul>
@@ -470,9 +487,9 @@ export default function PrivacyEn() {
         <li>Is processed on the user&apos;s own machine</li>
         <li>
           Except as described in Section 1.2, is not transmitted to {BRAND} servers. The text of comments converted into
-          orders, and the channel ID and display name of the viewer who wrote the comment or joined a giveaway, are
-          transferred to the server with the order and customer records (Section 1.6). The encrypted backups that the
-          desktop application uploads to the server also contain these records (Section 5)
+          orders, and the channel ID and display name of the viewer who wrote the comment, joined a giveaway or was
+          blacklisted, are transferred to the server with the order and customer records (Section 1.6). The encrypted
+          backups that the desktop application uploads to the server also contain these records (Section 5)
         </li>
         <li>
           This data on the server is seen by the broadcaster and its authorised employees; an {BRAND} administrator can
@@ -491,19 +508,20 @@ export default function PrivacyEn() {
         </a>.
       </p>
 
-      <h3>2.2. Registration form &quot;Sign in with Google&quot; (buyer&apos;s own channel)</h3>
+      <h3>2.2. Registration form &quot;YouTube ile bağlan&quot; (&quot;Connect with YouTube&quot;; buyer&apos;s own channel)</h3>
       <p>
-        On the buyer registration form (Section 1.3), a buyer may optionally press
-        &quot;Sign in with Google&quot; instead of typing their YouTube handle by hand.
-        This flow requests a single OAuth scope:
+        On the buyer registration form (Section 1.3), a buyer may optionally connect their YouTube channel with the
+        &quot;YouTube ile bağlan&quot; (&quot;Connect with YouTube&quot;) button, by signing in with their Google
+        account. This flow requests a single OAuth scope:
       </p>
       <ul>
         <li>
-          <code>https://www.googleapis.com/auth/youtube.readonly</code> — used for one
-          server-side call to <code>channels.list(mine=true)</code> that reads only the
-          title, handle (customUrl) and channel ID of the buyer&apos;s <strong>own</strong>{' '}
-          channel. No subscriptions, playlists, videos, analytics or any other data are
-          read; nothing is ever posted, modified or deleted.
+          <code>https://www.googleapis.com/auth/youtube.readonly</code> — used for one server-side call
+          to <code>channels.list(mine=true)</code>. Of the response, only the title, handle (customUrl) and channel ID
+          of the buyer&apos;s <strong>own</strong> channel are taken. The other channel information in the response (for
+          example, the description and the address of the profile picture) is discarded immediately without being used.
+          No subscriptions, playlists, videos, analytics or any other data are read; nothing is ever posted, modified or
+          deleted.
         </li>
       </ul>
       <p>In this flow:</p>
@@ -546,7 +564,12 @@ export default function PrivacyEn() {
       <ul>
         <li>Reads chat messages from the live-stream page the user opens</li>
         <li>Forwards messages over a local WebSocket connection to the desktop app</li>
-        <li>Sends data to no other destination</li>
+        <li>Sends chat messages to no other destination</li>
+        <li>
+          Downloads up-to-date settings that help it find messages on the TikTok page from the {BRAND} server about
+          every 10 minutes. This request carries no chat data; the IP address and browser information of the request go
+          into the server access logs (Section 5)
+        </li>
       </ul>
 
       <h2>4. Cookies and site analytics</h2>
@@ -560,14 +583,15 @@ export default function PrivacyEn() {
       <h2>5. Data retention</h2>
       <ul>
         <li>
-          Account data (email, license): until the account is deleted. Invoice and payment records for the license fee
-          are kept in accounting records for the period required by tax and commercial law. These periods are 5 years
-          under the Tax Procedure Law (Art. 253) and 10 years under the Turkish Commercial Code (Art. 82). These records
-          are not deleted when the account is deleted
+          Account data (email, license, data controller details and their earlier versions): until the account is
+          deleted. Invoice and payment records for the license fee are kept in accounting records for the period
+          required by tax and commercial law. These periods are 5 years under the Tax Procedure Law (Art. 253) and 10
+          years under the Turkish Commercial Code (Art. 82). These records are not deleted when the account is deleted
         </li>
         <li>
           Buyer information from the registration form (the form record on the server): until the broadcaster&apos;s
-          account is deleted. The submitter&apos;s IP address and browser information are deleted after 90 days. A
+          account is deleted. The submitter&apos;s IP address and browser information are deleted from the form record
+          after 90 days; if SMS consent was given, this information remains longer in the SMS consent records (below). A
           deletion request from the customer app does not delete this record. The form data is also entered into the
           broadcaster&apos;s customer record (next item)
         </li>
@@ -578,6 +602,17 @@ export default function PrivacyEn() {
           person&apos;s account. The username, the broadcaster&apos;s notes, the blacklist status, the group key and the
           recipient-pays mark remain. The deletion decision is also passed on to the broadcaster&apos;s computers. The
           personal data of a merged record is deleted when it is merged
+        </li>
+        <li>
+          SMS consent records (registration form and customer app; İYS): the current consent record (phone number and
+          consent status) is kept while the broadcaster&apos;s SMS account remains open. When the broadcaster&apos;s SMS
+          account is closed or the broadcaster&apos;s account is deleted (departure), this record is deleted 30 days
+          later. The proof records of consents, refusals and İYS notifications (phone number, time, IP address, browser
+          information and İYS&apos;s response) are kept until the departure and deleted 3 years after it. This period
+          comes from Article 13 of the Regulation on Commercial Communication and Commercial Electronic Messages. Proof
+          records whose broadcaster cannot be determined are not deleted automatically. A deletion request from the
+          customer app does not delete these records; it withdraws the consent (refusal) for each linked broadcaster and
+          records this too, with the same information
         </li>
         <li>
           Order and payment records (the copy on the server): until the broadcaster&apos;s account is deleted. When a
@@ -663,17 +698,19 @@ export default function PrivacyEn() {
           month is kept for 12 months; the broadcaster&apos;s newest backup is not deleted by this rule. If the
           broadcaster stops uploading backups, its last 5 backups remain until its account is deleted. The copy in
           Cloudflare R2 is synchronised with the server every night; a backup deleted from the server is also deleted
-          from R2 in this synchronisation. If many backups are deleted at once (for example, when an account is
-          deleted), the synchronisation stops as a safeguard; the deletion in R2 is completed with an
-          administrator&apos;s manual approval. When the broadcaster&apos;s account is deleted, all of its backups are
-          deleted. Information deleted through a deletion request remains in backups taken earlier until that backup is
-          deleted
+          from R2 in this synchronisation. If the number of backups on the server falls below half of the number in R2
+          (for example, when an account with many backups is deleted), the synchronisation stops as a safeguard. The
+          deletion in R2 is then completed with an administrator&apos;s manual approval. When the broadcaster&apos;s
+          account is deleted, all of its backups are deleted. Information deleted through a deletion request remains in
+          backups taken earlier until that backup is deleted
         </li>
         <li>
-          Receipts uploaded by customers from the customer app (PDF file; may contain the names of the payer and the payment
-          recipient, IBANs, amount, date and bank reference): until the customer&apos;s deletion request is carried out or
-          the broadcaster&apos;s account is deleted. The files are stored in Cloudflare R2. The full text read from the
-          receipt is deleted 30 days after submission
+          Receipts uploaded by customers from the customer app (PDF file; may contain the names of the payer and the
+          payment recipient, IBANs, amount, date and bank reference): until the customer&apos;s deletion request is
+          carried out or the broadcaster&apos;s account is deleted. The files are stored in Cloudflare R2. The full text
+          read from the receipt is deleted 30 days after submission. In the record of the submission, the IP address and
+          browser information are deleted after 90 days; the record itself (the submission time and outcome) remains
+          even if the broadcaster&apos;s account is deleted
         </li>
         <li>
           Product photos (uploaded by the broadcaster in the panel; Cloudflare R2): until the broadcaster deletes the
@@ -706,12 +743,29 @@ export default function PrivacyEn() {
 
       <h2>6. User rights</h2>
       <p>
-        You may exercise your rights under{' '}
+        Under{' '}
         <a href="https://www.kvkk.gov.tr/Icerik/6649/Personal-Data-Protection-Law" target="_blank" rel="noreferrer">
           Article 11 of Türkiye&apos;s Personal Data Protection Law No. 6698 (KVKK)
-        </a>; for example, you may learn whether your personal data is processed, request information about it, and
-        request its correction or deletion (including full account closure).
+        </a>, you have the following rights, which you exercise by applying to the relevant data controller:
       </p>
+      <ul>
+        <li>to learn whether your personal data is processed</li>
+        <li>to request information about it if it has been processed</li>
+        <li>to learn the purpose of the processing and whether the data is used in line with that purpose</li>
+        <li>to know the third parties in Türkiye or abroad to whom your data is transferred</li>
+        <li>to request correction if your data is incomplete or inaccurate</li>
+        <li>
+          to request erasure or destruction of your data under the conditions in Article 7 of the KVKK (including full
+          account closure)
+        </li>
+        <li>
+          to request that corrections and erasures be notified to the third parties to whom your data was transferred
+        </li>
+        <li>
+          to object to a result against you that arises solely from the analysis of your data by automated systems
+        </li>
+        <li>to claim compensation if you suffer damage because your data was processed unlawfully</li>
+      </ul>
       <p>
         You may submit your request in writing to our postal address, Gazi Mah. Yeşilırmak Cad. No:172/A Kepez/ANTALYA,
         Türkiye. You may also submit it to our registered electronic mail (KEP) address, emarglobal@hs01.kep.tr, or with

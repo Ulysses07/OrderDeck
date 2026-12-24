@@ -56,9 +56,14 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// kendi adına yaptığı doğruluk ölçümünü iki ayrı amaç olarak yazıyor,
 /// Google ve Facebook ile bağlanmada alınan ve kayda giren alanları
 /// sayıyor; Bölüm 5'e fatura kayıtları, form kaydı, müşteri kayıtlarının
-/// kopyası, yayıncının kendi IBAN'ı, başvuru kayıtları, yedekler (silinen
-/// bilginin eski yedeklerde kalması dahil), dekontlar, ürün fotoğrafları,
-/// yayın paylaşımları ve silme talebinde siparişler eklendi.
+/// kopyası, SMS izin kayıtları (İYS), yayıncının kendi IBAN'ı, başvuru
+/// kayıtları, yedekler (silinen bilginin eski yedeklerde kalması dahil),
+/// dekontlar, ürün fotoğrafları, yayın paylaşımları ve silme talebinde
+/// siparişler eklendi; 1.2 sohbetten kara listeye alınan izleyicileri,
+/// Bölüm 3 eklentinin sunucudan indirdiği ayarları, Bölüm 6 KVKK m. 11'deki
+/// hakları tek tek yazıyor; buton adları formdakiyle aynı; formdaki ispat
+/// cümlesi Ticari İletişim Yönetmeliği m. 13'e dayanıyor ve kaydın içeriğini
+/// sayıyor.
 /// Tarih yer tutucu: birleşme günü gerçek tarihe çekilir (yürürlük
 /// tarihleriyle birlikte) ve bu cümle silinir.</para>
 /// </summary>
