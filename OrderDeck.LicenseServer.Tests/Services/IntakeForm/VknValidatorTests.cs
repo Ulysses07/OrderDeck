@@ -16,8 +16,8 @@ public class VknValidatorTests
 {
     // TestVkn'in üretimi doğrulayıcıyla tutarlı kalmalı: başka testler (form, senkron,
     // Dönem Raporu) üretilen değerin GEÇERLİ olduğunu varsayıyor. Algoritmanın kendisi
-    // depo dışında doğrulandı; iki dalı ve ağırlıkların bir kısım hataları aşağıda elle
-    // hesaplanmış kontrol haneleriyle yakalanıyor.
+    // depo dışında doğrulandı; iki dalı aşağıda elle hesaplanmış kontrol haneleriyle
+    // sınanıyor, ağırlık hatalarının da bir kısmı yakalanıyor.
     [Fact]
     public void Uretilen_gecerli_VKN_kabul_edilir()
     {
