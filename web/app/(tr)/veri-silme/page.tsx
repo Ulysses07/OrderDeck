@@ -102,7 +102,8 @@ export default function DataDeletionTr() {
         <li>
           Müşterilerinizin SMS izin kayıtları (İYS) hemen silinmez. Güncel izin kaydı 30 gün sonra, izin ve ret
           işlemlerinin ispat kayıtları (telefon numarası, zaman, IP adresi ve tarayıcı bilgisi) 3 yıl sonra silinir. 3
-          yıllık süre Ticari İletişim ve Ticari Elektronik İletiler Hakkında Yönetmelik m. 13'ten gelir.
+          yıllık süre Ticari İletişim ve Ticari Elektronik İletiler Hakkında Yönetmelik m. 13'ten gelir. Yayıncısı
+          belirlenemeyen ispat kayıtları kendiliğinden silinmez.
         </li>
         <li>
           Müşterilerinizin dekont gönderim kayıtları (gönderim zamanı ve sonucu) silinmez; dolandırıcılığa karşı denetim
@@ -203,7 +204,8 @@ export default function DataDeletionTr() {
         <li>
           Kayıt formunda SMS izni verdiyseniz SMS izin kayıtları (İYS) bu yolla silinmez. Güncel izin kaydı, yayıncının
           SMS hesabı kapatıldıktan ya da hesabı silindikten (ayrılış) 30 gün sonra; ispat kayıtları (telefon, zaman, IP
-          adresi ve tarayıcı bilgisi) ayrılıştan 3 yıl sonra silinir.
+          adresi ve tarayıcı bilgisi) ayrılıştan 3 yıl sonra silinir. Yayıncısı belirlenemeyen ispat kayıtları
+          kendiliğinden silinmez.
         </li>
         <li>
           Havaleye bağlı dekont kayıtlarındaki bilgiler ve onaylı ödeme kayıtları bu yolla silinmez; gerekçesini size

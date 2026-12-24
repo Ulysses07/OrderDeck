@@ -102,7 +102,8 @@ export default function DataDeletionEn() {
           Your customers&apos; SMS consent records (İYS) are not deleted immediately. The current consent record is
           deleted 30 days later, and the proof records of consents and refusals (phone number, time, IP address and
           browser information) 3 years later. The 3-year period comes from Article 13 of the Regulation on Commercial
-          Communication and Commercial Electronic Messages.
+          Communication and Commercial Electronic Messages. Proof records whose broadcaster cannot be determined are not
+          deleted automatically.
         </li>
         <li>
           Your customers&apos; receipt submission records (the time and outcome of the submission) are not deleted; they
@@ -211,7 +212,7 @@ export default function DataDeletionEn() {
           If you gave SMS consent on a registration form, the SMS consent records (İYS) are not deleted this way. The
           current consent record is deleted 30 days after the broadcaster&apos;s SMS account is closed or its account is
           deleted (departure), and the proof records (phone, time, IP address and browser information) 3 years after the
-          departure.
+          departure. Proof records whose broadcaster cannot be determined are not deleted automatically.
         </li>
         <li>
           Information in receipt records linked to a transfer and approved payment records are not deleted this way; we
