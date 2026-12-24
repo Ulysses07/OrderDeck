@@ -46,11 +46,17 @@
     <li>Ödeme tutarı, lisans ve güncelleme paketi durumu</li>
     <li>IP adresi ve giriş zamanı (güvenlik kayıtları için, 90 gün içinde silinir)</li>
 </ul>
+<p>
+    Lisans bedeline ilişkin fatura ve ödeme kayıtları şirketin muhasebe kayıtlarında saklanır. Saklama süresi vergi ve
+    ticaret mevzuatının öngördüğü süredir (Vergi Usul Kanunu m. 253: 5 yıl; Türk Ticaret Kanunu m. 82: 10 yıl). Hesap
+    silinse de bu kayıtlar silinmez.
+</p>
 
 <h3>1.2. Canlı yayın chat verileri</h3>
 <p>
     Uygulama, bağlanan platformların (Instagram, TikTok, Facebook, YouTube) canlı
-    yayın chat'lerini okur. Bu mesajlar:
+    yayın chat'lerini okur. YouTube, Instagram ve Facebook yorumları platformların resmi API'lerinden, TikTok yorumları
+    tarayıcı eklentisinden (Bölüm 3) doğrudan yayıncının bilgisayarına gelir; OrderDeck sunucusundan geçmez. Bu mesajlar:
 </p>
 <ul>
     <li><strong>Sadece kullanıcının kendi bilgisayarında</strong> bellek tamponunda tutulur (en fazla son 500 mesaj)</li>
@@ -66,6 +72,11 @@
     akışının kendisi hiçbir zaman toplu olarak sunucuya gönderilmez.
     Ayrıntı için <a class="keep-draft" href="https://orderdeckapp.com/veri-silme/" target="_blank" rel="noopener">Veri Silme</a> sayfasına bakın.
 </p>
+<p>
+    Instagram'da yorumuna "!kayıt" yazan izleyiciye, yayıncının kayıt formunun bağlantısını özel mesajla gönderen bir
+    özellik de vardır. Bu özellik açılırsa yayıncının Instagram canlı yayınlarına yazılan bütün yorumlar Meta tarafından
+    OrderDeck sunucusuna da iletilir. Özellik şu an hiçbir yayıncıda açık değildir; açılmadan önce bu metin güncellenir.
+</p>
 
 <h3>1.3. Kayıt formu ile toplanan alıcı bilgileri</h3>
 <p>
@@ -79,20 +90,27 @@
         Alıcı formdaki opsiyonel "Google ile bağla" veya "Facebook ile
         bağla" butonunu kullanırsa: kendi hesabının doğrulanmış kimliği — YouTube
         için kanal adı, handle ve kanal kimliği; Facebook için görünen ad (YouTube
-        akışının ayrıntıları için Bölüm 2)
+        akışının ayrıntıları için Bölüm 2, Facebook akışı için Bölüm 1.5)
     </li>
     <li>Ad soyad, e-posta, telefon (WhatsApp) numarası ve kargo adresi</li>
     <li>Fatura için opsiyonel T.C. Kimlik Numarası (yalnızca alıcı girmek isterse)</li>
     <li>WhatsApp ve/veya SMS ile bilgilendirme mesajı almaya dair açık rıza (onay kutuları)</li>
 </ul>
+<p>Bu veriler iki ayrı amaçla işlenir:</p>
+<ul>
+    <li>
+        Yayıncı adına: ilgili yayıncının sipariş, ödeme, kargo ve fatura süreçleri için (havaleyle yapılan ödemenin kime
+        ait olduğunun tespiti dahil, bkz. Bölüm 1.4). Bu amaç bakımından veri sorumlusu, formu oluşturan yayıncıdır;
+        OrderDeck verileri yayıncı adına barındırır ve yayıncının uygulamasına iletir.
+    </li>
+    <li>
+        OrderDeck'in kendi adına: havale eşleştirmesinin ne kadar doğru çalıştığını ölçmek için (Bölüm 1.4). Bu amaç
+        bakımından veri sorumlusu OrderDeck'tir.
+    </li>
+</ul>
 <p>
-    Bu veriler yalnızca ilgili yayıncının sipariş, ödeme, kargo ve fatura süreçleri için
-    işlenir (havaleyle yapılan ödemenin kime ait olduğunun tespiti dahil, bkz. Bölüm 1.4);
-    üçüncü kişilerle pazarlama amacıyla paylaşılmaz veya satılmaz. Mesaj
-    gönderimi yalnızca alıcının açıkça onay verdiği kanallardan yapılır; alıcı bu
-    onayı dilediği an geri çekebilir. Bu verilerin veri sorumlusu, formu oluşturan
-    yayıncıdır; OrderDeck verileri yayıncı adına barındırır ve yayıncının uygulamasına
-    iletir. Havale eşleştirmesinin ne kadar doğru çalıştığını ise OrderDeck kendi adına ölçer (Bölüm 1.4).
+    Veriler üçüncü kişilerle pazarlama amacıyla paylaşılmaz veya satılmaz. Mesaj gönderimi yalnızca alıcının açıkça onay
+    verdiği kanallardan yapılır; alıcı bu onayı dilediği an geri çekebilir.
 </p>
 
 <h3 id="banka">1.4. Yayıncının banka hesap hareketleri (havale/EFT eşleştirme)</h3>
@@ -111,7 +129,7 @@
     (örneğin T.C. kimlik numarası) kaydedilmeden önce maskelenir; başka biçimde yazılmış numaralar maskelenmeyebilir,
     yurt dışı IBAN'lar ve vergi kimlik numaraları maskelenmez. Kararlar, kararı kimin verdiğiyle birlikte kaydedilir.
     Banka hareketleri 180 gün, bir IBAN'ın müşteriyle bağı 12 ay, kararların kaydı 24 ay saklanır (ayrıntılar
-    Bölüm 5'te); onaylanan havale için oluşturulan ödeme kaydı, onayı kimin verdiğiyle birlikte yayıncının ödeme
+    Bölüm 5'te). Onaylanan havale için oluşturulan ödeme kaydı, onayı kimin verdiğiyle birlikte yayıncının ödeme
     kayıtlarında kalır.
 </p>
 <p>
@@ -146,7 +164,7 @@
     Hareketler yayıncının bankasından Obifin aracılığıyla OrderDeck'e ulaşır; Obifin bu hizmette OrderDeck'in
     yararlandığı hizmet sağlayıcıdır (alt veri işleyen). Havale bildirimlerini iletmek için cihazın bildirim anahtarı
     ile bildirimin başlığı, metni ve uygulamanın kullandığı kayıt kimlikleri yurt dışındaki bildirim hizmeti
-    sağlayıcısına (Google, Firebase Cloud Messaging) aktarılır; amaç bildirimin cihaza ulaştırılmasıdır. Bu bildirimler
+    sağlayıcısına (Google, Firebase Cloud Messaging) aktarılır. Amaç bildirimin cihaza ulaştırılmasıdır. Bu bildirimler
     tutar, IBAN, açıklama metni ve müşteri adı içermez; müşteriye giden bildirimin başlığında yayıncının adı yer alır.
     Veriler yurt dışındaki sunucumuzda tutulur ve sunucudaki diğer verilerle birlikte şifrelenmiş olarak Cloudflare
     R2'de saklanan gecelik yedeklere dahildir; yedekler 30 gün saklanır (Bölüm 1.5). OrderDeck bu verileri satmaz,
@@ -164,30 +182,34 @@
 </p>
 <p>İşlenen bilgiler:</p>
 <ul>
-    <li>Yayıncının hesabı: banka, para birimi, IBAN'ın maskeli hâli ve anahtarlı özeti</li>
+    <li>
+        Yayıncının hesapları: banka, para birimi ve IBAN'ın maskeli hâli. OrderDeck yöneticisinin onayladığı hesapta
+        ayrıca IBAN'ın anahtarlı özeti ve Obifin'in o hesap için gönderdiği bildirim notu tutulur. Hesap numarası ve
+        bakiye saklanmaz.
+    </li>
     <li>Hesaba gelen her hareketin tutarı, para birimi ve işlem zamanı</li>
     <li>Bankanın açıklama metni: havaleyi gönderenin yazdığı açıklamayı ve çoğu bankada gönderenin adını içerir</li>
     <li>İşlem kodu, işlem tipi ve banka referans numarası</li>
     <li>
-        Karşı tarafın IBAN'ı: IBAN'ın kendisi saklanmaz; yalnızca aynı IBAN'ın yeniden tanınmasına yarayan anahtarlı
-        özeti (HMAC) ve ilk 4 ile son 3 karakteri görünen maskeli hâli saklanır (değer geçerli bir IBAN değilse özet
-        üretilmez ve hiçbir karakteri saklanmaz)
+        Karşı tarafın IBAN'ı: IBAN'ın kendisi saklanmaz. Yalnızca aynı IBAN'ın yeniden tanınmasına yarayan anahtarlı
+        özeti (HMAC) ve ilk 4 ile son 3 karakteri görünen maskeli hâli saklanır. Değer geçerli bir IBAN değilse özet
+        üretilmez ve hiçbir karakteri saklanmaz.
     </li>
     <li>
-        Bankanın hareket için gönderdiği kaydın teknik arıza incelemesi için tutulan kopyası: yalnızca açıklama, işlem
-        açıklaması, gönderen banka, işlem kodu, referans numarası ve makbuz numarası alanları (açıklamalar aşağıda
-        anlatıldığı gibi maskelenmiş olarak; açıklamada geçen adlar kalır); ad alanları, şube, hesap bakiyesi, IBAN,
-        vergi kimlik ve T.C. kimlik numarası dahil diğer bütün alanlar saklanmadan atılır
+        Bankanın hareket için gönderdiği kaydın, teknik arıza incelemesi için tutulan kopyası. Bu kopyada yalnızca
+        açıklama, işlem açıklaması, gönderen banka, işlem kodu, referans numarası ve makbuz numarası alanları kalır.
+        Açıklamalar aşağıda anlatıldığı gibi maskelenir; açıklamada geçen adlar kalır. Ad alanları, şube, hesap bakiyesi,
+        IBAN, vergi kimlik ve T.C. kimlik numarası dahil diğer bütün alanlar saklanmadan atılır.
     </li>
 </ul>
 <p>
     IBAN ve kimlik numaraları açık hâliyle ayrı bir alanda saklanmaz; karşı tarafın vergi kimlik ve T.C. kimlik numarası
-    okunmaz. Açıklama metninde boşluksuz ya da tek boşluklarla gruplanarak yazılmış TR IBAN'lar, rakama ya da harfe
-    bitişik yazılmamış 11 haneli numaralar ve harfe bitişik yazılmış olsa da T.C. Kimlik Numaraları kaydedilmeden önce
-    maskelenir. Başka biçimde yazılmış numaralar maskelenmeyebilir: örneğin hatalı yazılmış ya da tire veya noktayla
-    bölünmüş bir IBAN; 10 haneli, ülke koduyla, boşluklarla bölünerek ya da harfe bitişik yazılmış bir telefon numarası.
-    Yurt dışı IBAN'lar ve 10 haneli vergi kimlik numaraları da maskelenmez. Bunlar açıklama metniyle birlikte Bölüm 5'teki
-    süre dolana kadar saklanır.
+    okunmaz. Açıklama metnindeki TR IBAN'lar, boşluksuz ya da tek boşluklarla gruplanarak yazıldıysa kaydedilmeden önce
+    maskelenir. Rakama ya da harfe bitişik yazılmamış 11 haneli numaralar da maskelenir. T.C. Kimlik Numaraları harfe
+    bitişik yazılmış olsa da maskelenir. Başka biçimde yazılmış numaralar maskelenmeyebilir. Örneğin hatalı yazılmış ya
+    da tire veya noktayla bölünmüş bir IBAN maskelenmeyebilir. 10 haneli, ülke koduyla, boşluklarla bölünerek ya da harfe
+    bitişik yazılmış bir telefon numarası da maskelenmeyebilir. Yurt dışı IBAN'lar ve 10 haneli vergi kimlik numaraları
+    da maskelenmez. Bunlar açıklama metniyle birlikte Bölüm 5'teki süre dolana kadar saklanır.
 </p>
 <p>
     Okunan hareketler yalnızca yayıncının alıcılarına ait değildir: yayıncının hesabına para gönderen herkesin (örneğin
@@ -196,11 +218,11 @@
 </p>
 <p>
     Tahmin için gelen havalenin açıklaması, yayıncının müşteri kayıtlarındaki kullanıcı adları ve ad soyadlarla
-    karşılaştırılır; havalenin daha önce aynı müşteriye bağlanmış bir IBAN'dan gelip gelmediğine de bakılır. Dekont
-    onayıyla, yayıncının ya da yetkili çalışanının bir havaleyi bir müşterisine bağlamasıyla (öneriyi onaylaması ya da
-    başka bir müşteri seçmesi) veya OrderDeck yöneticisinin elle eşlemesiyle doğrulanan bir bağdan, o IBAN'ın (yalnızca
-    özeti ve maskeli hâliyle) o müşteriye ait olduğu kaydedilir. Aynı IBAN birden çok müşteriye bağlanırsa bu durum da
-    IBAN özetiyle birlikte kaydedilir.
+    karşılaştırılır; havalenin daha önce aynı müşteriye bağlanmış bir IBAN'dan gelip gelmediğine de bakılır. Bir havale
+    bir müşteriye doğrulanmış biçimde bağlanırsa, o IBAN'ın (yalnızca özeti ve maskeli hâliyle) o müşteriye ait olduğu
+    kaydedilir. Doğrulanmış bağ dekont onayıyla, yayıncının ya da yetkili çalışanının havaleyi bir müşterisine
+    bağlamasıyla (öneriyi onaylaması ya da başka bir müşteri seçmesi) veya OrderDeck yöneticisinin elle eşlemesiyle
+    kurulur. Aynı IBAN birden çok müşteriye bağlanırsa bu durum da IBAN özetiyle birlikte kaydedilir.
 </p>
 <p>
     Tahminin doğruluğu, yayıncının panelde dekont onaylarken verdiği kararla, yayıncının ya da yetkili çalışanının
@@ -211,59 +233,75 @@
     açık değildir; açılmadan önce bu metin güncellenir.
 </p>
 <p>
-    Yayıncının hesabında havale soruları açıksa, açıldıktan sonra yapılan havalelerin tahmini yayıncıya ve ödemeler
-    bölümüne erişim verdiği çalışanlarına, yayıncı panelinde ve masaüstü uygulamasında onay sorusu olarak gösterilir;
-    yeni soru oluştuğunda bu kişilerin cihazlarına ad ve tutar içermeyen, yalnızca yeni soru sayısını bildiren bir
-    bildirim gider. Soruda havalenin tutarı ve işlem zamanı, karşı tarafın IBAN'ının maskeli hâli, açıklama metni
-    (yukarıda anlatıldığı gibi maskelenmiş olarak; açıklamada geçen adlar görünür), önerilen müşterinin kullanıcı adı ya
-    da görünen adı (bazı YouTube müşterilerinde ad soyadı) ve platformu (öneri yoksa olası müşteriler), sorunun neden
-    sorulduğunu açıklayan kısa notlar (örneğin aynı IBAN'dan birden çok müşterinin ödeme yaptığı ya da tutarın başka
-    bir müşterinin dekontuyla aynı olduğu) ile önerilen müşterinin ödeme istekleri ve aynı tutardaki dekontlar
-    gösterilir; IBAN özeti ve bankanın gönderdiği kaydın kopyası gösterilmez. Havale soruları açık değilse tahminler
-    yayıncı panelinde ve masaüstü uygulamasında gösterilmez; müşteri uygulamasında hiçbir durumda gösterilmez.
+    Yayıncının hesabında havale soruları açıksa, açıldıktan sonra yapılan havalelerin tahmini onay sorusu olarak
+    gösterilir. Soruyu yayıncı ve ödemeler bölümüne erişim verdiği çalışanları, yayıncı panelinde ve masaüstü
+    uygulamasında görür. Yeni soru oluştuğunda bu kişilerin cihazlarına bir bildirim gider; bildirim ad ve tutar içermez,
+    yalnızca yeni soru sayısını bildirir.
+</p>
+<p>Soruda gösterilenler:</p>
+<ul>
+    <li>Havalenin tutarı ve işlem zamanı</li>
+    <li>Karşı tarafın IBAN'ının maskeli hâli</li>
+    <li>Açıklama metni (yukarıda anlatıldığı gibi maskelenmiş olarak; açıklamada geçen adlar görünür)</li>
+    <li>
+        Önerilen müşterinin kullanıcı adı ya da görünen adı (bazı YouTube müşterilerinde ad soyadı) ve platformu; öneri
+        yoksa olası müşteriler
+    </li>
+    <li>
+        Sorunun neden sorulduğunu açıklayan kısa notlar (örneğin aynı IBAN'dan birden çok müşterinin ödeme yaptığı ya da
+        tutarın başka bir müşterinin dekontuyla aynı olduğu)
+    </li>
+    <li>Önerilen müşterinin ödeme istekleri ve aynı tutardaki dekontlar</li>
+</ul>
+<p>
+    IBAN özeti ve bankanın gönderdiği kaydın kopyası gösterilmez. Havale soruları açık değilse tahminler yayıncı
+    panelinde ve masaüstü uygulamasında gösterilmez; müşteri uygulamasında hiçbir durumda gösterilmez.
 </p>
 <p>
-    Yayıncı ya da yetkili çalışanı öneriyi onaylarsa ("Evet") ya da havaleyi başka bir müşterisine bağlarsa, o müşteri
-    adına bir ödeme kaydı oluşturulur (gönderen adı yazılmaz) ya da müşterinin bu havaleye ait bekleyen dekontu
-    onaylanır; ödeme seçilen ödeme isteklerine işlenir ve bu isteklerdeki siparişler müşterinin kargo dosyasına
-    bağlanır (gerektiğinde önce yayıncıya sorulur). Havale müşterinin daha önce onaylanmış bir dekontuna bağlanırsa yeni
-    bir ödeme kaydı oluşturulmaz. Müşterinin bu yayıncıya bağlı tek bir müşteri uygulaması hesabı varsa ödeme kaydı o
-    hesapta ödeyenin adı ve banka referansı olmadan görünür; ödeme bildirimleri açıksa müşteriye tutar içermeyen bir
-    onay bildirimi gider ("Ödemen alındı." ya da onaylanan dekont için "Dekontun onaylandı."). Yayıncı bir dekontu,
-    havaleyle zaten onaylanmış aynı tutardaki bir ödemenin tekrarı olarak işaretlerse dekont "Bu ödeme banka
-    havalesiyle zaten onaylandı" gerekçesiyle reddedilir; müşteri bu gerekçeyi müşteri uygulamasında görebilir,
-    bildirim gönderilmez.
+    Yayıncı ya da yetkili çalışanı öneriyi onaylayabilir ("Evet") ya da havaleyi başka bir müşterisine bağlayabilir. Bu
+    durumda o müşteri adına bir ödeme kaydı oluşturulur (gönderen adı yazılmaz) ya da müşterinin bu havaleye ait bekleyen
+    dekontu onaylanır. Ödeme seçilen ödeme isteklerine işlenir. Bu isteklerdeki siparişler müşterinin kargo dosyasına
+    bağlanır; gerektiğinde önce yayıncıya sorulur. Havale müşterinin daha önce onaylanmış bir dekontuna bağlanırsa yeni
+    bir ödeme kaydı oluşturulmaz.
 </p>
 <p>
-    "Hayır" denen havale kendiliğinden yeniden sorulmaz; öneri IBAN bağına dayanıyorsa o IBAN için bir itiraz işareti
+    Müşterinin bu yayıncıya bağlı tek bir müşteri uygulaması hesabı varsa, ödeme kaydı o hesapta ödeyenin adı ve banka
+    referansı olmadan görünür. Ödeme bildirimleri açıksa müşteriye tutar içermeyen bir onay bildirimi gider ("Ödemen
+    alındı." ya da onaylanan dekont için "Dekontun onaylandı."). Yayıncı bir dekontu, havaleyle zaten onaylanmış aynı
+    tutardaki bir ödemenin tekrarı olarak işaretleyebilir. Bu durumda dekont "Bu ödeme banka havalesiyle zaten onaylandı"
+    gerekçesiyle reddedilir. Müşteri bu gerekçeyi müşteri uygulamasında görebilir; bildirim gönderilmez.
+</p>
+<p>
+    "Hayır" denen havale kendiliğinden yeniden sorulmaz. Öneri IBAN bağına dayanıyorsa o IBAN için bir itiraz işareti
     kaydedilir ve sonraki sorularda gösterilir. Müşteri ödemesi olmayan bir havale gerekçesi seçilerek (gerekirse kısa
-    bir notla) kapatılabilir ve sonradan yeniden açılabilir. Öneri, olası müşteri ya da aynı tutarda dekont çıkmayan,
-    "Hayır" denen ya da onayı geri alınan havaleler açıklama metni ve maskeli IBAN'ıyla birlikte eşleşmeyenler
-    listesinde görünür ve oradan da bir müşteriye bağlanabilir. Verilen onay sonradan geri alınabilir: ödeme kaydı
-    "Ödeme doğrulanamadı" gerekçesiyle reddedilir ya da onaylanan dekont yeniden incelemeye döner; bu ödemenin tekrarı
-    sayılarak reddedilmiş dekontlar da yeniden incelemeye döner ve ödeme isteklerine işlenen tutar geri alınır. Dosya
-    henüz kargoya verilmediyse, siparişlerin bu ödemeyle kargo dosyasına bağlanması da geri alınır. Bu havalenin kurduğu
-    IBAN bağı silinir; havale daha önce kurulmuş bir bağı yalnızca tazelediyse bağ önceki doğrulamasına döner. O IBAN
-    için itiraz işareti kaydedilir. Geri almada müşteriye bildirim gönderilmez; reddedilen ödeme kaydı müşteri
-    uygulamasında "Ödeme doğrulanamadı" gerekçesiyle görünür, onay yanlış müşteri gerekçesiyle geri alındıysa kayıt o
-    müşterinin uygulamasından kalkar.
+    bir notla) kapatılabilir ve sonradan yeniden açılabilir. Şu havaleler açıklama metni ve maskeli IBAN'ıyla birlikte
+    eşleşmeyenler listesinde görünür: öneri, olası müşteri ya da aynı tutarda dekont çıkmayanlar; "Hayır" denenler; onayı
+    geri alınanlar. Bu havaleler o listeden de bir müşteriye bağlanabilir.
 </p>
 <p>
-    Havale soruları açıkken sistemin, açıldıktan sonra yapılan her havale için yaptığı değerlendirme ile her kararın
-    yayıncı tarafından mı yoksa hangi çalışanı tarafından, ne zaman ve hangi uygulamadan verildiği kaydedilir; bu
-    kayıtlarda önerilen ya da seçilen müşteri, ilgili ödeme ve ödeme isteği, onaylanan tutar ve seçilen gerekçe de yer
-    alır. Havale listelerinin kim tarafından ve ne zaman görüntülendiği de kaydedilir. Bu kayıtlar ad, IBAN, açıklama
-    metni ve not içermez.
+    Verilen onay sonradan geri alınabilir. Geri almada ödeme kaydı "Ödeme doğrulanamadı" gerekçesiyle reddedilir ya da
+    onaylanan dekont yeniden incelemeye döner. Bu ödemenin tekrarı sayılarak reddedilmiş dekontlar da yeniden incelemeye
+    döner ve ödeme isteklerine işlenen tutar geri alınır. Dosya henüz kargoya verilmediyse, siparişlerin bu ödemeyle kargo
+    dosyasına bağlanması da geri alınır. Bu havalenin kurduğu IBAN bağı silinir; havale daha önce kurulmuş bir bağı
+    yalnızca tazelediyse bağ önceki doğrulamasına döner. O IBAN için itiraz işareti kaydedilir. Geri almada müşteriye
+    bildirim gönderilmez. Reddedilen ödeme kaydı müşteri uygulamasında "Ödeme doğrulanamadı" gerekçesiyle görünür; onay
+    yanlış müşteri gerekçesiyle geri alındıysa kayıt o müşterinin uygulamasından kalkar.
+</p>
+<p>
+    Havale soruları açıkken, açıldıktan sonra yapılan her havale için sistemin yaptığı değerlendirme kaydedilir. Her
+    kararı yayıncının mı yoksa hangi çalışanının verdiği, kararın ne zaman ve hangi uygulamadan verildiği de kaydedilir. Bu kayıtlarda önerilen ya da seçilen müşteri, ilgili ödeme ve ödeme isteği, onaylanan tutar ve seçilen
+    gerekçe de yer alır. Havale listelerinin kim tarafından ve ne zaman görüntülendiği de kaydedilir. Bu kayıtlar ad,
+    IBAN, açıklama metni ve not içermez.
 </p>
 <p>
     Yayıncının çalışanları: ödemeler bölümüne erişimi olan bir çalışanın hangi havale için hangi kararı, ne zaman ve
     hangi uygulamadan verdiği ve hangi havale listelerini görüntülediği yukarıdaki kayıtlarda tutulur. Bu verilerin veri
-    sorumlusu işveren olarak yayıncıdır; OrderDeck kayıtları yayıncı adına tutar ve doğruluk ölçümünde yalnızca sayı
-    olarak kullanır. Amaç ödeme onaylarının hesabını tutmak, olası bir uyuşmazlıkta ispat ve güvenliktir; hukuki sebep
-    KVKK m. 5/2-e ve m. 5/2-f'dir, açık rızaya dayanılmaz. Karar kayıtları 24 ay saklanır; havaleyle onaylanıp onaylı
-    kalan bir ödemenin onay kayıtları ise ödeme onaylı kaldıkça tutulur. Havaleyi onaylayan çalışan ve onayın zamanı,
-    oluşturulan ya da onaylanan ödeme kaydında da yer alır; ödeme kaydı yayıncının hesabı silinene kadar saklanır
-    (Bölüm 5). Çalışanlar KVKK m. 11 kapsamındaki haklarını yayıncıya ya da bize iletebilir (Bölüm 6).
+    sorumlusu yayıncıdır; OrderDeck kayıtları yayıncı adına tutar ve doğruluk ölçümünde yalnızca sayı olarak kullanır.
+    Amaç ödeme onaylarının hesabını tutmak, olası bir uyuşmazlıkta ispat ve güvenliktir; hukuki sebep KVKK m. 5/2-e ve
+    m. 5/2-f'dir, açık rızaya dayanılmaz. Karar kayıtları 24 ay saklanır; havaleyle onaylanıp onaylı kalan bir ödemenin
+    onay kayıtları ise ödeme onaylı kaldıkça tutulur. Havaleyi onaylayan çalışan ve onayın zamanı, oluşturulan ya da
+    onaylanan ödeme kaydında da yer alır; ödeme kaydı yayıncının hesabı silinene kadar saklanır (Bölüm 5). Çalışanlar
+    KVKK m. 11 kapsamındaki haklarını yayıncıya ya da bize iletebilir (Bölüm 6).
 </p>
 
 <h3>1.5. Sunucu ve yurt dışına aktarım</h3>
@@ -276,21 +314,23 @@
 </p>
 <ul>
     <li>
-        Cloudflare R2 (Cloudflare, Inc., ABD), bulut depolama: sunucu veritabanının şifrelenmiş gecelik yedekleri (30
-        gün saklanır), masaüstü uygulamasının sunucuya yüklediği şifreli yedekler ve sunucuya yüklenen dosyalar (örneğin
-        ürün ve yayın fotoğrafları, müşterilerin yüklediği dekontlar). Dosyalar Cloudflare'in Doğu Avrupa (EEUR)
-        bölgesinde saklanır; Cloudflare'in veri işleme eki, verilerin ABD dahil Avrupa dışında da işlenebileceğini
-        öngörür. Amaç verilerin yedeklenmesi ve dosyaların saklanmasıdır.
+        Cloudflare R2 (Cloudflare, Inc., ABD), bulut depolama. Burada sunucu veritabanının şifrelenmiş gecelik yedekleri,
+        masaüstü uygulamasının sunucuya yüklediği şifreli yedekler ve yüklenen dosyalar (örneğin ürün ve yayın
+        fotoğrafları, müşterilerin yüklediği dekontlar) saklanır. Saklama süreleri Bölüm 5'te yazar. Dosyalar
+        Cloudflare'in Doğu Avrupa (EEUR) bölgesinde saklanır. Cloudflare'in veri işleme eki, verilerin ABD dahil Avrupa
+        dışında da işlenebileceğini öngörür. Yayıncı paneli ve müşteri uygulaması bu dosyaları doğrudan Cloudflare R2'den
+        açar; panel fotoğrafları da doğrudan oraya yükler. Bu sırada kullanıcının IP adresi ve tarayıcı bilgisi
+        Cloudflare'e gider. Amaç verilerin yedeklenmesi ve dosyaların saklanmasıdır.
     </li>
     <li>
         Firebase Cloud Messaging (Google LLC, ABD), yayıncı paneli ve müşteri uygulaması bildirimleri: bildirimin
         gideceği cihazın bildirim anahtarı, bildirimin başlığı ve metni ile uygulamanın kullandığı kayıt kimlikleri.
-        Google bu hizmeti küresel altyapısında çalıştırır; veriler belirli bir ülkeyle sınırlı değildir ve ABD dahil,
-        Google'ın ya da alt veri işleyenlerinin tesisi bulunan ülkelerde işlenebilir. Amaç bildirimin cihaza
+        Google bu hizmeti küresel altyapısında çalıştırır; veriler belirli bir ülkeyle sınırlı değildir. Veriler ABD
+        dahil, Google'ın ya da alt veri işleyenlerinin tesisi bulunan ülkelerde işlenebilir. Amaç bildirimin cihaza
         ulaştırılmasıdır. Banka havalesi bildirimleri tutar, IBAN, açıklama metni ve müşteri adı içermez. Sipariş
-        bildirimlerinde tutar, müşterinin parola sıfırlama talebiyle ilgili yayıncıya giden bildirimde müşterinin adı,
-        yayın paylaşımı bildiriminde paylaşımın metni (ilk 140 karakteri), yayın başladı bildiriminde yayının başlığı
-        yer alır; müşteriye giden bildirimlerin başlığında yayıncının adı bulunur.
+        bildirimlerinde tutar yer alır. Müşterinin parola sıfırlama talebiyle ilgili yayıncıya giden bildirimde
+        müşterinin adı yer alır. Yayın paylaşımı bildiriminde paylaşımın metni (ilk 140 karakteri), yayın başladı
+        bildiriminde yayının başlığı bulunur. Müşteriye giden bildirimlerin başlığında yayıncının adı bulunur.
     </li>
     <li>
         Brevo (Brevo SAS, Fransa), e-posta iletimi: yayıncılara giden hesap, parola ve lisans e-postalarının alıcı
@@ -299,7 +339,18 @@
     </li>
     <li>
         YouTube Data API (YouTube LLC, ABD): kayıt formunda yazılan YouTube kullanıcı adı, kanalın doğrulanması için
-        YouTube'a sorulur; "Google ile bağla" akışı Bölüm 2.2'de anlatılır.
+        sunucumuz tarafından YouTube'a sorulur; "Google ile bağla" akışı Bölüm 2.2'de anlatılır. Kanal bulunursa kanalın
+        profil resmi alıcının tarayıcısına doğrudan Google'ın sunucusundan yüklenir. Bu sırada alıcının IP adresi ve
+        tarayıcı bilgisi Google'a gider. Amaç alıcının doğru kanalı seçtiğini görmesidir.
+    </li>
+    <li>
+        Instagram ve Facebook Graph API (Meta Platforms Ireland Limited, İrlanda, ve Meta Platforms, Inc., ABD). Yayıncı
+        masaüstü uygulamasını Instagram ya da Facebook hesabına bağladığında, Meta'nın verdiği tek kullanımlık yetki kodu
+        sunucumuz üzerinden Meta'ya gönderilir. Karşılığında alınan erişim anahtarı yayıncının bilgisayarına iletilir;
+        sunucu bu anahtarı saklamaz. Kayıt formunda alıcı "Facebook ile bağla" butonunu kullanırsa, alıcının yetki kodu da
+        sunucumuzdan Meta'ya gönderilir. Meta'dan alıcının Facebook kimliği ve görünen adı alınır; yalnızca ad kayda
+        girer, erişim anahtarı hemen atılır. Veriler Meta'nın veri merkezlerinde, ABD dahil yurt dışında işlenir. Amaç
+        hesabın bağlanması ve alıcının adının doğrulanmasıdır.
     </li>
 </ul>
 
@@ -398,52 +449,81 @@
 
 <h2>5. Veri saklama süreleri</h2>
 <ul>
-    <li>Hesap verileri (e-posta, lisans): hesap silinene kadar</li>
-    <li>Kayıt formu ile toplanan alıcı bilgileri: ilgili yayıncı silene kadar</li>
-    <li>Sipariş ve ödeme kayıtları (sunucudaki kopya): yayıncının hesabı silinene kadar</li>
     <li>
-        Banka hesap hareketleri (Bölüm 1.4): bankanın gönderdiği kaydın kopyası 30 gün; bir müşteriye bağlanmayan
-        havalenin (yanıt bekleyen soru dahil) açıklama metni ve eşleştirmenin gerekçe metni 30 gün; hareketin geri kalanı
-        (tutar, tarih, işlem kodu ve tipi, banka referans numarası, maskeli IBAN ve IBAN özeti, bir müşteriye bağlanan
-        havalenin açıklama ve gerekçe metni) ile eşleştirme sonucu (kapatma gerekçesi ve notu dahil) 180 gün. Süreler
-        hareketin işlem tarihinden işler; OrderDeck'e geç ulaşan hareket alındıktan sonra en az 7 gün tutulur. Silme her
-        gün otomatik yapılır
+        Hesap verileri (e-posta, lisans): hesap silinene kadar. Lisans bedeline ilişkin fatura ve ödeme kayıtları ise
+        şirketin muhasebe kayıtlarında saklanır. Saklama süresi vergi ve ticaret mevzuatının öngördüğü süredir (Vergi Usul
+        Kanunu m. 253: 5 yıl; Türk Ticaret Kanunu m. 82: 10 yıl). Hesap silinse de bu kayıtlar silinmez
+    </li>
+    <li>Kayıt formu ile toplanan alıcı bilgileri: ilgili yayıncı silene kadar</li>
+    <li>
+        Sipariş ve ödeme kayıtları (sunucudaki kopya): yayıncının hesabı silinene kadar. Müşteri uygulamasından gelen
+        silme talebi uygulandığında siparişlerdeki görünen ad (takma ad) ve yorum metni silinir. Ödeme kayıtlarındaki
+        ödeyen adı, dekonttan okunan ödeme alıcısı bilgileri (ad ve IBAN) ve dekont dosyası da silinir. Kullanıcı adı, ürün
+        kodu, fiyat, tutar, tarih ve banka referansı mali kayıt olarak kalır
+    </li>
+    <li>
+        Banka hesap hareketleri (Bölüm 1.4): bankanın gönderdiği kaydın kopyası 30 gün saklanır. Bir müşteriye
+        bağlanmayan havalenin (yanıt bekleyen soru dahil) açıklama metni ve eşleştirmenin gerekçe metni de 30 gün
+        saklanır. Hareketin geri kalanı ve eşleştirme sonucu 180 gün saklanır. Geri kalan bilgiler şunlardır: tutar,
+        tarih, işlem kodu ve tipi, banka referans numarası, maskeli IBAN ve IBAN özeti, bir müşteriye bağlanan havalenin
+        açıklama ve gerekçe metni. Eşleştirme sonucuna kapatma gerekçesi ve notu dahildir. Süreler hareketin işlem
+        tarihinden işler. OrderDeck'e geç ulaşan hareket, alındıktan sonra en az 7 gün tutulur. Silme her gün otomatik
+        yapılır
     </li>
     <li>
         Onaylanan havale için oluşturulan ödeme kaydı (onayı kimin ve ne zaman verdiği dahil) ve ödeme isteklerine
-        işlenen tutar: yayıncının sipariş ve ödeme kayıtlarının parçasıdır; banka hareketi silinse de kalır ve
+        işlenen tutar: yayıncının sipariş ve ödeme kayıtlarının parçasıdır. Banka hareketi silinse de kalır ve
         yayıncının hesabı silinene kadar saklanır
     </li>
     <li>
         Öğrenilen IBAN–müşteri bağı (yalnızca IBAN özeti ve maskeli hâli): bu bağı doğrulayan son havalenin işlem
-        tarihinden 12 ay; bağ daha önce kaldırılırsa (örneğin onay geri alınırsa), ilgili kişinin silme talebi uygulanırsa
+        tarihinden 12 ay. Bağ daha önce kaldırılırsa (örneğin onay geri alınırsa), ilgili kişinin silme talebi uygulanırsa
         ya da yayıncının hesabı silinirse o anda silinir
     </li>
     <li>
         IBAN'ın karar durumu (yalnızca IBAN özetiyle; birden çok müşteriye bağlandığı, itiraz edildiği ve o IBAN'dan gelen
-        son havalenin tarihi): son havalenin işlem tarihinden 12 ay; o IBAN'ın bir müşteriyle bağı daha uzun sürerse bağ
+        son havalenin tarihi): son havalenin işlem tarihinden 12 ay. O IBAN'ın bir müşteriyle bağı daha uzun sürerse bağ
         silinene kadar
     </li>
     <li>
-        Havale değerlendirmelerinin ve kararlarının (bunlara bağlı kargo kararları dahil) ve havale listelerinin
-        görüntülenmesinin kaydı (işlemi kimin, ne zaman ve hangi uygulamadan yaptığı; önerilen ya da seçilen müşteri,
-        ilgili ödeme ve ödeme isteği, onaylanan tutar ve seçilen gerekçe; kayıt ad, IBAN, açıklama metni ve not
-        içermez): kaydedildiği günden 24 ay, hareket 180. günde silinse de. Havaleyle onaylanmış ve onaylı kalan bir
-        ödemenin onayına ilişkin kayıtlar 24 aydan sonra da, ödeme onaylı kaldıkça tutulur; bu kayıtlardan müşteri
-        bilgisi silinir, onayı kimin ve ne zaman verdiği kalır
+        Havale değerlendirmelerinin ve kararlarının kaydı (bunlara bağlı kargo kararları dahil) ile havale listelerinin
+        görüntülenme kaydı: kaydedildiği günden 24 ay; hareket 180. günde silinse de bu kayıtlar kalır. Kayıtta işlemi
+        kimin, ne zaman ve hangi uygulamadan yaptığı yer alır. Önerilen ya da seçilen müşteri, ilgili ödeme ve ödeme
+        isteği, onaylanan tutar ve seçilen gerekçe de yer alır. Kayıt ad, IBAN, açıklama metni ve not içermez. Havaleyle
+        onaylanmış ve onaylı kalan bir ödemenin onayına ilişkin kayıtlar 24 aydan sonra da, ödeme onaylı kaldıkça
+        tutulur. Bu kayıtlardan müşteri bilgisi silinir; onayı kimin ve ne zaman verdiği kalır
     </li>
     <li>
-        Yayıncının banka hesabı bilgileri (banka, para birimi, IBAN'ın maskeli hâli ve özeti): banka bağlantısı
-        kaldırılana ya da yayıncının hesabı silinene kadar; bağlantı sona erdiğinde IBAN'ın maskeli hâli ve özeti,
-        aşağıdaki banka verileriyle birlikte 30 gün sonra silinir
+        Yayıncının masaüstü uygulamasının ödeme ayarlarına yazdığı kendi IBAN'ı ve hesap sahibinin adı (açık hâliyle):
+        yayıncı bu ayarı değiştirene ya da silene veya yayıncının hesabı silinene kadar. Bu bilgi, müşterinin yüklediği
+        dekontun yayıncının hesabına yapıldığını kontrol etmek için kullanılır
+    </li>
+    <li>
+        Banka bağlantısındaki hesap kaydı (banka, para birimi ve IBAN'ın maskeli hâli; onaylı hesapta ayrıca IBAN özeti ve
+        Obifin'in bildirim notu): banka bağlantısı sürdükçe. Bağlantı sona erdiğinde maskeli IBAN, özet ve not aşağıdaki
+        banka verileriyle birlikte 30 gün sonra silinir. Kalan kayıt (banka, para birimi, hesabın Obifin'deki kimliği ve
+        onay bilgisi) bağlantı kaldırılana kadar durur. Bağlantı kaldırılınca ya da yayıncının hesabı silinince kayıt
+        tamamen silinir
     </li>
     <li>
         Banka bağlantısı sona erdiğinde (lisans biter ya da bağlantı durdurulur): OrderDeck'teki banka verileri
-        (hareketler, eşleştirme sonuçları, IBAN bağları ve IBAN durumu) 30 gün sonra silinir; lisansın bitmesiyle
+        (hareketler, eşleştirme sonuçları, IBAN bağları ve IBAN durumu) 30 gün sonra silinir. Lisansın bitmesiyle
         durdurulan bağlantıda lisans bu sürede yenilenirse silinmez. Karar kayıtları yukarıdaki 24 aylık süreyle silinir.
         Obifin'deki kopyanın silinmesi Obifin'den yazılı olarak istenir
     </li>
     <li>Sunucu veritabanının şifrelenmiş gecelik yedekleri: 30 gün (Bölüm 1.5)</li>
+    <li>
+        Masaüstü uygulamasının sunucuya yüklediği yedekler (uygulamanın yerel veritabanının şifreli kopyası; yayıncının
+        müşteri, sipariş, ödeme, kargo ve çekiliş kayıtlarını içerir): son 5 yedek saklanır. Ayrıca her ayın ilk yedeği 12
+        ay saklanır; yayıncının en yeni yedeği bu süreyle silinmez. Cloudflare R2'deki kopya her gece sunucudakiyle
+        eşitlenir; sunucudan silinen yedek bu eşitlemede R2'den de silinir. Yayıncının hesabı silinince bütün yedekleri
+        silinir
+    </li>
+    <li>
+        Müşterilerin müşteri uygulamasından yüklediği dekontlar (PDF dosyası; ödeyenin ve ödeme alıcısının adı, IBAN'lar,
+        tutar, tarih ve banka referansı içerebilir): müşterinin silme talebi uygulanana ya da yayıncının hesabı silinene
+        kadar. Dosyalar Cloudflare R2'de saklanır. Dekonttan okunan metnin tamamı, gönderimden 30 gün sonra silinir
+    </li>
     <li>Sunucu erişim logları: 30 gün</li>
     <li>Güvenlik kayıtları: 90 gün</li>
     <li>

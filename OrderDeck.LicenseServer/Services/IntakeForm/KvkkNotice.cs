@@ -46,11 +46,14 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// sağlayıcıları tutar" ifadesi çıktı; banka bölümü (1.4) sistemin bugünkü
 /// davranışına göre düzeltildi (havale soruları, bildirimler, saklama
 /// süreleri, çalışan kayıtları), Bölüm 1.5 (sunucu, sağlayıcılar ve yurt
-/// dışına aktarım) eklendi, haklar ve başvuru yolları (Bölüm 6) yeniden
-/// yazıldı; form paragrafındaki havale cümlesi genişledi, doğruluk ölçümünü
-/// OrderDeck'in kendi adına yaptığı eklendi. Tarih yer tutucu: birleşme
-/// günü gerçek tarihe çekilir (yürürlük tarihleriyle birlikte) ve bu cümle
-/// silinir.</para>
+/// dışına aktarım; Meta akışları ve YouTube profil resmi dahil) eklendi,
+/// haklar ve başvuru yolları (Bölüm 6) yeniden yazıldı; 1.2 yorumların
+/// sunucudan geçmediğini söylüyor; 1.3 ve form paragrafı yayıncı adına
+/// işlemeyi ve OrderDeck'in kendi adına yaptığı doğruluk ölçümünü iki ayrı
+/// amaç olarak yazıyor; Bölüm 5'e fatura kayıtları, yayıncının kendi IBAN'ı,
+/// masaüstü yedekleri, dekontlar ve silme talebinde siparişler eklendi.
+/// Tarih yer tutucu: birleşme günü gerçek tarihe çekilir (yürürlük
+/// tarihleriyle birlikte) ve bu cümle silinir.</para>
 /// </summary>
 public static class KvkkNotice
 {
