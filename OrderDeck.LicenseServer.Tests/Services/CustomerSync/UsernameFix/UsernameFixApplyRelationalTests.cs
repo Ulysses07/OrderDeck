@@ -314,10 +314,10 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// T'nin yazımının anahtar kilidi (spec §9 #7, §13): bir form alınışı o anahtarı paylaşımlı tutarken düzeltme, müşteri ve
-    /// kargo kilitlerini aldıktan sonra üçüncü kilitte bekler; üretim bütçesi dolunca öbür iki kilidin zaman aşımı gibi 409
-    /// <c>busy</c>. Hiçbir şey yazılmaz: T ve R ilk hâlinde, takma ad, kayıt, liste ve denetim yok. Kilit bırakılınca aynı istek
-    /// 200 alır.
+    /// T'nin yazımının anahtar kilidi (spec §9 #7, §13): bir form alınışı o anahtarı paylaşımlı tutarken düzeltme önceki
+    /// kilitleri (karar, müşteri, kargo) aldıktan sonra son kilitte bekler; üretim bütçesi dolunca öbür kilitlerin zaman aşımı
+    /// gibi 409 <c>busy</c>. Hiçbir şey yazılmaz: T ve R ilk hâlinde, takma ad, kayıt, liste ve denetim yok. Kilit bırakılınca
+    /// aynı istek 200 alır.
     /// </summary>
     [Fact]
     public async Task Takma_ad_anahtari_kilidi_dolunca_busy()

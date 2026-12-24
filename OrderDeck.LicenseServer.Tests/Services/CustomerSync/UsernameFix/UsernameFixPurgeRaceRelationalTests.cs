@@ -111,8 +111,9 @@ public sealed class UsernameFixPurgeRaceRelationalTests : IAsyncLifetime
     /// Düzeltme kilidi tutarken silme gelir: düzeltmenin ilk kaydından (R) hemen önce (kanca) R'ye bağlı Shopper'ın silmesi
     /// başlar ve düzeltmenin karar kilidinde bekler. Düzeltme R'ye T'nin telefonunu ve adını yazar, T'nin IBAN bağını R'ye
     /// taşır, commit eder (200). Silme kilidi alınca kapsamını yeniden okur: R'nin düzeltmeden gelen alanları ve taşınan bağ
-    /// da silinir. Kilit olmasaydı silme R'nin satır kilidinde (düzeltmenin HOLDLOCK okuması) bekler, düzeltmeden sonra
-    /// kaydeder; T'den taşınan bağ okuduğu kümede olmadığı için R'de kalırdı.
+    /// da silinir. Kilit olmasaydı silme R'nin satır kilidinde (düzeltmenin HOLDLOCK okuması) bekler. Bu sırada düzeltmenin R
+    /// kaydı silmenin U kilidine takılır ve ikisi kilitlenir (1205); silme R'ye düzeltmenin kaydından sonra gelseydi
+    /// düzeltmeden sonra kaydeder, T'den taşınan bağ okuduğu kümede olmadığı için R'de kalırdı.
     /// </summary>
     [Fact]
     public async Task Duzeltme_karar_kilidini_tutarken_silme_bekler_duzeltmenin_yazdiklarini_da_siler()

@@ -137,8 +137,12 @@ public sealed class CustomerChangesPullService
     /// <summary>Yerel bakımın ödeme akışı yüzünden tuttuğu hedefler (W9D madde 19): sonraki turlarda yalnız bunlar yeniden denenir,
     /// aday taraması yinelenmez. Null: bakım bütün adayları tarar.</summary>
     private IReadOnlyList<string>? _strandedHeldTargets;
-    /// <summary>N-2 deseni (W9D madde 21): yerel bakımın hata serisinde yığın izi bir kez; hatasız bir bakım seriyi bitirir.</summary>
+    /// <summary>N-2 deseni (W9D madde 21): yerel bakım adımının bütünüyle düştüğü hata serisinde yığın izi bir kez; bütünüyle koşan
+    /// bir bakım seriyi bitirir.</summary>
     private bool _strandedErrorLogged;
+    /// <summary>N-2 deseni, hedef atlama serisi (W10D madde 8, W9D inceleme K2): adım hatası serisinden ayrı; serinin ilk atlamasında
+    /// yığın izi bir kez, atlamasız koşan bir bakım seriyi bitirir.</summary>
+    private bool _strandedSkipLogged;
     private int _lastLegacyJobs = -1;
     private int _pagesThisRound;
     private bool _feedAdvancedThisRound;
@@ -663,24 +667,27 @@ public sealed class CustomerChangesPullService
                 var result = _sync.ApplyStrandedPending(_push.Watermark(licenseKey), _clock.UnixNow(), _strandedHeldTargets);
                 _strandedHeldTargets = result.HeldBusy.Count > 0 ? result.HeldBusy : null;
                 _strandedPendingApplied = _strandedHeldTargets is null;
+                _strandedErrorLogged = false;                 // N-2: adım bütünüyle koştu, adım hatası serisi bitti
                 if (result.Moved + result.CopiesScrubbed + result.LabelTextsScrubbed > 0)
                     _log.LogInformation(
                         "Yerel bakım: hedefi yerelde olan {Moved} bekleyen kopya asıl kayda taşındı (KVKK: {Copies} kopya silinmiş asıl kayda bağlı olduğu için silme kuralıyla boşaldı, {LabelTexts} etiketin metni boşaltıldı)",
                         result.Moved, result.CopiesScrubbed, result.LabelTextsScrubbed);
                 if (result.Skipped > 0)
                 {
-                    // W9D madde 21 (W8D inceleme K3): hedef başına yalıtım; yalnız sayı, yığın izi serinin ilk hatasında (N-2 deseni).
-                    _log.LogWarning(_strandedErrorLogged ? null : result.FirstError,
-                        "Yerel bakım: {Skipped} hedefin bekleyen kopyaları uygulanamadı; geri alındı ve atlandı, öbürleri uygulandı (atlananı bir sonraki süreç açılışındaki bakım yeniden dener)",
-                        result.Skipped);
-                    _strandedErrorLogged = true;
+                    // W9D madde 21 (W8D inceleme K3): hedef başına yalıtım. W10D madde 8 (W9D inceleme K2): sayı ve her zaman hata türü;
+                    // yığın izi atlama serisinin ilk uyarısında (N-2 deseni, adım hatası serisinden ayrı bayrak). Id yazılmaz.
+                    _log.LogWarning(_strandedSkipLogged ? null : result.FirstError,
+                        "Yerel bakım: {Skipped} hedefin bekleyen kopyaları uygulanamadı (ilk hata: {Error}); geri alındı ve atlandı, öbürleri uygulandı (atlananı bir sonraki süreç açılışındaki bakım yeniden dener)",
+                        result.Skipped, ErrorKind(result.FirstError));
+                    _strandedSkipLogged = true;
                 }
                 else
-                    _strandedErrorLogged = false;
+                    _strandedSkipLogged = false;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // N-2 deseni (W9D madde 21): hata serisinde yığın izi bir kez; hatasız bir bakım seriyi bitirir.
+                // N-2 deseni (W9D madde 21): adım hatası serisinde yığın izi bir kez; bütünüyle koşan bir bakım seriyi bitirir (atlama
+                // serisi ayrı, W10D madde 8).
                 if (!_strandedErrorLogged)
                 {
                     _strandedErrorLogged = true;
@@ -688,10 +695,19 @@ public sealed class CustomerChangesPullService
                 }
                 else
                     _log.LogWarning("Takılı bekleyen yönlendirmelerin yerel bakımı yine başarısız ({Error}); sonraki turda yeniden",
-                        ex.GetType().Name);
+                        ErrorKind(ex));
             }
         }
     }
+
+    /// <summary>Yerel bakımın atlama uyarısındaki hata türü (W10D madde 8): türün adı, SQLite hatasında <c>SqliteErrorCode</c> da.
+    /// İleti yazılmaz (kişi verisi taşıyabilir).</summary>
+    private static string ErrorKind(Exception? ex) => ex switch
+    {
+        null => "bilinmiyor",
+        SqliteException s => $"{nameof(SqliteException)}, SQLite {s.SqliteErrorCode}",
+        _ => ex.GetType().Name,
+    };
 
     // ── takılan öğe (I-1) ────────────────────────────────────────────────
 
