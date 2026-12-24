@@ -25,8 +25,10 @@ export default function DataDeletionTr() {
       </p>
       <p>
         Yayıncıların müşteri, sipariş ve kayıt formu kayıtlarında veri sorumlusu ilgili yayıncıdır; {BRAND} bu kayıtları
-        yayıncı adına tutar (<a href="/gizlilik-politikasi/">Gizlilik Politikası</a>, Bölüm 1.3 ve 1.6). Başvuruları en
-        geç 30 gün içinde sonuçlandırır, sonucu yazılı olarak ya da e-postayla bildiririz.
+        yayıncı adına tutar (<a href="/gizlilik-politikasi/">Gizlilik Politikası</a>, Bölüm 1.3 ve 1.6). Havale
+        eşleştirmesinin doğruluk ölçümünde (Gizlilik Politikası, Bölüm 1.3 ve 1.4) ise veri sorumlusu {BRAND}'tir; bu
+        amaca ilişkin başvuruları doğrudan biz sonuçlandırırız. Başvuruları, bize ulaştığı günden başlayarak en geç 30
+        gün içinde sonuçlandırır, sonucu yazılı olarak ya da e-postayla bildiririz.
       </p>
 
       <h2>1. Facebook üzerinden toplanan veriler</h2>
@@ -58,8 +60,9 @@ export default function DataDeletionTr() {
         </li>
         <li>
           Hesabınızın ve ilişkili verilerin silinmesi için kayıtlı e-posta
-          adresinizden <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> adresine yazın. Talebinizi doğruladıktan
-          sonra <strong>en geç 30 gün içinde</strong> sonuçlandırırız. Neyin silinip neyin kaldığı Bölüm 3'te yazar.
+          adresinizden <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> adresine yazın. Talebinizi <strong>en geç
+          30 gün içinde</strong> sonuçlandırırız; süre talebin bize ulaştığı günden işler. Neyin silinip neyin kaldığı
+          Bölüm 3'te yazar.
         </li>
         <li>
           Bir müşterinizin silme talebini de bize iletebilirsiniz; talebi sizinle birlikte en geç 30 gün içinde
@@ -93,7 +96,18 @@ export default function DataDeletionTr() {
         <li>
           Sunucu veritabanının şifrelenmiş gecelik yedekleri 30 gün saklanır; silinen kayıtlar bu yedeklerde, yedeğin
           süresi dolana kadar kalır. Masaüstü yedeklerinin Cloudflare R2'deki kopyası sonraki gecelik eşitlemede
-          silinir. Çok sayıda yedek birden silindiğinde bu silme, yöneticinin elle onayıyla tamamlanır.
+          silinir. Sunucudaki yedek sayısı R2'dekinin yarısının altına düştüğünde eşitleme güvenlik için durur; bu
+          durumda R2'deki silme yöneticinin elle onayıyla tamamlanır.
+        </li>
+        <li>
+          Müşterilerinizin SMS izin kayıtları (İYS) hemen silinmez. Güncel izin kaydı 30 gün sonra, izin ve ret
+          işlemlerinin ispat kayıtları (telefon numarası, zaman, IP adresi ve tarayıcı bilgisi) 3 yıl sonra silinir. 3
+          yıllık süre Ticari İletişim ve Ticari Elektronik İletiler Hakkında Yönetmelik m. 13'ten gelir.
+        </li>
+        <li>
+          Müşterilerinizin dekont gönderim kayıtları (gönderim zamanı ve sonucu) silinmez; dolandırıcılığa karşı denetim
+          izi olarak kalır. Bu kayıtlarda dekonttan okunan metin gönderimden 30 gün, IP adresi ve tarayıcı bilgisi 90
+          gün sonra silinir.
         </li>
         <li>
           Silme işleminin yönetim kaydı, silmenin izlenebilmesi için hesabınızın e-posta adresiyle birlikte 24 ay
@@ -122,16 +136,34 @@ export default function DataDeletionTr() {
         </li>
         <li>Siparişlerdeki görünen adınız ve yorum metni.</li>
         <li>Ödeme kayıtlarındaki ödeyen adı, dekonttan okunan ödeme alıcısı bilgileri ve dekont dosyalarınız.</li>
+        <li>Dekont gönderim kayıtlarındaki okunan metin, IP adresi ve tarayıcı bilgisi.</li>
         <li>
-          Size bağlanmış havalelerin açıklama metni, gönderen adı, bankanın gönderdiği kaydın kopyası ve IBAN bağları.
+          Size bağlanmış havalelerin açıklama metni (açıklamada geçen gönderen adı dahil), bankanın gönderdiği kaydın
+          kopyası ve IBAN bağları.
         </li>
       </ul>
       <p>Kalanlar ve nedenleri:</p>
       <ul>
         <li>Kullanıcı adınız ile ürün kodu, fiyat, tutar, tarih ve banka referansı mali kayıt olarak kalır.</li>
         <li>Dekontlarınızın tek yönlü özeti, aynı dekontun yeniden yüklenmesini önlemek için kalır.</li>
+        <li>Dekont gönderim kayıtlarınızın zamanı ve sonucu, dolandırıcılığa karşı denetim izi olarak kalır.</li>
+        <li>
+          Size bağlanmış havalelerin tutarı, tarihi, IBAN'ın maskeli hâli ve özeti, yayıncının banka hareketi kaydı
+          olarak kalır ve işlem tarihinden 180 gün sonra silinir.
+        </li>
         <li>
           Yayıncının notları (yayıncının kendi iş kaydı) ve kara liste bilgisi (dolandırıcılığa karşı koruma) silinmez.
+        </li>
+        <li>
+          Kayıtlarınızı birbirine bağlayan grup bilgisi ve alıcı ödemeli gönderim işareti silinmez; bunlar ad, iletişim
+          ya da adres bilgisi içermez.
+        </li>
+        <li>
+          SMS izin kayıtları (İYS) silinmez. Talep, bağlı olduğunuz her yayıncı için SMS izninizi geri çeker ve bunu
+          telefon numaranız, zaman, IP adresi ve tarayıcı bilgisiyle kaydeder. Güncel izin kaydı, yayıncının SMS hesabı
+          kapatıldıktan ya da hesabı silindikten (ayrılış) 30 gün sonra; ispat kayıtları ayrılıştan 3 yıl sonra silinir.
+          3 yıllık süre Ticari İletişim ve Ticari Elektronik İletiler Hakkında Yönetmelik m. 13'ten gelir. Yayıncısı
+          belirlenemeyen ispat kayıtları kendiliğinden silinmez.
         </li>
         <li>
           Kayıt formuyla gönderdiğiniz bilgilerin sunucudaki kaydı bu talep ile silinmez; yayıncının hesabı silinene
@@ -157,10 +189,21 @@ export default function DataDeletionTr() {
           yayıncıya iletir ve yayıncıyla birlikte sonuçlandırırız.
         </li>
         <li>
+          Kayıtlı e-posta adresiniz yoksa başvurunuzu yazılı olarak posta adresimize, KEP adresimize ya da güvenli
+          elektronik imza veya mobil imzayla da gönderebilirsiniz. Bütün başvuru
+          yolları <a href="/gizlilik-politikasi/">Gizlilik Politikası</a> Bölüm 6'da yazar.
+        </li>
+        <li>
           Banka hareketlerindeki bilgileriniz için (Gizlilik Politikası Bölüm 1.4) başvurunuza IBAN'ınızı ekleyin.
-          Kimliğiniz ve IBAN'ın size ait olduğu doğrulanınca {BRAND}'teki havalelerinizin açıklama metni, gönderen adı,
-          bankanın gönderdiği kaydın kopyası ve IBAN bağları silinir. Tutar, tarih ile IBAN'ın maskeli hâli ve özeti
-          kalır. Bu başvuruyu da yayıncıyla birlikte sonuçlandırırız.
+          Kimliğiniz ve IBAN'ın size ait olduğu doğrulanınca {BRAND}'teki havalelerinizin açıklama metni (açıklamada
+          geçen gönderen adı dahil), bankanın gönderdiği kaydın kopyası ve IBAN bağları silinir. Tutar, tarih ile
+          IBAN'ın maskeli hâli ve özeti kalır; bunlar işlem tarihinden 180 gün sonra silinir. Bu başvuruyu da yayıncıyla
+          birlikte sonuçlandırırız.
+        </li>
+        <li>
+          Kayıt formunda SMS izni verdiyseniz SMS izin kayıtları (İYS) bu yolla silinmez. Güncel izin kaydı, yayıncının
+          SMS hesabı kapatıldıktan ya da hesabı silindikten (ayrılış) 30 gün sonra; ispat kayıtları (telefon, zaman, IP
+          adresi ve tarayıcı bilgisi) ayrılıştan 3 yıl sonra silinir.
         </li>
         <li>
           Havaleye bağlı dekont kayıtlarındaki bilgiler ve onaylı ödeme kayıtları bu yolla silinmez; gerekçesini size

@@ -24,28 +24,31 @@ export default function DataDeletionEn() {
         <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>
       </p>
       <p>
-        For the customer, order and registration form records of operators, the relevant operator is the data
-        controller; {BRAND} keeps these records on the operator&apos;s behalf (<a href="/en/privacy-policy/">Privacy
-        Policy</a>, Sections 1.3 and 1.6). We conclude requests within 30 days at the latest and reply in writing or by
-        email.
+        For the customer, order and registration form records of broadcasters, the relevant broadcaster is the data
+        controller; {BRAND} keeps these records on the broadcaster&apos;s behalf (<a href="/en/privacy-policy/">Privacy
+        Policy</a>, Sections 1.3 and 1.6). For measuring the accuracy of bank-transfer matching (Privacy Policy,
+        Sections 1.3 and 1.4), however, {BRAND} is the data controller; we conclude requests about this purpose
+        ourselves. We conclude requests within 30 days at the latest, counted from the day they reach us, and reply in
+        writing or by email.
       </p>
 
       <h2>1. Data obtained via Facebook</h2>
-      <p>On the operator&apos;s own Facebook Page live broadcast, {BRAND}:</p>
+      <p>On the broadcaster&apos;s own Facebook Page live broadcast, {BRAND}:</p>
       <ul>
         <li>reads live <strong>comment text</strong> (to take orders),</li>
-        <li>receives the commenter&apos;s Facebook-provided <strong>name and page-scoped
-          ID (PSID)</strong>,</li>
-        <li>stores the <strong>Page access token</strong> granted via Facebook Login
-          (encrypted, on the operator&apos;s machine).</li>
+        <li>receives the commenter&apos;s Facebook-provided <strong>name and page-scoped ID (PSID)</strong>,</li>
+        <li>
+          stores the <strong>Page access token</strong> granted via Facebook Login (encrypted, on the broadcaster&apos;s
+          machine).
+        </li>
       </ul>
       <p>
         The live chat stream itself is transient and is deleted when the app is closed. However, the <strong>customer
-        record and order/label</strong> derived from a comment are retained on the operator&apos;s computer and in the
-        copy on the {BRAND} server, so the operator can run their business.
+        record and order/label</strong> derived from a comment are retained on the broadcaster&apos;s computer and in
+        the copy on the {BRAND} server, so the broadcaster can run their business.
       </p>
 
-      <h2>2. If you are the operator (OrderDeck user)</h2>
+      <h2>2. If you are a broadcaster (OrderDeck user)</h2>
       <ul>
         <li>
           You can <strong>cancel</strong> orders and edit customer notes from the <strong>Customer
@@ -56,8 +59,8 @@ export default function DataDeletionEn() {
         </li>
         <li>
           To delete your account and associated data, email <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> from
-          your registered email address. After verifying your request, we conclude it <strong>within 30 days at the
-          latest</strong>. What is deleted and what remains is described in Section 3.
+          your registered email address. We conclude your request <strong>within 30 days at the latest</strong>, counted
+          from the day it reaches us. What is deleted and what remains is described in Section 3.
         </li>
         <li>
           You can also forward a deletion request from one of your customers to us; we conclude it together with you
@@ -65,7 +68,7 @@ export default function DataDeletionEn() {
         </li>
       </ul>
 
-      <h2>3. When an operator account is deleted</h2>
+      <h2>3. When a broadcaster account is deleted</h2>
       <p>Deleted:</p>
       <ul>
         <li>Your license, customer, order, payment, catalog, bank and registration form records on the server.</li>
@@ -91,8 +94,20 @@ export default function DataDeletionEn() {
         <li>
           Encrypted nightly backups of the server database are kept for 30 days; deleted records remain in these backups
           until the backup expires. The copy of desktop backups in Cloudflare R2 is deleted in the next nightly
-          synchronisation. When many backups are deleted at once, this deletion is completed with an
-          administrator&apos;s manual approval.
+          synchronisation. When the number of backups on the server falls below half of the number in R2, the
+          synchronisation stops as a safeguard; the deletion in R2 is then completed with an administrator&apos;s manual
+          approval.
+        </li>
+        <li>
+          Your customers&apos; SMS consent records (İYS) are not deleted immediately. The current consent record is
+          deleted 30 days later, and the proof records of consents and refusals (phone number, time, IP address and
+          browser information) 3 years later. The 3-year period comes from Article 13 of the Regulation on Commercial
+          Communication and Commercial Electronic Messages.
+        </li>
+        <li>
+          Your customers&apos; receipt submission records (the time and outcome of the submission) are not deleted; they
+          remain as an audit trail against fraud. In these records, the text read from the receipt is deleted 30 days
+          after submission, and the IP address and browser information after 90 days.
         </li>
         <li>
           The administrative record of the deletion is kept with your account&apos;s email address for 24 months, so
@@ -116,8 +131,8 @@ export default function DataDeletionEn() {
           notification registrations and support requests.
         </li>
         <li>
-          The full name, display name, phone, email, address, Turkish national ID number and consents in the operator
-          records linked to your account. The deletion decision is also passed on to the operator&apos;s computers.
+          The full name, display name, phone, email, address, Turkish national ID number and consents in the broadcaster
+          records linked to your account. The deletion decision is also passed on to the broadcaster&apos;s computers.
         </li>
         <li>Your display name and comment text in orders.</li>
         <li>
@@ -125,21 +140,41 @@ export default function DataDeletionEn() {
           receipt files.
         </li>
         <li>
-          The description text, sender name, the copy of the record sent by the bank and the IBAN links of transfers
-          linked to you.
+          The text read from receipts, the IP address and the browser information in your receipt submission records.
+        </li>
+        <li>
+          The description text (including any sender name in the description), the copy of the record sent by the bank
+          and the IBAN links of transfers linked to you.
         </li>
       </ul>
       <p>What remains, and why:</p>
       <ul>
         <li>Your username and the product code, price, amount, date and bank reference remain as financial records.</li>
         <li>A one-way hash of your receipts remains, to prevent the same receipt from being uploaded again.</li>
+        <li>The time and outcome of your receipt submissions remain as an audit trail against fraud.</li>
         <li>
-          The operator&apos;s notes (the operator&apos;s own business record) and blacklist status (protection against
-          fraud) are not deleted.
+          The amount, date, and the masked form and hash of the IBAN of transfers linked to you remain as the
+          broadcaster&apos;s bank transaction record, and are deleted 180 days after the transaction date.
+        </li>
+        <li>
+          The broadcaster&apos;s notes (the broadcaster&apos;s own business record) and blacklist status (protection
+          against fraud) are not deleted.
+        </li>
+        <li>
+          The group key linking your records and the recipient-pays shipping mark are not deleted; they contain no name,
+          contact or address information.
+        </li>
+        <li>
+          SMS consent records (İYS) are not deleted. The request withdraws your SMS consent for each broadcaster you are
+          linked to and records this with your phone number, the time, IP address and browser information. The current
+          consent record is deleted 30 days after the broadcaster&apos;s SMS account is closed or its account is deleted
+          (departure), and the proof records 3 years after the departure. The 3-year period comes from Article 13 of the
+          Regulation on Commercial Communication and Commercial Electronic Messages. Proof records whose broadcaster
+          cannot be determined are not deleted automatically.
         </li>
         <li>
           The server record of the information you sent with a registration form is not deleted by this request; it
-          remains until the operator&apos;s account is deleted.
+          remains until the broadcaster&apos;s account is deleted.
         </li>
         <li>Deleted information remains in backups taken earlier until that backup is deleted.</li>
         <li>
@@ -150,21 +185,33 @@ export default function DataDeletionEn() {
 
       <h2>5. If you do not have an app account (viewer, commenter or buyer who filled in a registration form)</h2>
       <p>
-        If you commented on an operator&apos;s live broadcast, joined their giveaway or filled in their registration
-        form, that operator is the data controller for your records.
+        If you commented on a broadcaster&apos;s live broadcast, joined their giveaway or filled in their registration
+        form, that broadcaster is the data controller for your records.
       </p>
       <ul>
-        <li>You can contact the <strong>operator (Page owner)</strong> directly.</li>
+        <li>You can contact the <strong>broadcaster (Page owner)</strong> directly.</li>
         <li>
           You can also send your request to us: email <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> with the
           platform and your username (on Facebook, your name and any comment details). We forward your request to the
-          relevant operator and conclude it together with them.
+          relevant broadcaster and conclude it together with them.
+        </li>
+        <li>
+          If you do not have a registered email address, you can also send your request in writing to our postal
+          address, to our KEP address, or with a secure electronic signature or mobile signature. All application
+          channels are listed in Section 6 of the <a href="/en/privacy-policy/">Privacy Policy</a>.
         </li>
         <li>
           For your data in bank transactions (Privacy Policy Section 1.4), add your IBAN to your request. Once your
-          identity and your ownership of the IBAN are verified, the description text, sender name, the copy of the
-          record sent by the bank and the IBAN links of your transfers held by {BRAND} are deleted. The amount, date and
-          the masked form and hash of the IBAN remain. We conclude this request together with the operator as well.
+          identity and your ownership of the IBAN are verified, the description text (including any sender name in the
+          description), the copy of the record sent by the bank and the IBAN links of your transfers held by {BRAND} are
+          deleted. The amount, date, and the masked form and hash of the IBAN remain; they are deleted 180 days after
+          the transaction date. We conclude this request together with the broadcaster as well.
+        </li>
+        <li>
+          If you gave SMS consent on a registration form, the SMS consent records (İYS) are not deleted this way. The
+          current consent record is deleted 30 days after the broadcaster&apos;s SMS account is closed or its account is
+          deleted (departure), and the proof records (phone, time, IP address and browser information) 3 years after the
+          departure.
         </li>
         <li>
           Information in receipt records linked to a transfer and approved payment records are not deleted this way; we
