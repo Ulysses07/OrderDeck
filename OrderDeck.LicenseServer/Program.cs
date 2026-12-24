@@ -202,10 +202,19 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.PersonScopeReader>();
         // Yanlış yazılmış adı düzelt (spec 2026-12-22 §17): kapatma anahtarı (CustomerUsernameFix__Enabled, varsayılan
         // false) yalnız aday arama, önizleme ve uygulamayı açar; okuyanlar her istekte IOptionsMonitor ile okur. Takma ad
-        // okuyucusu anahtardan bağımsızdır (§9).
-        builder.Services.Configure<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions>(
-            builder.Configuration.GetSection(
-                OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions.Section));
+        // okuyucusu anahtardan bağımsızdır (§9). Aynı bölümün iki kilit bütçesi açılışta doğrulanır (0 < bütçe <= 30 sn):
+        // çıplak sayı gün demektir ("2" = 2 gün, bekleyen istek bağlantıyı günlerce tutardı), 0 ya da eksi bütçe, kilit
+        // tutuluyken beklemeden busy verirdi; sunucu açılmaz, deploy geri alınır. Anahtarın okunuşu değişmez.
+        builder.Services.AddOptions<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions>()
+            .Bind(builder.Configuration.GetSection(
+                OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions.Section))
+            .Validate(o => OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions
+                    .IsValidLockTimeout(o.LockTimeout),
+                "CustomerUsernameFix:LockTimeout 0'dan büyük ve en çok 30 sn olmalı (biçim hh:mm:ss; çıplak sayı gün demektir).")
+            .Validate(o => OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions
+                    .IsValidLockTimeout(o.PaymentRequestLockTimeout),
+                "CustomerUsernameFix:PaymentRequestLockTimeout 0'dan büyük ve en çok 30 sn olmalı (biçim hh:mm:ss; çıplak sayı gün demektir).")
+            .ValidateOnStart();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameAliasReader>();
         // Kimlik kuralı (spec 2026-12-22 §7): panel listesi, kartı ve genel arama, takma ada eşleşen taşınan siparişin
         // kimliği yerine asıl kaydınkini gösterir; takma ad okuyucusu gibi anahtardan bağımsızdır.

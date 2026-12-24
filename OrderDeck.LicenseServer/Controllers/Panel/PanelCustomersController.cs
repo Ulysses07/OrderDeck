@@ -45,12 +45,13 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///
 /// <para><b>Yazım düzeltme alanı (<c>usernameFix</c>; spec 2026-12-22 §9 #9, §15; plan Görev 13).</b> Kart, düzeltmenin
 /// girişini ve kişinin "eski yazım" satırlarını taşır (<see cref="UsernameFixCardDto"/>); kural
-/// <see cref="UsernameFixCardAsync"/>'tedir. Yazım düzeltmesinin kapatma anahtarından bağımsızdır.</para>
+/// <see cref="UsernameFixCard"/>'tadır. Yazım düzeltmesinin kapatma anahtarından bağımsızdır.</para>
 ///
 /// <para><b>Kimlik kuralı (spec 2026-12-22 §7; plan Görev 14).</b> Kimliği siparişten okunan kişide (tek hesaplı, siparişli)
 /// en yeni sipariş kişinin asıl kaydına hedeflenen bir takma adın yazımını taşıyorsa (düzeltmenin R'ye taşıdığı T siparişi)
-/// kimlik asıl kaydınkidir (<see cref="UsernameIdentityRule"/>; liste sayfası başına tek takma ad sorgusu). Gruplu ve
-/// siparişsiz kişi zaten temsil satırının projeksiyonundan okunur. Anahtardan bağımsızdır.</para>
+/// kimlik asıl kaydınkidir (<see cref="UsernameIdentityRule"/>; liste sayfası başına tek takma ad sorgusu, ad sıralı büyük
+/// listede 1000'lik parça başına bir: o sıralamada kural süzülen bütün satırlara uygulanır). Gruplu ve siparişsiz kişi zaten
+/// temsil satırının projeksiyonundan okunur. Anahtardan bağımsızdır.</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/customers")]
@@ -64,19 +65,17 @@ public sealed class PanelCustomersController : ControllerBase
     private readonly CustomerIdResolver _customerIds;
     private readonly PersonScopeReader _persons;
     private readonly IOptionsMonitor<CustomerPersonScopeOptions> _personOptions;
-    private readonly UsernameAliasReader _aliases;
     private readonly IOptionsMonitor<CustomerUsernameFixOptions> _fixOptions;
     private readonly UsernameIdentityRule _identityRule;
 
     public PanelCustomersController(LicenseDbContext db, CustomerIdResolver customerIds, PersonScopeReader persons,
-        IOptionsMonitor<CustomerPersonScopeOptions> personOptions, UsernameAliasReader aliases,
-        IOptionsMonitor<CustomerUsernameFixOptions> fixOptions, UsernameIdentityRule identityRule)
+        IOptionsMonitor<CustomerPersonScopeOptions> personOptions, IOptionsMonitor<CustomerUsernameFixOptions> fixOptions,
+        UsernameIdentityRule identityRule)
     {
         _db = db;
         _customerIds = customerIds;
         _persons = persons;
         _personOptions = personOptions;
-        _aliases = aliases;
         _fixOptions = fixOptions;
         _identityRule = identityRule;
     }
@@ -599,7 +598,7 @@ public sealed class PanelCustomersController : ControllerBase
                 m.Purged ? null : CustomerIdentity.HandleOf(m.Platform, m.Username, m.DisplayName, m.DisplayName, m.FullName),
                 m.Purged)).ToList();
         var personName = PersonName(members.Select(m => (m.Purged, m.FullName, m.DisplayName)));
-        var usernameFix = await UsernameFixCardAsync(located?.LicenseId, members, ct);
+        var memberIds = members.Select(m => m.Id).ToList();
 
         // Kişinin bütün order'ları (kopya anahtarlılar dahil) — display info için
         // ilkini almaya yetecek kadar projeksiyon.
@@ -630,7 +629,7 @@ public sealed class PanelCustomersController : ControllerBase
                 Handle: CustomerIdentity.HandleOf(representative.Platform, representative.Username, null,
                     representative.DisplayName, representative.FullName),
                 Identities: identities,
-                UsernameFix: usernameFix));
+                UsernameFix: UsernameFixCard(await _identityRule.ReadAliasesAsync(licenseIds, memberIds, ct), members)));
         }
 
         // Display identity — order satırlarından en güncel (UpdatedAt en yeni)
@@ -642,12 +641,18 @@ public sealed class PanelCustomersController : ControllerBase
             .OrderByDescending(o => o.UpdatedAt)
             .Select(o => new { o.DisplayName, o.Username, o.Platform })
             .FirstAsync(ct);
+        // Kişinin takma adları tek okumada, en yeni siparişten SONRA (liste ve arama gibi): kart alanı etkinleri gösterir,
+        // kimlik kuralı kaldırılmışları da sayar. Düzeltme takma adı ve T'nin siparişinin taşınmasını birlikte commit eder;
+        // RCSI'da her komut kendi anlık görüntüsünü görür. Bu sırayla taşınan siparişi gören kart takma adı da görür; ters
+        // sırada arada commit olan bir düzeltme kartı takma adsız ve eski yazımlı gösterirdi.
+        var aliases = await _identityRule.ReadAliasesAsync(licenseIds, memberIds, ct);
+        var usernameFix = UsernameFixCard(aliases, members);
         (string? DisplayName, string Username, string Platform) identity;
         if (person.IsGrouped && representative is not null)
             identity = (personName, representative.Username, representative.Platform);
         else
         {
-            var (platform, username, displayName) = (await _identityRule.LoadAsync(licenseIds, [person.Representative], ct))
+            var (platform, username, displayName) = (await _identityRule.LoadAsync(licenseIds, aliases, ct))
                 .Resolve(person.Representative, latestOrder.Platform, latestOrder.Username, latestOrder.DisplayName);
             identity = (displayName, username, platform);
         }
@@ -770,30 +775,25 @@ public sealed class PanelCustomersController : ControllerBase
     /// anahtarından (<see cref="CustomerUsernameFixOptions.Enabled"/>, her istekte) bağımsız döner: anahtar kapalıyken düzeltme
     /// girişi yoktur (<c>fixEnabled</c> false, aday yok) ama kişinin "eski yazım" satırları gelir; alan yalnız anahtar kapalı ve
     /// etkin takma ad yokken null. Adaylar kişinin zaten okunmuş üyelerinden çıkar (üyeler asıl kayıttır: canlı ve
-    /// <c>CreatedByShopper</c> olmayanlar); tek ek sorgu takma adlardır (<see cref="UsernameAliasReader.OfTargetsAsync"/>,
-    /// yalnız kaldırılmamışlar, anahtar takma adın güncel asıl kaydıdır). O asıl kayıt kişinin bir üyesidir: hedefin tanıtıcısı
-    /// üyenin projeksiyonundan, kartın tanıtıcı kuralıyla. KVKK ile silinmiş hedefte iki tanıtıcı da
-    /// <see cref="CustomerIdentity.PurgedText"/>'tir: silinmiş üyenin hesabı karta taşınmaz, eski yazımı da onun adının bir
-    /// biçimidir. Kişinin projeksiyonu yoksa (GUID'siz ya da tanınmayan anahtar) üye yoktur: aday ve takma ad da yok.
+    /// <c>CreatedByShopper</c> olmayanlar); tek ek sorgu takma adlardır ve kimlik kuralıyla ortaktır
+    /// (<see cref="UsernameIdentityRule.ReadAliasesAsync"/>, kaldırılmışlar dahil): satırlar yalnız kaldırılmamışlardır, anahtar
+    /// takma adın güncel asıl kaydıdır. O asıl kayıt kişinin bir üyesidir: hedefin tanıtıcısı üyenin projeksiyonundan, kartın
+    /// tanıtıcı kuralıyla. KVKK ile silinmiş hedefte iki tanıtıcı da <see cref="CustomerIdentity.PurgedText"/>'tir: silinmiş
+    /// üyenin hesabı karta taşınmaz, eski yazımı da onun adının bir biçimidir. Kişinin projeksiyonu yoksa (GUID'siz ya da
+    /// tanınmayan anahtar) üye yoktur: okuma sorgu atmaz, aday ve takma ad da yok.
     /// </summary>
-    /// <param name="licenseId">Kişinin lisansı; kart kiracının lisansında bir projeksiyona çözülmediyse null.</param>
+    /// <param name="read">Kişinin üyelerinin takma adları (<see cref="UsernameIdentityRule.ReadAliasesAsync"/>).</param>
     /// <param name="members">Kişinin üyeleri, temsil kuralı sırasında (<see cref="LoadMembersAsync"/>).</param>
-    /// <param name="ct">İptal.</param>
-    private async Task<UsernameFixCardDto?> UsernameFixCardAsync(
-        Guid? licenseId, List<MemberNames> members, CancellationToken ct)
+    private UsernameFixCardDto? UsernameFixCard(UsernameRuleAliases read, List<MemberNames> members)
     {
         var enabled = _fixOptions.CurrentValue.Enabled;
-        var aliases = new List<UsernameAliasDto>();
-        if (licenseId is { } license && members.Count > 0)
-        {
-            var byTarget = await _aliases.OfTargetsAsync([license], members.Select(m => m.Id).ToList(),
-                includeRemoved: false, ct);
-            aliases = members
-                .SelectMany(target => byTarget[target.Id].Select(alias => AliasRow(alias, target)))
-                .OrderBy(a => a.CreatedAt)
-                .ThenBy(a => a.AliasId)
-                .ToList();
-        }
+        var aliases = members
+            .SelectMany(target => read.ByTarget[target.Id]
+                .Where(alias => alias.RemovedAt == null)
+                .Select(alias => AliasRow(alias, target)))
+            .OrderBy(a => a.CreatedAt)
+            .ThenBy(a => a.AliasId)
+            .ToList();
 
         if (!enabled && aliases.Count == 0) return null;
         var candidates = enabled

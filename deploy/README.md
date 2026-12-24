@@ -221,9 +221,23 @@ OrderReturns__MinClientVersion=
 # uygulama uçlarını açar: kapalıyken onlar 404 döner ve kartta düzeltme girişi
 # çıkmaz. Takma adları kapatmaz: takma ad bakışı (form, senkron itişi, Shopper),
 # kartın "eski yazım" satırı ve çakışma uyarısı, Kaldır ve kimlik kuralı her
-# zaman çalışır; yapılmış düzeltmeler ve taşınan siparişler kalır. Açmak ya da
-# geri dönüşte kapatmak için `true`/`false` yaz ve
-# `docker compose up -d license-server`.
+# zaman çalışır; yapılmış düzeltmeler ve taşınan siparişler kalır.
+# ÖN KOŞUL: anahtar genel bir anahtardır; BÜTÜN lisansların bütün masaüstleri
+# 055'i taşıyan masaüstü sürümünde (ilk sürüm 0.9.16) olmadan true yapma. Eski
+# sürümdeki bilgisayar, hedefi yerelde olmayan yönlendirmeyi kaybeder: yanlış
+# yazılmış satır (T) orada öksüz kalır, gerçek hesabın (R) KVKK silmesi ona
+# ulaşmaz, aynı yazımlı başka bir kayıt inerse T ona karışabilir. Açmadan önce
+# her lisansta: (1) Admin → lisans → Aktivasyonlar'da ("Tümünü gör + yönet"
+# sayfası; Sürüm sütunu yalnız orada) Durum'u Aktif olan her cihazın Sürüm'ü
+# 0.9.16 ya da üstü (sürüm her lisans doğrulamasında güncellenir).
+# (2) `sales-sync off-broadcast status --license <id>` son 14 günde görülmüş ve
+# bilgisayarı iptal edilmemiş kopyaları sürümleriyle listeler (satırdaki hüküm
+# OffBroadcast:MinClientVersion'a göredir; `sürüm=` değerine bak), iptal
+# edilenleri yalnız sayar; listede 0.9.16'dan eski kopya yok.
+# `sales-sync status` bütün kopyaları basar ama iptal edilmiş bilgisayarı
+# ayırmaz, bu karar için tek başına yetmez. Şüphe kalırsa anahtar açılmaz.
+# Geri dönüşte false güvenlidir. Açmak ya da geri dönüşte kapatmak için
+# `true`/`false` yaz ve `docker compose up -d license-server`.
 CustomerUsernameFix__Enabled=
 
 # Şirket adına fatura (spec 2026-12-23 §7, §11). docker-compose.yml'de listeli;

@@ -5,8 +5,8 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 /// plan Görev 15; <see cref="UsernameFixCandidateReader.SearchAsync"/>): T'nin gerçek hesap adayları, sırayla, en çok
 /// <see cref="UsernameFixCandidateReader.MaxCandidates"/>. ASP.NET alanları camelCase yazar; boş değerli alanlar da yazılır.
 /// </summary>
-/// <param name="Items">Adaylar: T'nin grubunun üyeleri önce, sonra son sipariş yeniden eskiye (siparişsiz en sonda), sonra
-/// Id.</param>
+/// <param name="Items">Adaylar: T'nin grubunun üyeleri önce, sonra son sipariş yeniden eskiye (satışı olmayan en sonda:
+/// siparişsiz hesap da, yalnız satış dışı satırı olan hesap da), sonra Id.</param>
 public sealed record UsernameFixCandidatesDto(IReadOnlyList<UsernameFixCandidateDto> Items);
 
 /// <summary>
@@ -20,9 +20,10 @@ public sealed record UsernameFixCandidatesDto(IReadOnlyList<UsernameFixCandidate
 /// <param name="Handle">Gösterilecek tanıtıcı (<see cref="CustomerIdentity.HandleOf"/>); kullanıcı adı boş hesapta null.</param>
 /// <param name="DisplayName">Görünen ad: ad soyad, boşsa platform takma adı (kartın kuralı); kanal kimliği biçimindeki ad
 /// gösterilmez (<see cref="Domain.CustomerHandle.ReadableName"/>); yoksa null.</param>
-/// <param name="OrderCount">Bütün sipariş satırları, iptal edilmişler dahil (önizleme sütununun
-/// <see cref="UsernameFixSideDto.OrderCount"/>'u gibi).</param>
-/// <param name="LastOrderAt">En son siparişin eklenme anı; siparişsiz hesapta null.</param>
+/// <param name="OrderCount">Kartın satış tanımıyla sipariş sayısı (spec §16-1): basılmış, iptal edilmemiş, kargo ücreti ve
+/// onaysız yedek olmayan satırlar, adayın ve kopyalarının. Tek hesaplı kişide kartın sayısıyla aynıdır; gruplu kişinin kartı
+/// kişinin bütün üyelerini sayar.</param>
+/// <param name="LastOrderAt">Bu satırların en yenisinin eklenme anı; böyle satırı olmayan hesapta null.</param>
 /// <param name="PhoneMasked">Telefonun son 2 hanesi (<c>"*** ** 12"</c>); telefonsuz hesapta null.</param>
 /// <param name="SameGroup">Aday T'nin grubunun üyesi (aynı kişinin öbür hesabı): panel bunları hızlı seçim olarak üstte
 /// gösterir.</param>
@@ -171,6 +172,11 @@ public sealed record UsernameFixAccountDto(string CustomerId, string? Handle);
 /// <summary>
 /// Düzeltmeden sonra kartın ana hesabı (spec §7 "Birleştirme sonrası temsil satırı"): hesap, tanıtıcı ve kartın göstereceği
 /// ad. <see cref="DisplayName"/> boş olabilir: ad operatörün ad soyad seçimine bağlıysa null'dır, panel seçilen adı yazar.
+/// <see cref="Handle"/> ise her zaman ön seçimle (ad soyad çakışıyorsa T'ninki) hesaplanır ve kesin değer gibi gelir. Bilinen
+/// fark, seyrek: temsil satırı okunabilir adı olmayan, kanal kimlikli bir YouTube satırıysa tanıtıcı ada ya da ad soyada düşer
+/// (<see cref="CustomerIdentity.HandleOf"/>); operatör R'nin ad soyadını seçerse kart önizlemedekinden başka bir tanıtıcı
+/// gösterebilir. Sözleşme bilerek değişmez (seçime bağlı tanıtıcı bu durumda null'a çevrilmez); kuralı
+/// <c>UsernameFixPreviewService.TitleOf</c>.
 /// </summary>
 public sealed record UsernameFixRepresentativeDto(string CustomerId, string? Handle, string? DisplayName);
 
@@ -200,8 +206,8 @@ public sealed record UsernameFixCardDto(
 /// <param name="ConflictSeenAt">Eski yazımla ve farklı telefonla gelen son formun alınış anı; yoksa null.</param>
 /// <param name="TargetCustomerId">Takma adın güncel hedefi ("N" hex; spec §15'e ek): gruplu kartın başlığı temsil satırını
 /// gösterir, Kaldır onayı ise takma adın bağlı olduğu hesabı söyler.</param>
-/// <param name="TargetHandle">Hedefin tanıtıcısı; kullanıcı adı okunamayan hedefte null (panel "Bilinmeyen hesap"
-/// yazar).</param>
+/// <param name="TargetHandle">Hedefin tanıtıcısı; kullanıcı adı okunamayan hedefte null (panel Kaldır onayında hesap adı
+/// yazmaz: "bu hesaba"; silinmiş hedefte de aynı).</param>
 public sealed record UsernameAliasDto(
     Guid AliasId, string Platform, string Handle, DateTimeOffset CreatedAt, DateTimeOffset? ConflictSeenAt,
     string TargetCustomerId, string? TargetHandle);

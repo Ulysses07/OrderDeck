@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Domain;
@@ -16,7 +17,8 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// <summary>
 /// Kimlik kuralının sorguları gerçek SQL Server'da (spec 2026-12-22 §7, §20 "kimlik kuralının takma ad okuması"; plan Görev
 /// 14): liste sayfası takma adı kiracının bütün lisansları için tek sorguda okur (satır ya da lisans başına sorgu yok);
-/// hedeflerin projeksiyonu yalnız takma ad çıkınca okunur. Okumalar <see cref="ReadQueryHook"/>'la sayılır: kancanın koşulu
+/// hedeflerin projeksiyonu yalnız takma ad çıkınca okunur. Siparişli tek hesaplı kart da takma adı tek sorguda okur: kart
+/// alanı ve kural aynı okumayı paylaşır. Okumalar <see cref="ReadQueryHook"/>'la sayılır: kancanın koşulu
 /// her okuma komutunda sorulur, metni kaydeder ve hiç tutmaz, yani gövde hiç koşmaz. Davranışın ayrıntısı
 /// <see cref="PanelUsernameIdentityTests"/>'te. Testler kapatma anahtarı kapalıyken koşar; kimlikler ve adlar üretilir.
 /// </summary>
@@ -75,6 +77,77 @@ public sealed class PanelUsernameIdentityRelationalTests : IAsyncLifetime
         }
     }
 
+    /// <summary>
+    /// Siparişli tek hesaplı kart (bütün dal düzeltmesi madde 40): takma ad tablosuna tek sorgu gider. Kartın
+    /// <c>usernameFix</c> alanı ve kimlik kuralı aynı okumayı paylaşır (kaldırılmışlar dahil okunur, alan yalnız etkinleri
+    /// gösterir). Kart R'nin kimliğini gösterir.
+    /// </summary>
+    [Fact]
+    public async Task Siparisli_tek_hesapli_kart_takma_adi_tek_sorguda_okur()
+    {
+        var kit = await CreateAsync(_factory);
+        var pair = await MovedPairAsync(kit);
+        await kit.AliasAsync(pair.Wrong, pair.Real.Id);
+
+        var (raw, reads) = await CountedAsync(kit, $"/api/panel/customers/{Hex(pair.Real)}");
+
+        reads.Count(IsAliasRead).Should().Be(1, "kart alanı ve kimlik kuralı takma adları tek okumada paylaşır");
+        var card = JsonSerializer.Deserialize<JsonElement>(raw, Web);
+        (card.GetProperty("username").GetString(), card.GetProperty("displayName").GetString())
+            .Should().Be((pair.Real.Username, pair.Real.FullName), "kural kartta uygulanır");
+        card.GetProperty("usernameFix").GetProperty("aliases").GetArrayLength().Should().Be(1, "etkin takma ad kartta");
+    }
+
+    /// <summary>
+    /// Kartın okuma sırası (W7F incelemesi K2): kart takma adı en yeni siparişten sonra okur, liste ve arama gibi. RCSI'da her
+    /// komut kendi anlık görüntüsünü görür; düzeltme takma adı ve T'nin siparişinin taşınmasını birlikte commit eder. Kanca
+    /// düzeltmeyi kartın ilk sipariş okumasının hemen önünde yazar: kart taşınan siparişi de takma adı da görür, R'nin
+    /// kimliğini ve "eski yazım" satırını gösterir. Takma ad siparişlerden önce okunsaydı kart taşınan siparişi takma adsız
+    /// görür ve eski yazımı kimlik olarak gösterirdi.
+    /// </summary>
+    [Fact]
+    public async Task Kart_takma_adi_en_yeni_siparisten_sonra_okur()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var now = DateTimeOffset.UtcNow;
+        var real = await kit.RowAsync(realName, shape: r => r.FullName = $"ad-{Guid.NewGuid():N}");
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        await kit.OrderAsync(real, shape: o => o.UpdatedAt = now.AddDays(-2));
+        var moved = await kit.OrderAsync(wrong, shape: o => o.UpdatedAt = now.AddDays(-3));
+
+        _factory.Queries.Arm(
+            when: text => text.Contains("[Orders]", StringComparison.Ordinal),
+            before: async () =>
+            {
+                // Düzeltmenin yazdıkları: T kopya olur, siparişi R'ye UpdatedAt = now ile taşınır, takma ad R'ye bağlanır.
+                await kit.UpdateAsync(wrong, r => r.MergedIntoId = real.Id);
+                await kit.Sales.WithDbAsync(async db =>
+                {
+                    var order = await db.Orders.SingleAsync(o => o.Id == moved.Id);
+                    (order.CustomerId, order.UpdatedAt) = (Hex(real), DateTimeOffset.UtcNow);
+                });
+                await kit.AliasAsync(wrong, real.Id);
+            });
+        string raw;
+        try
+        {
+            using var resp = await kit.Sales.Client.GetAsync($"/api/panel/customers/{Hex(real)}");
+            raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        }
+        finally
+        {
+            _factory.Queries.Disarm();
+        }
+
+        var card = JsonSerializer.Deserialize<JsonElement>(raw, Web);
+        (card.GetProperty("username").GetString(), card.GetProperty("displayName").GetString())
+            .Should().Be((real.Username, real.FullName), "kart taşınan siparişi gördüyse takma adı da görür");
+        card.GetProperty("usernameFix").GetProperty("aliases").GetArrayLength()
+            .Should().Be(1, "aynı okumada eski yazım satırı da gelir");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private sealed record Pair(UsernameFixTestKit Kit, WpfCustomerProjection Real, WpfCustomerProjection Wrong);
@@ -101,6 +174,17 @@ public sealed class PanelUsernameIdentityRelationalTests : IAsyncLifetime
     /// komutlarının sayısı.</summary>
     private async Task<Counted> CountedListAsync(UsernameFixTestKit kit)
     {
+        var (raw, texts) = await CountedAsync(kit, "/api/panel/customers");
+        var rows = JsonSerializer.Deserialize<JsonElement>(raw, Web).GetProperty("customers").EnumerateArray()
+            .ToDictionary(
+                c => c.GetProperty("id").GetString()!,
+                c => (c.GetProperty("username").GetString(), c.GetProperty("displayName").GetString()));
+        return new Counted(rows, texts.Count(IsAliasRead), texts.Count);
+    }
+
+    /// <summary>Bir panel isteğinin ham gövdesi (200 olmalı) ve isteğin bütün okuma komutlarının metni.</summary>
+    private async Task<(string Raw, IReadOnlyList<string> Reads)> CountedAsync(UsernameFixTestKit kit, string path)
+    {
         var reads = new ConcurrentQueue<string>();
         _factory.Queries.Arm(
             when: text =>
@@ -112,7 +196,7 @@ public sealed class PanelUsernameIdentityRelationalTests : IAsyncLifetime
         string raw;
         try
         {
-            using var resp = await kit.Sales.Client.GetAsync("/api/panel/customers");
+            using var resp = await kit.Sales.Client.GetAsync(path);
             raw = await resp.Content.ReadAsStringAsync();
             resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
         }
@@ -120,14 +204,9 @@ public sealed class PanelUsernameIdentityRelationalTests : IAsyncLifetime
         {
             _factory.Queries.Disarm();
         }
-
-        var rows = JsonSerializer.Deserialize<JsonElement>(raw, Web).GetProperty("customers").EnumerateArray()
-            .ToDictionary(
-                c => c.GetProperty("id").GetString()!,
-                c => (c.GetProperty("username").GetString(), c.GetProperty("displayName").GetString()));
-        var texts = reads.ToList();
-        return new Counted(rows,
-            texts.Count(t => t.Contains("[CustomerUsernameAliases]", StringComparison.Ordinal)),
-            texts.Count);
+        return (raw, reads.ToList());
     }
+
+    /// <summary>Okuma komutu takma ad tablosuna mı gidiyor.</summary>
+    private static bool IsAliasRead(string text) => text.Contains("[CustomerUsernameAliases]", StringComparison.Ordinal);
 }

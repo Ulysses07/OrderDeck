@@ -22,12 +22,15 @@ jobs:
   #
   # matrix: sunucu test parçaları. Tek kaynak bu iki sayı. İlişkisel zincir
   # büyüdükçe (her yeni SQL Server testi ~4 sn) RELATIONAL_SHARDS artırılır;
-  # toplayıcının yazdığı parça süreleri dengesizliği gösterir.
+  # toplayıcının yazdığı parça süreleri dengesizliği gösterir. 4 → 6
+  # (2026-12-24): yazım düzeltme dalı (fix/yazim-hatasi-duzelt) zincire ~146
+  # SQL vakası ekledi; 4 parçada en yavaş parça (relational 2, tabanda 25 dk'ya
+  # kadar) license-server-shard'ın 30 dk'lık sınırının ~2 dk yakınına gelirdi.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      RELATIONAL_SHARDS: 4
+      RELATIONAL_SHARDS: 6
       INMEMORY_SHARDS: 2
     outputs:
       code: ${{ steps.code.outputs.code }}
@@ -176,7 +179,7 @@ jobs:
   # seçer (ORDERDECK_TEST_SHARD; TestHelpers/ShardingTestFramework.cs): kararlı
   # SHA-256 özeti, ilişkiselde metot, InMemory'de sınıf düzeyinde. Değişken
   # yoksa tam koşu — yerelde bir parçayı birebir üretmek için
-  # `ORDERDECK_TEST_SHARD=relational:0/4 dotnet test ...`.
+  # `ORDERDECK_TEST_SHARD=relational:0/6 dotnet test ...`.
   #
   # Her parça kendi derlemesini yapar: ayrı bir build işi + artifact akışa seri
   # ~2 dk eklerdi; repo public, dakikalar ölçümsüz.
@@ -191,9 +194,10 @@ jobs:
     # DB silmesi kritik yola ~15 dk ekledi, master'da iki koşu 60. dakikada
     # kesildi, deploy atlandı ve geri alma (#540) prod'a çıkamadı; silme arka
     # plana alındı (SqlServerContainerFixture).
-    # Parçalı dönemde bir parçanın beklenen süresi ~10 dk; 30 dk, beklenmedik bir
-    # yavaşlığın deploy'u (bu iş akışının başarısına bağlı) kilitlememesi için
-    # bol pay. Repo public: payın maliyeti yok.
+    # Parçalı dönemde ilişkisel parçalar 4 parçada 14-25 dk sürdü (2026-12), 6
+    # parçada daha kısa beklenir; güncel değer toplayıcının parça süreleri
+    # tablosundadır. 30 dk, beklenmedik bir yavaşlığın deploy'u (bu iş akışının
+    # başarısına bağlı) kilitlememesi için pay. Repo public: payın maliyeti yok.
     timeout-minutes: 30
     strategy:
       fail-fast: false

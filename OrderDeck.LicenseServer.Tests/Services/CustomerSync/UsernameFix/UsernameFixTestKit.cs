@@ -12,6 +12,7 @@ using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Privacy;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 using OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
@@ -29,6 +30,10 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 public sealed class UsernameFixTestKit
 {
     public const string Instagram = "instagram";
+
+    /// <summary>Kapatma anahtarının yapılandırma anahtarı (ortamda <c>CustomerUsernameFix__Enabled</c>): anahtarı açan test
+    /// fabrikaları ve kopya host'lar bunu kullanır (tek tanım).</summary>
+    public const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
 
     private readonly ApiFactory _factory;
 
@@ -80,6 +85,22 @@ public sealed class UsernameFixTestKit
             if (!others.Any(other => UsernameFixPhone.Same(phone, other))) return phone;
         }
     }
+
+    /// <summary>
+    /// Bekleyip başarması gereken gerçek SQL yarış testlerinin kilit bütçesi: düzeltmenin, Kaldır'ın, süpürmenin ve ödeme
+    /// isteğinin müşteri kilidi beklemesi (<see cref="CustomerUsernameFixOptions"/>). Üretim bütçesi (2 sn) yük altında bekleyen
+    /// tarafa yanlış nedenle <c>busy</c> döndürebilir; zaman aşımını sınayan testler üretim bütçesinde kalır.
+    /// </summary>
+    public static readonly TimeSpan WideLockTimeout = TimeSpan.FromSeconds(15);
+
+    /// <summary><see cref="WideLockTimeout"/>'un yapılandırma girdileri; fabrikanın <c>ExtraConfig</c>'ine eklenir.</summary>
+    public static IEnumerable<KeyValuePair<string, string?>> WideLockConfig =>
+    [
+        new($"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.LockTimeout)}",
+            WideLockTimeout.ToString("c")),
+        new($"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.PaymentRequestLockTimeout)}",
+            WideLockTimeout.ToString("c")),
+    ];
 
     /// <summary>Lisansın bir müşteri satırı; <paramref name="shape"/> kaydetmeden önce uygulanır (kopya, silinmiş, geçici). Adı
     /// verilmezse üretilir.</summary>
@@ -139,15 +160,18 @@ public sealed class UsernameFixTestKit
     /// <summary>
     /// Satıra açık ödeme isteği: devredilmiş yayında satırın 100'lük tek siparişi, iki saat önce istenmiş (kira kaydı,
     /// <c>Delivered</c>, <see cref="RunnerSeed.RequestAsync"/>), ödenmemiş: kalanı var, siparişi kargoya bağlı değil, süresi
-    /// geçmemiş. Üye satırın kendisidir; saklı kişi anahtarı RunnerSeed'inki (<c>c:</c> satır), açık istek soruları kaydı kişi
-    /// anahtarıyla değil üye kesişimiyle bulur. Kayıt.
+    /// geçmemiş. Üye satırın kendisidir; saklı kişi anahtarı üretimdeki gibidir (<see cref="PaymentPersonKey.ForCanonical"/>:
+    /// gruplu satırda <c>g:</c> grup, grupsuzda <c>c:</c> satır). Açık istek soruları kaydı kişi anahtarıyla değil üye
+    /// kesişimiyle bulur; anahtar yine de üretimin sakladığı değerdir, tespit anahtara kayarsa testler doğru nedenle düşer.
+    /// Kayıt.
     /// </summary>
     public async Task<Guid> OpenRequestAsync(WpfCustomerProjection row)
     {
         var hex = row.Id.ToString("N");
         var session = await Requests.SeedReleasedSessionAsync();
         var order = await Requests.SeedOrderAsync(hex, 100m, session);
-        return await RunnerSeed.RequestAsync(Sales, hex, session, [order], 0m, DateTimeOffset.UtcNow.AddHours(-2));
+        return await RunnerSeed.RequestAsync(Sales, hex, session, [order], 0m, DateTimeOffset.UtcNow.AddHours(-2),
+            row.GroupId);
     }
 
     /// <summary>Kapanmış istek: <see cref="OpenRequestAsync"/> gibi istenmiş, tutarın tamamı bir saat önce ödenmiş (kalan 0).
@@ -461,6 +485,42 @@ public sealed class UsernameFixTestKit
     /// <summary>Uygulama ucuna kiracının (ya da verilen) istemcisiyle gönderir.</summary>
     public Task<HttpResponseMessage> PostFixAsync(Guid wrongId, UsernameFixBody body, HttpClient? client = null) =>
         (client ?? Sales.Client).PostAsJsonAsync(FixPath(wrongId), body);
+
+    // ── Panel uçları ──────────────────────────────────────────────────────────
+    // Statik, ilk parametre kit: test sınıfları kiti using static ile alır, çağrı biçimi FixAsync(kit, …) değişmez.
+
+    /// <summary>
+    /// T → R düzeltmesi, panelin akışıyla (önizlemenin sürüm belirteçleri, sonra kiracının istemcisiyle gönderim); yazılan
+    /// takma adın Id'si. 200 dönmezse gövdeyle atar.
+    /// </summary>
+    public static async Task<Guid> FixAsync(UsernameFixTestKit kit, WpfCustomerProjection wrong, WpfCustomerProjection real)
+    {
+        using var resp = await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real));
+        var raw = await resp.Content.ReadAsStringAsync();
+        if (resp.StatusCode != HttpStatusCode.OK)
+            throw new InvalidOperationException($"Yazım düzeltmesi {(int)resp.StatusCode} döndü: {raw}");
+        return JsonSerializer.Deserialize<JsonElement>(raw).GetProperty("aliasId").GetGuid();
+    }
+
+    /// <summary>Takma adın Kaldır'ının yolu (<c>DELETE {customerId}/username-aliases/{aliasId}</c>): kartın hesabı ("N" hex) ve
+    /// takma adın Id'si (kart alanındaki biçimiyle).</summary>
+    public static string AliasPath(Guid customerId, Guid aliasId) =>
+        $"/api/panel/customers/{customerId:N}/username-aliases/{aliasId}";
+
+    /// <summary>Kiracının müşteri kartı (<c>GET api/panel/customers/{customerId}</c>): ham gövde ve ayrıştırılmış hâli. 200
+    /// dönmezse gövdeyle atar.</summary>
+    public static async Task<(string Raw, JsonElement Card)> CardRawAsync(UsernameFixTestKit kit, Guid customerId)
+    {
+        using var resp = await kit.Sales.Client.GetAsync($"/api/panel/customers/{customerId:N}");
+        var raw = await resp.Content.ReadAsStringAsync();
+        if (resp.StatusCode != HttpStatusCode.OK)
+            throw new InvalidOperationException($"Müşteri kartı {(int)resp.StatusCode} döndü: {raw}");
+        return (raw, JsonSerializer.Deserialize<JsonElement>(raw));
+    }
+
+    /// <summary>Kiracının müşteri kartı, ayrıştırılmış (<see cref="CardRawAsync"/>).</summary>
+    public static async Task<JsonElement> CardAsync(UsernameFixTestKit kit, Guid customerId) =>
+        (await CardRawAsync(kit, customerId)).Card;
 
     // ── Okuma ─────────────────────────────────────────────────────────────────
 

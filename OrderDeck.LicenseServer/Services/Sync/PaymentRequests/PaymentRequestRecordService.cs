@@ -3,8 +3,10 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using static OrderDeck.LicenseServer.Services.Sync.PaymentRequests.PaymentRequestRules;
 
@@ -34,17 +36,20 @@ public sealed class PaymentRequestRecordService
     private readonly LicenseDbContext _db;
     private readonly SalesReplicaService _replicas;
     private readonly PaymentPersonResolver _people;
+    private readonly IOptionsMonitor<CustomerUsernameFixOptions> _fixOptions;
     private readonly ILogger<PaymentRequestRecordService> _log;
 
     public PaymentRequestRecordService(
         LicenseDbContext db,
         SalesReplicaService replicas,
         PaymentPersonResolver people,
+        IOptionsMonitor<CustomerUsernameFixOptions> fixOptions,
         ILogger<PaymentRequestRecordService> log)
     {
         _db = db;
         _replicas = replicas;
         _people = people;
+        _fixOptions = fixOptions;
         _log = log;
     }
 
@@ -321,8 +326,8 @@ public sealed class PaymentRequestRecordService
     ///   (<see cref="PaymentPersonResolver"/>): öbür bilgisayarın <c>begin</c>'i kaydı PersonKey'den ya da üye
     ///   kesişiminden bulur ve <c>already-requested</c> sorusuna koyar. Üyeler = istemcinin asıl kayda çözülmüş kümesi ∪
     ///   sunucunun grubu.</item>
-    ///   <item>Kilit, <c>members-stale</c>, toplam ve kargo denetimi yok: olmuş bir isteğin olgusudur, yeni bir istek
-    ///   değil.</item>
+    ///   <item>Ödeme isteği kilidi (<c>payreq:</c>/<c>payreq-m:</c>), <c>members-stale</c>, toplam ve kargo denetimi yok: olmuş
+    ///   bir isteğin olgusudur, yeni bir istek değil. Tek kilit aşağıdaki müşteri satırı kilididir.</item>
     ///   <item>Anlar: <c>StartedAt</c> istemcinin <c>at</c>'i, şimdiye kırpılmış (bilgi ve gösterim); <c>FinishedAt</c>
     ///   sunucunun alış anı — sıralama sunucu saatiyle kalır, iki bilgisayarın saati karşılaştırılmaz.</item>
     ///   <item>Idempotent (<c>recordId</c>; özet <see cref="PaymentRequestHash.ComputeRecord"/>, sahip ayrıca
@@ -334,18 +339,25 @@ public sealed class PaymentRequestRecordService
     ///   baştan değerlendirir: kazananın satırı artık vardır.</item>
     ///   <item><b>Müşteri satırı kilidi</b> (yazım düzeltmesi spec'i 2026-12-22 §6 <c>open-payment-request</c>, §10): parti
     ///   tek işlemdir ve ilk iş olarak öğelerin GUID'li üyelerinin asıl kayıtlarını
-    ///   (<see cref="SalesCommandLock.CustomerResource"/>) PAYLAŞIMLI kipte, <see cref="PaymentRequestRules.CustomerLockTimeout"/>
-    ///   ile alır. Yazım düzeltmesi aynı satırları ÖZEL kipte tutarken açık istek denetimini yapar: ikisi serileşir, denetimle
-    ///   commit arasında T'ye <c>c:T</c> anahtarlı açık kayıt yazılamaz (bölünme). Kişiler kilit altında kurulur: düzeltme
-    ///   beklenirken commit ettiyse kayıt doğru sahibe (R'ye) yazılır. Yazılacak kayıtların bir üyesi kilitlenmemişse
-    ///   (arada birleştirme, istemcinin bilmediği grup üyesi) deneme geri alınır ve küme genişletilerek bir kez yinelenir;
+    ///   (<see cref="SalesCommandLock.CustomerResource"/>) PAYLAŞIMLI kipte,
+    ///   <see cref="CustomerUsernameFixOptions.PaymentRequestLockTimeout"/> (üretimde 2 sn) ile alır. Yazım düzeltmesi aynı
+    ///   satırları ÖZEL kipte tutarken açık istek denetimini yapar: ikisi serileşir, denetimle commit arasında T'ye <c>c:T</c>
+    ///   anahtarlı açık kayıt yazılamaz (bölünme). Kişiler kilit altında kurulur: düzeltme
+    ///   beklenirken commit ettiyse kayıt doğru sahibe (R'ye) yazılır. İlk küme sahiplerin sunucu gruplarını da taşır; yazılacak
+    ///   kayıtların bir üyesi yine kilitlenmemişse (arada birleştirme ya da grup değişikliği) deneme geri alınır ve küme
+    ///   genişletilerek bir kez yinelenir;
     ///   sürerse ya da kilit süresinde alınamazsa parti 409 <c>in-progress-elsewhere</c> alır, hiçbir şey yazılmaz ve
     ///   istemci partiyi kuyrukta tutup sonra yeniden gönderir. <b>Kilit sırası:</b> geri doldurma başka kilit almaz;
     ///   <c>begin</c> de bu kilidi ödeme isteği kilitlerinden önce alır.</item>
     /// </list>
     /// Parti en çok <see cref="PaymentRequestRules.MaxBackfillBatch"/> kayıt taşır: Ws'nin geçmiş yüklemesi aynı NAT
     /// arkasındaki PC'lerin 100 istek/dk/IP bütçesinde kalır (risk 9). <c>finish</c> bu kilidi almaz: yeni kayıt açmaz ve
-    /// kaydın kişisini, üyelerini değiştirmez.
+    /// kaydın kişisini, üyelerini değiştirmez. Kalan kenar bilinçli kabul edildi: <c>finish</c> var olan kaydın durumunu ve
+    /// tutarını yazar; Unconfirmed ve NetAmount'ı yazılmış, kalanı olmadığı için kapalı bir kaydı daha büyük NetAmount'lu
+    /// ikinci bir <c>finish</c> yeniden açık yapabilir. Bu, yazım düzeltmesinin açık istek denetimi ile commit'i arasına düşerse
+    /// T'nin <c>c:T</c> anahtarlı kaydı düzeltmeden sonra açık kalır. Yeni anahtar açılmaz; kapalıdan açığa geçiş yalnız
+    /// Unconfirmed kaydın yeniden bitirilmesinde olur (pencere dar, durum yapay; <c>UsernameFixSubjectReader.ReasonsAsync</c>
+    /// özeti).
     /// </summary>
     public async Task<PaymentRequestReply> BackfillAsync(
         Guid licenseId, PaymentRequestBackfillRequest request, string? userAgent, CancellationToken ct)
@@ -372,16 +384,23 @@ public sealed class PaymentRequestRecordService
     }
 
     /// <summary>
-    /// Partinin tek işlemi: önce müşteri satırı kilitleri (kilitsiz çözülen üyelerin asıl kayıtları), sonra kilit altında
-    /// değerlendirme ve kayıt (<see cref="BackfillOnceAsync"/>). Yazılacak bir üye kilitlenmemişse deneme geri alınır, küme
-    /// genişletilir ve en çok <see cref="PaymentRequestRules.MaxCustomerLockAttempts"/> kez denenir; ilişkisel olmayan
-    /// sağlayıcıda (testler) işlem ve kilit yoktur.
+    /// Partinin tek işlemi: önce müşteri satırı kilitleri, sonra kilit altında değerlendirme ve kayıt
+    /// (<see cref="BackfillOnceAsync"/>). İlk kilit kümesi kilitsiz kurulur ve kilit altındaki denetimin kümesini taşır:
+    /// öğelerin üyelerinin asıl kayıtları ve sahiplerin sunucu grupları (silinmişler dahil; sahiplerin grupları toplu,
+    /// <see cref="PaymentPersonResolver.OwnerGroupsAsync"/>, ayrık grup başına bir okuma: sorgu sayısı partideki sahip
+    /// sayısıyla büyümez). İstemcinin bilmediği grup üyesi olağandır (silinmiş üye istemciye hiç gelmez): olağan parti tek
+    /// turda kilitlenir. Kilit altında yazılacak bir üye yine kilitlenmemişse (arada birleştirme ya da grup değişikliği) deneme
+    /// geri alınır, küme genişletilir ve en çok <see cref="PaymentRequestRules.MaxCustomerLockAttempts"/> kez denenir;
+    /// ilişkisel olmayan sağlayıcıda (testler) işlem ve kilit yoktur.
     /// </summary>
     private async Task<PaymentRequestReply> BackfillLockedAsync(
         Guid licenseId, Guid replicaId, IReadOnlyList<BackfillInput> items, CancellationToken ct)
     {
         var locked = PaymentPersonResolver.CustomerIdsOf(
             await _people.CanonicalMembersAsync(licenseId, items.SelectMany(i => i.MemberIds), ct));
+        // Sahiplerin grupları toplu (sahip başına sorgu yok), sunucu grubu ayrık grup başına bir okuma.
+        foreach (var group in await _people.OwnerGroupsAsync(licenseId, items.Select(i => i.OwnerId), ct))
+            locked.UnionWith(PaymentPersonResolver.CustomerIdsOf(await _people.ServerGroupAsync(licenseId, group, ct)));
         for (var attempt = 1; ; attempt++)
         {
             await using var transaction = _db.Database.IsRelational()
@@ -389,8 +408,9 @@ public sealed class PaymentRequestRecordService
                 : null;
             try
             {
-                await SalesCommandLock.AcquireCustomersAsync(
-                    _db, licenseId, locked, CustomerLockTimeout, ct, SalesCommandLock.SharedMode);
+                // Bütçe seçenekten (CustomerUsernameFixOptions.PaymentRequestLockTimeout; üretimde CustomerLockTimeout).
+                await SalesCommandLock.AcquireCustomersAsync(_db, licenseId, locked,
+                    _fixOptions.CurrentValue.PaymentRequestLockTimeout, ct, SalesCommandLock.SharedMode);
                 var (reply, unlocked) = await BackfillOnceAsync(licenseId, replicaId, items, locked, ct);
                 if (reply is not null)
                 {
@@ -404,7 +424,7 @@ public sealed class PaymentRequestRecordService
                 {
                     _log.LogInformation(
                         "payment-requests/backfill: kayıtların kilitlenmemiş {Count} üyesi var (arada birleştirme ya da "
-                        + "istemcinin bilmediği grup üyesi); parti genişlemiş kümeyle yineleniyor (license={LicenseId}, "
+                        + "grup değişikliği); parti genişlemiş kümeyle yineleniyor (license={LicenseId}, "
                         + "replica={ReplicaId})",
                         unlocked.Count, licenseId, replicaId);
                     continue;

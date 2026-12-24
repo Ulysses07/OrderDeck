@@ -164,7 +164,11 @@ public sealed class IntakeFormService
     /// <paramref name="invoice"/>: "Fatura türü: Kurumsal" gönderiminin
     /// doğrulanmış fatura bilgisi (spec 2026-12-23 §7; kurallar
     /// <see cref="CompanyInvoiceRules"/>, çağıran doğrular). Null ise sekiz
-    /// fatura kolonu boş kalır; doluysa vergi no TCKN gibi şifreli yazılır.</summary>
+    /// fatura kolonu boş kalır; doluysa vergi no TCKN gibi şifreli yazılır.
+    ///
+    /// Alınış adımı, kayıt ya da commit hata atarsa işlem geri alınır, istek
+    /// kapsamındaki bağlamın izleyicisi temizlenir (çağıranın izlediği
+    /// varlıklar da ayrılır) ve hata çağırana çıkar.</summary>
     public async Task<IntakeFormSubmission> SaveSubmissionAsync(
         Guid configId,
         string? youTubeUsername, string? instagramUsername,
@@ -259,11 +263,22 @@ public sealed class IntakeFormService
         await using var transaction = config is not null && _db.Database.IsRelational()
             ? await _db.Database.BeginTransactionAsync(ct)
             : null;
-        if (config is not null)
-            await _usernameFixForms.OnSubmissionAsync(sub, config.CustomerId, ct);
+        try
+        {
+            if (config is not null)
+                await _usernameFixForms.OnSubmissionAsync(sub, config.CustomerId, ct);
 
-        await _db.SaveChangesAsync(ct);
-        if (transaction is not null) await transaction.CommitAsync(ct);
+            await _db.SaveChangesAsync(ct);
+            if (transaction is not null) await transaction.CommitAsync(ct);
+        }
+        catch
+        {
+            // İşlem geri alınır (ör. anahtar kilidinin meşgul yolu, SalesCommandRejection). İstek kapsamındaki bağlam
+            // reddedilen gönderimi ve İYS onayını izlemeye devam etmesin: aynı istekte sonradan yapılan bir kayıt onları
+            // diske indirirdi.
+            _db.ChangeTracker.Clear();
+            throw;
+        }
         return sub;
     }
 

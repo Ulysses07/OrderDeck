@@ -4,8 +4,10 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync;
 
 /// <summary>
 /// <see cref="CustomerSyncFields"/>'in birimleri; birleştirmede alan kuralından çıkarmak için
-/// (<see cref="CustomerSyncFields.Without"/>, yazım düzeltme spec 2026-12-22 §7). İzinler ve alıcı ödemeli burada yok:
-/// onlar her yolda damga kuralıyla birleşir.
+/// (<see cref="CustomerSyncFields.Without"/>, yazım düzeltme spec 2026-12-22 §7). İzinler ve alıcı ödemeli burada yok: bu
+/// enumla çıkarılamazlar, olağan süzgeçlerden sonra damga kuralıyla birleşirler (silinmiş kopyada
+/// <see cref="CustomerSyncFields.WithoutScrubbedUnits"/> izinleri düşürür, Shopper'ın açtığı kopyada
+/// <see cref="CustomerSyncFields.StampedOnly"/> yalnız damgalı birimi bırakır).
 /// </summary>
 [Flags]
 public enum CustomerFieldUnits

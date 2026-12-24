@@ -39,8 +39,6 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 [Trait("Category", "Testcontainers")]
 public sealed class UsernameFixRegressionRelationalTests : IAsyncLifetime
 {
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     /// <summary>İade edilen satışın fiyatı ve dönüş ücreti (G07): alacak 850.</summary>
     private const decimal Price = 1000m;
     private const decimal Fee = 150m;
@@ -66,15 +64,16 @@ public sealed class UsernameFixRegressionRelationalTests : IAsyncLifetime
         return Task.CompletedTask;
     }
 
-    /// <summary>Kapatma anahtarı açık <see cref="RelationalApiFactory"/>. Satış senkronunun sürüm kapısı kitin WPF başlığını kabul
-    /// eder (<c>shipment-decision</c> masaüstü komutudur).</summary>
-    private sealed class EnabledRelationalFactory(string connectionString) : RelationalApiFactory(connectionString)
+    /// <summary>Ortak yarış fabrikası (<see cref="UsernameFixRaceFactory"/>: kapatma anahtarı açık; kancaları burada kurulmaz,
+    /// kurulmamış kanca etkisizdir) ve bu sınıfın eki: satış senkronunun sürüm kapısı kitin WPF başlığını kabul eder
+    /// (<c>shipment-decision</c> masaüstü komutudur).</summary>
+    private sealed class EnabledRelationalFactory(string connectionString) : UsernameFixRaceFactory(connectionString)
     {
-        protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
-        {
-            [EnabledKey] = "true",
-            ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
-        };
+        protected override IDictionary<string, string?> ExtraConfig =>
+            new Dictionary<string, string?>(base.ExtraConfig)
+            {
+                ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
+            };
     }
 
     // ── İade (spec §7 "İadeler", §21 "Paket T'de, alacak R'de") ───────────────

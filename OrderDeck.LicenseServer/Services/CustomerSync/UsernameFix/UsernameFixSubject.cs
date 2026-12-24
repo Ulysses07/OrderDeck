@@ -118,6 +118,11 @@ public sealed class UsernameFixSubjectReader(
     /// isteğin üyelerinin asıl kayıtlarını paylaşımlı kipte alır, uygulama ucu T, R, iki kişi ve taşınanları özel kipte tutarken
     /// bu soruyu sorar (<see cref="SalesCommandLock.CustomerResource"/>). Aynı kişi anahtarının açık kayıtları bir kez okunur:
     /// satır sorusu ve kişi sorusu aynı okumayı kullanır (taşınan üyenin kişisi çoğunlukla T'ninkidir).
+    /// <para>Bilinçli kabul edilen kenar: ödeme isteğinin <c>finish</c>'i bu kilidi almaz (yeni kayıt açmaz, kaydın kişisini ve
+    /// üyelerini değiştirmez), ama var olan kaydın durumunu ve tutarını yazar. Unconfirmed ve NetAmount'ı yazılmış, kalanı
+    /// olmadığı için kapalı bir kayıt daha büyük NetAmount'lu ikinci bir <c>finish</c> ile yeniden açık olabilir; bu, soru ile
+    /// commit arasına düşerse T'nin kaydı düzeltmeden sonra açık kalır. Pencere dar ve durum yapaydır: kapalıdan açığa geçiş
+    /// yalnız Unconfirmed kaydın yeniden bitirilmesinde olur (<c>PaymentRequestRecordService.BackfillAsync</c> özeti).</para>
     /// </summary>
     /// <param name="s">Özne; T asıl kayıt.</param>
     /// <param name="now">Soru anı: açık isteğin canlı kirası ve süresi buna göre.</param>
@@ -152,22 +157,13 @@ public sealed class UsernameFixSubjectReader(
             return open;
         }
 
+        // T'nin kendi satırının (ve kopyalarının) açık isteği: kuralın tek tanımı UsernameFixOpenRequests'te, kişinin açık
+        // kayıtları yukarıdaki tek okumadan.
         if (!UsernameFixGroupRule.SameGroup(wrong.GroupId, UsernameFixGroupRule.RealGroupOf(real))
-            && await RowHasOpenAsync(s, OpenOfAsync, ct))
+            && await openRequests.RowHasOpenAsync(s.LicenseId, wrong.Id, () => OpenOfAsync(wrong), ct))
             reasons.Add(UsernameFixReasons.OpenPaymentRequest);
         if (await MovingPersonHasOpenAsync(s, OpenOfAsync)) reasons.Add(UsernameFixReasons.PersonKeyChangeOpenRequest);
         return reasons;
-    }
-
-    /// <summary>T'nin kendi satırının (ve kopyalarının) açık isteği (<see cref="UsernameFixOpenRequests.RowHasOpenAsync"/>'in
-    /// kuralı): önce satırın kendi kayıtları, kişinin açık kayıtları yalnız kayıt varsa okunur.</summary>
-    private async Task<bool> RowHasOpenAsync(
-        UsernameFixSubject s, Func<WpfCustomerProjection, Task<IReadOnlyList<Guid>>> openOf, CancellationToken ct)
-    {
-        var own = await openRequests.OwnRecordIdsAsync(s.LicenseId, s.Wrong.Id, ct);
-        if (own.Count == 0) return false;
-        var open = await openOf(s.Wrong);
-        return own.Any(open.Contains);
     }
 
     /// <summary>

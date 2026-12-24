@@ -77,6 +77,35 @@ public sealed class PaymentPersonResolver
     }
 
     /// <summary>
+    /// Sahiplerin gruplarının ham <c>GroupId</c>'leri, ordinal tekil: her sahip için <see cref="ResolveAsync"/>'in
+    /// <see cref="PaymentPerson.GroupId"/>'si (GUID'li sahip asıl kayda çözülür, grupsuz ya da GUID'siz sahipte yok), ama
+    /// toplu: sahiplerin GUID'leri tek çözümle (<see cref="CustomerIdResolver.CanonicalOfAsync(Guid, IEnumerable{Guid}, CancellationToken)"/>),
+    /// asıl kayıtların grupları tek sorguyla okunur. Sahip sayısıyla büyüyen sorgu yoktur (geri doldurmanın kilitsiz ön geçişi,
+    /// bütün dal düzeltmesi W8A madde 6).
+    /// </summary>
+    public async Task<IReadOnlyList<string>> OwnerGroupsAsync(
+        Guid licenseId, IEnumerable<string> ownerIds, CancellationToken ct)
+    {
+        var owners = ownerIds
+            .Select(o => PaymentPersonKey.TryParseGuid(o, out var id) ? id : (Guid?)null)
+            .OfType<Guid>()
+            .Distinct()
+            .ToList();
+        if (owners.Count == 0) return [];
+        var canonical = (await _customerIds.CanonicalOfAsync(licenseId, owners, ct)).Values.Distinct().ToList();
+        // ResolveAsync'in okumasıyla aynı: varsayılan süzgeçli küme (zincir adım sınırında bir kopyada duran sahibin grubu yok).
+        var groups = await _db.WpfCustomerProjections.AsNoTracking()
+            .Where(p => p.LicenseId == licenseId && canonical.Contains(p.Id))
+            .Select(p => p.GroupId)
+            .ToListAsync(ct);
+        return groups
+            .Where(PaymentPersonKey.IsGrouped)
+            .Select(g => g!)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+    }
+
+    /// <summary>
     /// Sahibin grubundaki asıl kayıtlar ("N" hex, ordinal sıralı): lisansın kopya olmayan projeksiyonlarından
     /// <c>GroupId</c>'si sahibinkiyle ORDINAL eşit olanlar. Kolon BIN2: SQL harf farkını ayırır ama sondaki boşluğu yine
     /// yutarak getirir; kesin eşitlik bellekte, ordinal denetlenir (ortak bakiye §4.13'ün yöntemi).

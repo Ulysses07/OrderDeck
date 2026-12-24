@@ -122,11 +122,15 @@ public sealed class ShopperBroadcastersController : ControllerBase
 
         // 6a. Takma ad yedeği: anahtarda hiç asıl kayıt yoksa takma adın hedefi R
         // adaydır; kayıt akışıyla aynı kural (ShopperAuthController.AliasCandidateAsync).
-        if (candidates.Count == 0
-            && await ShopperAuthController.AliasCandidateAsync(
-                    _db, _aliases, license.Id, platformNorm, identityKey, excludePurged: false, ct)
-                is { } aliasTarget)
-            candidates.Add(aliasTarget);
+        // İsabetin hedefi okunamasa da aday var sayılır (adım 7a).
+        var aliasHit = false;
+        if (candidates.Count == 0)
+        {
+            var alias = await ShopperAuthController.AliasCandidateAsync(
+                _db, _aliases, license.Id, platformNorm, identityKey, excludePurged: false, ct);
+            if (alias.Target is { } aliasTarget) candidates.Add(aliasTarget);
+            aliasHit = alias.Hit;
+        }
         var wpfMatch = WpfCustomerLinkMatcher.FindProven(
             candidates, shopper.Phone, shopper.PhoneVerifiedAt);
 
@@ -150,12 +154,12 @@ public sealed class ShopperBroadcastersController : ControllerBase
         // Koşul "eşleşme yok" değil "aday hiç yok": aday varken kanıt gelmediyse
         // yeni satır açmak, gerçek müşterinin kaydını taklit eden bir kopya
         // üretirdi. Bağlantı beklemede kalır (WpfCustomerId = null). Takma adın
-        // hedefi de adaydır (adım 6a).
+        // hedefi de adaydır (adım 6a); isabetin hedefi okunamasa da satır açılmaz.
         //
         // Açılan satır GEÇİCİDİR (CreatedByShopper) — kayıt akışındaki gerekçe
         // (ShopperAuthController.Register adım 8a).
         WpfCustomerProjection? provisional = null;
-        if (candidates.Count == 0)
+        if (candidates.Count == 0 && !aliasHit)
         {
             provisional = new WpfCustomerProjection
             {

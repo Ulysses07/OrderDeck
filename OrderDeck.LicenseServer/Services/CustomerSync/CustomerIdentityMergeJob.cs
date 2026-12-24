@@ -483,7 +483,9 @@ public sealed class CustomerIdentityMergeJob
         // kanıt aşağıda, bütün kopyalar ve silme uygulandıktan SONRA.
         var provisionalLinks = new List<ShopperBroadcasterLink>();
         // Alan aktarımı, boşaltma, yönlendirme, zincir düzleştirme ve başvuru
-        // taşıma çekirdekte (yazım düzeltme de kullanır); seçenekler varsayılan.
+        // taşıma çekirdekte (yazım düzeltme de kullanır). Exclude ve
+        // SaveCanonicalFirst varsayılan; BeforeRetire geçici bağları taşımadan
+        // önce yükler.
         await _core.ApplyMergeAsync(licenseId, canonical, others, new CustomerMergeOptions(
             BeforeRetire: async (copy, cancellation) =>
             {

@@ -1,18 +1,18 @@
-using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.TestHost;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Audit;
+using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
+using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.UsernameFixTestKit;
@@ -22,8 +22,11 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// <summary>
 /// Yazım düzeltmenin uygulaması gerçek SQL Server'da (spec 2026-12-22 §10, §12, §13, §18; plan Görev 7 dilim A, B ve C):
 /// rowversion sırası (R önce, T sonra), taşınan siparişlerin ve dosyaların satış akışına R'nin Id'siyle yeniden girmesi, sürüm
-/// belirteci, önizlemeden sonra değişen R ve üye telefonu, müşteri ve kargo kilitlerinin zaman aşımı (409 <c>busy</c>), kilitli
-/// yeniden okumanın işlem şartı, kanıtı düşen bağın arada gelen dekontu, ikinci kaydı düşen düzeltmenin hiçbir iz bırakmaması.
+/// belirteci, önizlemeden sonra değişen R ve üye telefonu, kilit altında değişen kilit kümesi, karar, müşteri, kargo ve takma ad
+/// anahtarı kilitlerinin zaman aşımı (409 <c>busy</c>), düzeltmenin kilidinde bekleyen <c>begin</c> ile geri doldurmanın zaman
+/// aşımı (409 <c>in-progress-elsewhere</c>), kilitli yeniden okumanın işlem şartı, kanıtı düşen bağın arada gelen dekontu, ikinci
+/// kaydı düşen düzeltmenin hiçbir iz bırakmaması. Kilit bütçeleri üretimdekidir; zaman aşımının süresi SQL Server'ın saatiyle
+/// ölçülür.
 /// Rakip kilitler testin kendi işleminde, üretimdeki yardımcılarla (<see cref="SalesCommandLock"/>) tutulur; rakip yazımlar
 /// ayrı bağlamdan ve sırayla, gerekirse düzeltmenin kayıtlarından birinin hemen önünde (<see cref="RaceSaveHook"/>). Kapatma
 /// anahtarı açıktır. Testcontainers kullandığı için canlı yayın sırasında ÇALIŞTIRILMAZ. Kimlikler ve metinler üretilir,
@@ -33,15 +36,13 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 [Trait("Category", "Testcontainers")]
 public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
 {
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
 
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
     private readonly SqlServerContainerFixture _sql;
     private string _cs = null!;
-    private EnabledRelationalFactory _factory = null!;
+    private UsernameFixRaceFactory _factory = null!;
     private UsernameFixTestKit _kit = null!;
 
     public UsernameFixApplyRelationalTests(SqlServerContainerFixture sql) => _sql = sql;
@@ -49,7 +50,7 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _cs = await _sql.CreateDatabaseAsync();
-        _factory = new EnabledRelationalFactory(_cs);
+        _factory = new ApplyFactory(_cs);
         _kit = await CreateAsync(_factory);
     }
 
@@ -60,31 +61,40 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
         return Task.CompletedTask;
     }
 
-    /// <summary>Kapatma anahtarı açık <see cref="RelationalApiFactory"/>; yarış kancası (<see cref="RaceSaveHook"/>) ve okuma
-    /// kancası (<see cref="ReadQueryHook"/>) yalnız kurulunca tetiklenir.</summary>
-    private sealed class EnabledRelationalFactory(string connectionString) : RelationalApiFactory(connectionString)
+    /// <summary>Ortak yarış fabrikası (<see cref="UsernameFixRaceFactory"/>: kapatma anahtarı açık, kayıt ve okuma kancası) ve bu
+    /// sınıfın eki: satış senkronunun sürüm kapısı kitin WPF başlığını kabul eder (<c>begin</c> masaüstünün isteğidir). Kilit
+    /// bütçeleri üretimdekidir.</summary>
+    private sealed class ApplyFactory(string connectionString) : UsernameFixRaceFactory(connectionString)
     {
-        public RaceSaveHook Hook { get; } = new();
-
-        public ReadQueryHook Queries { get; } = new();
-
         protected override IDictionary<string, string?> ExtraConfig =>
-            new Dictionary<string, string?> { [EnabledKey] = "true" };
-
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook, Queries);
+            new Dictionary<string, string?>(base.ExtraConfig)
+            {
+                ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
+            };
     }
 
     /// <summary>
     /// Önce R, sonra T yazılır (spec §10 adım 5; gerçek rowversion): T'nin ChangeSeq'i R'ninkinden büyüktür, her bilgisayar R'yi
-    /// T'nin yönlendirmesinden önce alır ve yönlendirmeyi "hedef yok" diye yok saymaz.
+    /// T'nin yönlendirmesinden önce alır ve yönlendirmeyi "hedef yok" diye yok saymaz. Test iki Id sırasında da koşar: EF tek
+    /// kayıtta aynı tablonun UPDATE'lerini anahtar sırasıyla yazar (<c>CustomerMergeCoreRelationalTests</c>); R'yi ayrı ilk
+    /// kayıtla yazan seçenek düşerse T'nin anahtarı küçükken T önce yazılır ve test düşer.
     /// </summary>
-    [Fact]
-    public async Task T_nin_ChangeSeqi_R_ninkinden_buyuk()
+    [Theory]
+    [InlineData("T-kucuk")]
+    [InlineData("R-kucuk")]
+    public async Task T_nin_ChangeSeqi_R_ninkinden_buyuk(string smallerKey)
     {
         var kit = _kit;
         var (wrongName, realName) = NewSpellings();
-        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r => r.FullName = $"ad-{Guid.NewGuid():N}");
-        var real = await kit.RowAsync(realName);
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        var (smaller, larger) = a.CompareTo(b) < 0 ? (a, b) : (b, a);
+        var (wrongId, realId) = smallerKey == "T-kucuk" ? (smaller, larger) : (larger, smaller);
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r =>
+        {
+            r.Id = wrongId;
+            r.FullName = $"ad-{Guid.NewGuid():N}";
+        });
+        var real = await kit.RowAsync(realName, shape: r => r.Id = realId);
         var realBefore = (await kit.ReloadAsync(real)).ChangeSeq;
 
         await OkAsync(await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
@@ -205,10 +215,84 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// Kilit kümesi kilit altında yeniden okunur (spec §10 adım 1 ve 3): küme kilitten önce okunur, kilitten sonra yeniden;
+    /// değiştiyse 409 <c>stale</c>. Kanca, kilitli yeniden okumanın ilk komutunun (<c>HOLDLOCK</c>) hemen önünde ayrı bir
+    /// bağlamdan R'nin grubuna yeni, canlı, asıl bir üye ekler (itiş yeni satırı kilitsiz ekler: eklenen satır kilit kümesinde
+    /// değildir). T'nin ve R'nin sürümleri tutar, ret kodu yok; değişen yalnız kümedir. Düzeltme kilitlemediği bir üyeye (kara
+    /// liste yayılımı, kişinin telefonu) dayanmaz: hiçbir şey yazılmaz.
+    /// </summary>
+    [Fact]
+    public async Task Kilit_kumesi_degisince_stale_ve_yazim_yok()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var group = NewGroup();
+        var listedAt = DateTimeOffset.UtcNow.AddDays(-1);
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r =>
+            (r.IsBlacklisted, r.BlacklistReason, r.BlacklistedAt, r.BlacklistChangedAt) =
+            (true, $"sebep-{Guid.NewGuid():N}", listedAt, listedAt));
+        var real = await kit.RowAsync(realName, group: group);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var (wrongBefore, realBefore) = (await kit.ReloadAsync(wrong), await kit.ReloadAsync(real));
+        WpfCustomerProjection? joined = null;
+        _factory.Queries.Arm(
+            sql => sql.Contains("HOLDLOCK", StringComparison.Ordinal)
+                   && sql.Contains("[WpfCustomerProjections]", StringComparison.Ordinal),
+            async () => joined = await kit.RowAsync(group: group, platform: "youtube"));
+
+        await ExpectConflictAsync(await kit.PostFixAsync(wrong.Id, body), "stale");
+
+        joined.Should().NotBeNull("kanca kilitli yeniden okumanın hemen önünde R'nin grubuna üye ekledi");
+        (await kit.ReloadAsync(wrong)).Should().BeEquivalentTo(wrongBefore, "T ilk hâlinde");
+        (await kit.ReloadAsync(real)).Should().BeEquivalentTo(realBefore, "R ilk hâlinde");
+        (await kit.ReloadAsync(joined!)).IsBlacklisted.Should().BeFalse(
+            "T'nin kara listesi kilitlenmemiş üyeye yayılmaz: küme değişince hiçbir şey yazılmaz");
+        var traces = await kit.Sales.ReadDbAsync(async db => new
+        {
+            Aliases = await db.CustomerUsernameAliases.CountAsync(a => a.LicenseId == kit.LicenseId),
+            Records = await db.CustomerUsernameFixRecords.CountAsync(r => r.LicenseId == kit.LicenseId),
+        });
+        traces.Should().BeEquivalentTo(new { Aliases = 0, Records = 0 }, "stale hiçbir iz bırakmaz");
+    }
+
+    /// <summary>
+    /// Lisansın banka karar kilidi (bütün dal düzeltmesi W8A madde 1): bir KVKK silmesi gibi test o kaynağı özel tutarken
+    /// düzeltmenin paylaşımlı isteği, işleminin ilk kilidi, orada bekler (SQL Server'dan okunur); üretim bütçesi (2 sn) dolunca
+    /// öbür kilitlerin zaman aşımı gibi 409 <c>busy</c>, 500 değil. Hiçbir şey yazılmaz: T kopya olmaz, takma ad ve kayıt yok.
+    /// Süre iki uçta SQL Server'ın saatiyle ölçülür (<see cref="TimedBusy"/>): bütçeden kısa değil, kilidin 5 sn'lik
+    /// varsayılanından kısa. Kilit bırakılınca aynı istek 200 alır.
+    /// </summary>
+    [Fact]
+    public async Task Karar_kilidi_dolunca_busy()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var body = await kit.FixBodyAsync(wrong, real);
+
+        HttpResponseMessage resp;
+        await using (await LockHolder.HoldAsync(
+                         _cs, BankDecisionAppLock.Resource(kit.LicenseId), SalesCommandLock.ExclusiveMode))
+            resp = await TimedBusy.SendAsync(_cs, () => kit.PostFixAsync(wrong.Id, body),
+                UsernameFixService.CustomerLockTimeout, "düzeltme lisansın karar kilidinde bekler");
+
+        await ExpectConflictAsync(resp, "busy");
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().BeNull("busy hiçbir şey yazmaz");
+        var traces = await kit.Sales.ReadDbAsync(async db => new
+        {
+            Aliases = await db.CustomerUsernameAliases.CountAsync(a => a.LicenseId == kit.LicenseId),
+            Records = await db.CustomerUsernameFixRecords.CountAsync(r => r.LicenseId == kit.LicenseId),
+        });
+        traces.Should().BeEquivalentTo(new { Aliases = 0, Records = 0 }, "busy hiçbir iz bırakmaz");
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+    }
+
+    /// <summary>
     /// Müşteri kilidi (spec §10 adım 1): T'nin kaynağını bir itiş paylaşımlı tutarken düzeltmenin özel kilidi o kaynakta bekler
-    /// (SQL Server'dan okunur), 2 sn'lik bütçe dolunca (itişin 5 sn'si değil) 409 <c>busy</c>; hiçbir şey yazılmaz. Kilit
-    /// bırakılınca aynı istek 200 alır (yeniden denemek güvenli). Beklemenin alt sınırı sınayıcının saatiyle ölçülmez: kilit
-    /// süresini konteynerin saati sayar, o saat kayabilir.
+    /// (SQL Server'dan okunur), üretim bütçesi (2 sn; itişin 5 sn'si değil) dolunca 409 <c>busy</c>; hiçbir şey yazılmaz. Kilit
+    /// bırakılınca aynı istek 200 alır (yeniden denemek güvenli). Süre sınayıcının saatiyle ölçülmez: kilit süresini
+    /// konteynerin saati sayar, o saat kayabilir. İki uç da SQL Server'ın saatiyle okunur (<see cref="TimedBusy"/>).
     /// </summary>
     [Fact]
     public async Task Musteri_kilidi_dolunca_busy()
@@ -218,21 +302,87 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
         var wrong = await kit.RowAsync(wrongName, NewPhone());
         var real = await kit.RowAsync(realName);
         var body = await kit.FixBodyAsync(wrong, real);
+
         HttpResponseMessage resp;
-        TimeSpan elapsed;
         await using (await LockHolder.CustomersAsync(_cs, kit.LicenseId, [wrong.Id], SalesCommandLock.SharedMode))
-        {
-            var clock = Stopwatch.StartNew();
-            var post = kit.PostFixAsync(wrong.Id, body);
-            (await WaitsOnLockAsync(post)).Should().BeTrue("düzeltme T'nin müşteri kilidinde bekler");
-            resp = await post.WaitAsync(WaitLimit);
-            elapsed = clock.Elapsed;
-        }
+            resp = await TimedBusy.SendAsync(_cs, () => kit.PostFixAsync(wrong.Id, body),
+                UsernameFixService.CustomerLockTimeout, "düzeltme T'nin müşteri kilidinde bekler");
 
         await ExpectConflictAsync(resp, "busy");
-        elapsed.Should().BeLessThan(SalesCommandLock.DefaultTimeout, "düzeltmenin müşteri kilidi kısa bekler");
         (await kit.ReloadAsync(wrong)).MergedIntoId.Should().BeNull("busy hiçbir şey yazmaz");
         await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+    }
+
+    /// <summary>
+    /// T'nin yazımının anahtar kilidi (spec §9 #7, §13): bir form alınışı o anahtarı paylaşımlı tutarken düzeltme, müşteri ve
+    /// kargo kilitlerini aldıktan sonra üçüncü kilitte bekler; üretim bütçesi dolunca öbür iki kilidin zaman aşımı gibi 409
+    /// <c>busy</c>. Hiçbir şey yazılmaz: T ve R ilk hâlinde, takma ad, kayıt, liste ve denetim yok. Kilit bırakılınca aynı istek
+    /// 200 alır.
+    /// </summary>
+    [Fact]
+    public async Task Takma_ad_anahtari_kilidi_dolunca_busy()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r => r.FullName = $"ad-{Guid.NewGuid():N}");
+        var real = await kit.RowAsync(realName);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var (wrongBefore, realBefore) = (await kit.ReloadAsync(wrong), await kit.ReloadAsync(real));
+
+        HttpResponseMessage resp;
+        await using (await LockHolder.HoldAsync(_cs, SalesCommandLock.UsernameKeyResource(
+                         kit.LicenseId, wrong.Platform, WpfCustomerProjection.IdentityKeyOf(wrong.Username)),
+                         SalesCommandLock.SharedMode))
+            resp = await TimedBusy.SendAsync(_cs, () => kit.PostFixAsync(wrong.Id, body),
+                UsernameFixService.CustomerLockTimeout, "düzeltme T'nin yazımının anahtar kilidinde bekler");
+
+        await ExpectConflictAsync(resp, "busy");
+        (await kit.ReloadAsync(wrong)).Should().BeEquivalentTo(wrongBefore, "T ilk hâlinde");
+        (await kit.ReloadAsync(real)).Should().BeEquivalentTo(realBefore, "R ilk hâlinde");
+        var traces = await kit.Sales.ReadDbAsync(async db => new
+        {
+            Aliases = await db.CustomerUsernameAliases.CountAsync(a => a.LicenseId == kit.LicenseId),
+            Records = await db.CustomerUsernameFixRecords.CountAsync(r => r.LicenseId == kit.LicenseId),
+            Audits = await db.AuditLogs.CountAsync(a => a.AdminId == kit.TenantId
+                && a.EventType == AuditEvents.CustomerUsernameFix),
+        });
+        traces.Should().BeEquivalentTo(new { Aliases = 0, Records = 0, Audits = 0 }, "busy hiçbir iz bırakmaz");
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+    }
+
+    /// <summary>
+    /// Ödeme isteğinin <c>begin</c>'i ve geri doldurması T'nin müşteri kilidini paylaşımlı kipte ister (spec §10): bir düzeltme
+    /// T'yi özel kipte tutarken (burada testin kendi işlemi) üretim bütçesi (2 sn; ödeme isteği kilitlerinin 5 sn'si değil)
+    /// dolunca yolun bugünkü meşgul yanıtı döner: 409 <c>in-progress-elsewhere</c>. Hiçbir şey yazılmaz (kayıt ve üye satırı
+    /// yok); istemci yeniden gönderir, kilit bırakılınca aynı istek yazılır.
+    /// </summary>
+    [Theory]
+    [InlineData("begin")]
+    [InlineData("geri-doldurma")]
+    public async Task Duzeltmenin_kilidinde_zaman_asimi_409_in_progress_elsewhere_yazim_yok(string path)
+    {
+        var kit = _kit;
+        var wrong = await kit.RowAsync(phone: NewPhone());
+        var recordId = Guid.NewGuid();
+        // Gövde bir kez kurulur: kilit bırakılınca giden istek ilk gönderimin aynısıdır (aynı kopya Id'si dahil).
+        var body = path == "begin"
+            ? PaymentRequestTestKit.Body(recordId, Guid.NewGuid(), Hex(wrong), [Hex(wrong)])
+            : PaymentRequestTestKit.BackfillBody(Guid.NewGuid(), PaymentRequestTestKit.BackfillItem(
+                recordId, Hex(wrong), [Hex(wrong)], DateTimeOffset.UtcNow.AddHours(-1), netAmount: 100m));
+        Func<Task<HttpResponseMessage>> send = path == "begin"
+            ? () => kit.Requests.BeginAsync(body)
+            : () => kit.Requests.BackfillAsync(body);
+
+        HttpResponseMessage resp;
+        await using (await LockHolder.CustomersAsync(_cs, kit.LicenseId, [wrong.Id], SalesCommandLock.ExclusiveMode))
+            resp = await TimedBusy.SendAsync(_cs, send, PaymentRequestRules.CustomerLockTimeout,
+                "istek T'nin müşteri kilidinde bekler");
+
+        await ExpectConflictAsync(resp, "in-progress-elsewhere");
+        (await kit.Requests.RecordAsync(recordId)).Should().BeNull("meşgul yanıt hiçbir şey yazmaz");
+        (await kit.Requests.ChildRowsAsync(recordId)).Should().Be((0, 0), "üye ve sipariş satırı da yok");
+        await OkAsync(await send());
+        (await kit.Requests.RecordAsync(recordId)).Should().NotBeNull("kilit bırakılınca aynı istek yazılır");
     }
 
     /// <summary>
@@ -249,7 +399,8 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
         var real = await kit.RowAsync(realName);
         var body = await kit.FixBodyAsync(wrong, real);
         HttpResponseMessage resp;
-        await using (await LockHolder.ShipmentAsync(_cs, kit.LicenseId, Hex(wrong)))
+        await using (await LockHolder.HoldAsync(
+                         _cs, SalesCommandLock.ShipmentResource(kit.LicenseId, Hex(wrong)), SalesCommandLock.ExclusiveMode))
         {
             var post = kit.PostFixAsync(wrong.Id, body);
             (await WaitsOnLockAsync(post)).Should().BeTrue("düzeltme T'nin kargo kilidinde bekler");
@@ -430,8 +581,9 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
 
     /// <summary>
     /// Kalıcı kaydın anı (<c>At</c>) ile takma adın <c>CreatedAt</c>'i eşittir ve ikinci kayıttan hemen önce alınır (spec
-    /// §9 #8, §13): KVKK 3b silmesi <c>At</c>'i "anahtar o ana dek yalnız T'deydi" sınırı sayar (<c>CreatedAt &lt; At</c>).
-    /// Düzeltmenin başındaki an alınsaydı, eşleştiricinin düzeltme koşarken T'nin anahtarıyla yazdığı satır sınırın dışında
+    /// §9 #8, §13): KVKK 3b silmesi <c>At</c>'i "anahtar o ana dek yalnız T'deydi" sınırı sayar (<c>CreatedAt &lt; At</c>;
+    /// yalnız anahtar lisansta silme kümesi dışında da taşınıyorsa, HeldElsewhere; W8A madde 4). Düzeltmenin başındaki an
+    /// alınsaydı, eşleştiricinin düzeltme koşarken T'nin anahtarıyla yazdığı satır sınırın dışında
     /// kalırdı; sınırı geç almak güvenli yöndür (commit'ten önce o anahtarda başka asıl kayıt doğamaz). Kanca K1: R'yi yazan ilk
     /// kayıttan hemen önce saat okunur ve okuma kancası kurulur; kancanın tuttuğu, ilk kayıttan sonraki ilk gönderim okuması
     /// düzeltmenin gönderim taramasıdır (<see cref="UsernameFixForms.MatchingAsync"/>), saat o komuttan hemen önce yeniden
@@ -639,22 +791,7 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
     /// İsteğin bir uygulama kilidinde beklediğini SQL Server'dan okur (<see cref="AppLockWaiterProbe"/>); istek beklemeden
     /// biterse false. Sabit süre varsayılmaz.
     /// </summary>
-    private async Task<bool> WaitsOnLockAsync(Task request)
-    {
-        using var stop = new CancellationTokenSource();
-        var probe = AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, stop.Token);
-        if (await Task.WhenAny(probe, request) == probe) return await probe;
-        stop.Cancel();
-        try
-        {
-            await probe;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
-        {
-            // Yoklama durduruldu; sonuç zaten belli.
-        }
-        return false;
-    }
+    private Task<bool> WaitsOnLockAsync(Task request) => AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, request, WaitLimit);
 
     /// <summary>Satış akışının bir sayfası (uçtaki sahiplik denetimi dışında aynı okuma).</summary>
     private async Task<SalesChangesPage> FeedAsync(long afterSeq)
@@ -662,74 +799,5 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
         using var scope = _factory.Services.CreateScope();
         return await scope.ServiceProvider.GetRequiredService<SalesChangesFeed>()
             .ReadAsync(_kit.LicenseId, afterSeq, SalesChangesFeed.MaxTake, CancellationToken.None);
-    }
-
-    /// <summary>Kaydetmeyen denetim servisi: istisnayı yutan ya da kaydı sonraya bırakan bir sürümün eşi. Hiçbir şey yazmaz,
-    /// izleyiciye de eklemez.</summary>
-    private sealed class UnsavedAudit : IAuditService
-    {
-        public Task LogAsync(
-            string eventType, string targetType, string? targetId, object? details = null, CancellationToken ct = default) =>
-            Task.CompletedTask;
-
-        public Task LogLoginAsync(Guid adminId, string username, string? ipAddress, CancellationToken ct = default) =>
-            Task.CompletedTask;
-
-        public Task LogLogoutAsync(Guid adminId, string username, string? ipAddress, CancellationToken ct = default) =>
-            Task.CompletedTask;
-
-        public Task LogCustomerEventAsync(
-            Guid customerId, string customerEmail, string eventType, string targetType, string? targetId, object? details,
-            string? ipAddress, CancellationToken ct = default) =>
-            Task.CompletedTask;
-    }
-
-    /// <summary>
-    /// Testin kendi işleminde tuttuğu kilit: itişin müşteri kilidi ya da kişi kapsamlı bir komutun kargo kilidi, üretimdeki
-    /// yardımcıyla. Çıkış işlemi geri alır, kilit bırakılır.
-    /// </summary>
-    private sealed class LockHolder : IAsyncDisposable
-    {
-        private readonly LicenseDbContext _db;
-        private readonly IDbContextTransaction _transaction;
-
-        private LockHolder(LicenseDbContext db, IDbContextTransaction transaction)
-        {
-            _db = db;
-            _transaction = transaction;
-        }
-
-        public static Task<LockHolder> CustomersAsync(
-            string connectionString, Guid licenseId, IReadOnlyCollection<Guid> customers, string mode) =>
-            AcquireAsync(connectionString, db => SalesCommandLock.AcquireCustomersAsync(
-                db, licenseId, customers, SalesCommandLock.DefaultTimeout, CancellationToken.None, mode));
-
-        public static Task<LockHolder> ShipmentAsync(string connectionString, Guid licenseId, string customerHex) =>
-            AcquireAsync(connectionString, db => SalesCommandLock.AcquireAsync(
-                db, SalesCommandLock.ShipmentResource(licenseId, customerHex), SalesCommandLock.DefaultTimeout,
-                CancellationToken.None));
-
-        private static async Task<LockHolder> AcquireAsync(string connectionString, Func<LicenseDbContext, Task> acquire)
-        {
-            var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connectionString).Options);
-            var holder = new LockHolder(db, await db.Database.BeginTransactionAsync());
-            try
-            {
-                await acquire(db);
-                return holder;
-            }
-            catch
-            {
-                await holder.DisposeAsync();
-                throw;
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await _transaction.RollbackAsync();
-            await _transaction.DisposeAsync();
-            await _db.DisposeAsync();
-        }
     }
 }
