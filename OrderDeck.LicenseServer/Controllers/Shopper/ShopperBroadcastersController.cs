@@ -120,17 +120,16 @@ public sealed class ShopperBroadcastersController : ControllerBase
                         p.IdentityKey == identityKey && p.IdentityKey != "")
             .ToListAsync(ct);
 
-        // 6a. Takma ad yedeği: anahtarda hiç asıl kayıt yoksa takma adın hedefi R
-        // adaydır; kayıt akışıyla aynı kural (ShopperAuthController.AliasCandidateAsync).
-        // İsabetin hedefi okunamasa da aday var sayılır (adım 7a).
-        var aliasHit = false;
-        if (candidates.Count == 0)
-        {
-            var alias = await ShopperAuthController.AliasCandidateAsync(
-                _db, _aliases, license.Id, platformNorm, identityKey, excludePurged: false, ct);
-            if (alias.Target is { } aliasTarget) candidates.Add(aliasTarget);
-            aliasHit = alias.Hit;
-        }
+        // 6a. Takma ad yedeği: takma adın hedefi R olağan adayların ARDINA yedek aday
+        // olarak eklenir (listede yoksa), anahtarda asıl kayıt (silinmiş dahil) olsa
+        // da; eşitlikte olağan aday kazanır. Kayıt akışıyla aynı kural, gerekçe
+        // ShopperAuthController.AliasCandidateAsync'te. İsabetin hedefi okunamasa da
+        // aday var sayılır (adım 7a).
+        var ordinaryCandidateCount = candidates.Count;
+        var alias = await ShopperAuthController.AliasCandidateAsync(
+            _db, _aliases, license.Id, platformNorm, identityKey, excludePurged: false, ct);
+        if (alias.Target is { } aliasTarget && candidates.All(c => c.Id != aliasTarget.Id))
+            candidates.Add(aliasTarget);
         var wpfMatch = WpfCustomerLinkMatcher.FindProven(
             candidates, shopper.Phone, shopper.PhoneVerifiedAt);
 
@@ -154,12 +153,13 @@ public sealed class ShopperBroadcastersController : ControllerBase
         // Koşul "eşleşme yok" değil "aday hiç yok": aday varken kanıt gelmediyse
         // yeni satır açmak, gerçek müşterinin kaydını taklit eden bir kopya
         // üretirdi. Bağlantı beklemede kalır (WpfCustomerId = null). Takma adın
-        // hedefi de adaydır (adım 6a); isabetin hedefi okunamasa da satır açılmaz.
+        // isabeti de adaydır (adım 6a); isabetin hedefi okunamasa da satır açılmaz.
+        // Koşul olağan aday sayısından (yedek eklenmeden önce) ve isabetten okunur.
         //
         // Açılan satır GEÇİCİDİR (CreatedByShopper) — kayıt akışındaki gerekçe
         // (ShopperAuthController.Register adım 8a).
         WpfCustomerProjection? provisional = null;
-        if (candidates.Count == 0 && !aliasHit)
+        if (ordinaryCandidateCount == 0 && !alias.Hit)
         {
             provisional = new WpfCustomerProjection
             {
