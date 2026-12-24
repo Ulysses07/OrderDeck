@@ -71,6 +71,7 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
         doc.QuerySelectorAll("[name^='Input.Invoice']").Should().BeEmpty("hiçbir fatura girdisi çizilmez");
         doc.QuerySelectorAll("style").Select(s => s.TextContent).Should()
             .NotContain(css => css.Contains(".seg-row") || css.Contains("#companyPart"), "bölümün stil kuralları da çizilmez");
+        doc.Head!.QuerySelectorAll("script").Should().BeEmpty("ilk çizimin head betiği (belge köküne \"js\") da çizilmez");
 
         var tckn = doc.QuerySelectorAll("[name='Input.Tckn']").Should().ContainSingle("TC Kimlik No tek alan").Subject;
         var field = tckn.ParentElement!;
@@ -80,10 +81,11 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
         ShouldBeTodaysTcknField(field);
     }
 
-    /// <summary>Global Constraints'teki metinler ve sınırlar birebir (prototip). Yer: WhatsApp Numarası → Fatura türü →
-    /// Bireysel tarafı → Kurumsal tarafı → (ilk çizim betiği) → WhatsApp izni. Varsayılan Bireysel, "kargo adresiyle aynı"
-    /// işaretli. Bölümün yokluğunu iddia eden seçicinin (<see cref="CompanyInvoiceFactory.SectionSelector"/>) her parçası
-    /// burada eşleşir: o iddialar boşta kalmaz.</summary>
+    /// <summary>Global Constraints'teki metinler ve sınırlar birebir (prototip). Yer: WhatsApp Numarası → bölüm kökü
+    /// (#invoiceSection: Fatura türü → Bireysel tarafı → Kurumsal tarafı → ilk çizim betiği) → WhatsApp izni. Varsayılan
+    /// Bireysel, "kargo adresiyle aynı" işaretli; kök bu seçimi ilk çizim öznitelikleri olarak taşır. Bölümün yokluğunu iddia
+    /// eden seçicinin (<see cref="CompanyInvoiceFactory.SectionSelector"/>) her parçası burada eşleşir: o iddialar boşta
+    /// kalmaz.</summary>
     [Fact]
     public async Task Bolum_birebir_metin_ve_sinirla_cizilir()
     {
@@ -94,18 +96,22 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
             doc.QuerySelectorAll(part).Should().NotBeEmpty(
                 $"anahtar açıkken \"{part}\" bölümde eşleşir; kapalıyken aynı seçicinin boş dönmesi bir şey kanıtlasın");
 
+        var root = doc.QuerySelectorAll("#invoiceSection").Should().ContainSingle().Subject;
         var seg = doc.QuerySelectorAll("fieldset.seg").Should().ContainSingle().Subject;
         var personal = doc.GetElementById("personalPart");
         var company = doc.GetElementById("companyPart");
         personal.Should().NotBeNull();
         company.Should().NotBeNull();
-        FieldOf(doc, "Input.Phone").NextElementSibling.Should().BeSameAs(seg, "bölüm WhatsApp Numarası'ndan sonra");
+        FieldOf(doc, "Input.Phone").NextElementSibling.Should().BeSameAs(root, "bölüm WhatsApp Numarası'ndan sonra");
+        root.FirstElementChild.Should().BeSameAs(seg, "bölüm Fatura türü seçimiyle başlar");
         seg.NextElementSibling.Should().BeSameAs(personal);
         personal!.NextElementSibling.Should().BeSameAs(company);
         var firstPaint = company!.NextElementSibling;
         firstPaint.Should().NotBeNull();
         firstPaint!.LocalName.Should().Be("script", "bölümün hemen ardında ilk çizim betiği");
-        firstPaint.NextElementSibling.Should().BeSameAs(WhatsAppConsentLabel(doc), "bölüm WhatsApp/SMS izinlerinden önce");
+        firstPaint.NextElementSibling.Should().BeNull("ilk çizim betiği bölüm kökünün son çocuğu");
+        root.NextElementSibling.Should().BeSameAs(WhatsAppConsentLabel(doc), "bölüm WhatsApp/SMS izinlerinden önce");
+        ShouldCarryRenderedChoices(doc, IntakeFormModel.InvoiceKindPersonal, same: true);
 
         // Fatura türü: fieldset + legend, iki parçalı düğme görünümünde iki radyo; varsayılan Bireysel.
         var legend = seg.FirstElementChild!;
@@ -175,15 +181,15 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
     }
 
     /// <summary>Spec §6 ters hedef: gizli bölümde kalan zorunlu alan gönderimi sessizce kilitler. Sunucu bölümü
-    /// required/disabled/hidden'sız çizer; seçilmeyen tarafı betik gizler ve kapatır. JS kapalıyken iki taraf da görünür
-    /// ve doldurulur, seçili türün alanları geçerli sayılır, öbürü düşer.</summary>
+    /// required/disabled/hidden'sız çizer (bölüm kökü dahil); seçilmeyen tarafı betik gizler ve kapatır. JS kapalıyken iki
+    /// taraf da görünür ve doldurulur, seçili türün alanları geçerli sayılır, öbürü düşer.</summary>
     [Fact]
     public async Task Kosullu_alanlarda_required_disabled_hidden_yok()
     {
         var (slug, _) = await SeedAsync(_factory);
         var doc = await GetPageAsync(_factory, slug);
 
-        foreach (var selector in new[] { "fieldset.seg", "#personalPart", "#companyPart", "#invAddrPart" })
+        foreach (var selector in new[] { "#invoiceSection", "fieldset.seg", "#personalPart", "#companyPart", "#invAddrPart" })
         {
             var part = doc.QuerySelector(selector);
             part.Should().NotBeNull($"{selector} çizilmeli");
@@ -323,8 +329,10 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
 
     /// <summary>İlk çizim (F2 incelemesi): bölüm sunucudan hidden'sız gelir (JS kapalıyken iki taraf görünür), asıl
     /// syncInvoice sayfanın sonundaki betikte, taslak geri yüklendikten sonra koşar. Arada (yavaş telefonda) bölüm iki
-    /// tarafıyla görünüp kapanmasın: bölümün hemen ardındaki küçük betik yalnız işaretli Kurumsal radyosuna ve "aynı"
-    /// kutusuna bakıp üç kabın hidden'ını atar, disabled'a dokunmaz (onu syncInvoice kurar). JS motoru yok: atamaların
+    /// tarafıyla görünüp kapanmasın: içerik ayrıştırılmadan head'deki ".js" kuralları bölüm kökünün özniteliğiyle gizler
+    /// (<see cref="Ilk_boyamadan_once_head_betigi_ve_kurallari_secilmeyen_tarafi_gizler"/>); bölümün hemen ardındaki küçük
+    /// betik işaretli Kurumsal radyosuna ve "aynı" kutusuna bakıp üç kabın hidden'ını ve kökün iki özniteliğini atar,
+    /// disabled'a dokunmaz (onu syncInvoice kurar). JS motoru yok: atamaların
     /// mantığı metinden tam ifadesiyle bağlı (F2S incelemesi S2/K1). Yüklemede ilk çizimin koştuğu (hemen çağrılan
     /// fonksiyon, tek erken dönüş olan koruma, son ve koşulsuz deyim olan ilk çizim çağrısı)
     /// <see cref="Ilk_cizim_betigi_tur_ve_ayni_kutusu_degisince_uc_kabi_yeniden_atar"/>'ta metinden bağlı; bu üç atamanın
@@ -363,6 +371,19 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
                     (Target: VarOf(text, "invAddrPart"), Value: $"!({c}.checked && !{s}.checked)"),
                 },
                 "üç kabın hidden'ı yalnız Kurumsal radyosuna ve \"aynı\" kutusuna göre, doğruluk tablosuyla atanır:\n" + text);
+        // Bölüm kökünün öznitelikleri aynı seçimi izler: head'deki ".js" kuralları onlarla gizliyor, güncellenmezse betik
+        // Kurumsal'ı açsa da kural açmazdı. Değerler sunucunun bastığı biçimde (personal | company, true | false).
+        var root = VarOf(text, "invoiceSection");
+        Regex.Matches(text, "(\\w+)\\.setAttribute\\(\\s*'([^']*)'\\s*,\\s*([^;]+)\\);")
+            .Select(m => (Target: m.Groups[1].Value, Name: m.Groups[2].Value, Value: m.Groups[3].Value.Trim()))
+            .Should().BeEquivalentTo(new[]
+                {
+                    (Target: root, Name: "data-kind", Value: $"{c}.checked ? '{IntakeFormModel.InvoiceKindCompany}' : '{IntakeFormModel.InvoiceKindPersonal}'"),
+                    (Target: root, Name: "data-same", Value: $"{s}.checked ? 'true' : 'false'"),
+                },
+                "kökün iki özniteliği yalnız Kurumsal radyosuna ve \"aynı\" kutusuna göre atanır:\n" + text);
+        text.Should().NotContain("dataset", "öznitelikler yalnız yukarıdaki iki setAttribute ile yazılır")
+            .And.NotContain("removeAttribute", "öznitelik silinmez: head kuralı değeri okur");
         text.Should().NotContain("disabled", "disabled'ı asıl syncInvoice kurar");
         var main = doc.QuerySelectorAll("script").Single(e => e.TextContent.Contains("function syncInvoice"));
         firstPaint.Attributes.Select(a => a.Name).Should().Equal(main.Attributes.Select(a => a.Name),
@@ -374,16 +395,18 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
     }
 
     /// <summary>İlk çizim betiği iki radyonun ve "aynı" kutusunun change'ine de bağlanır (F2S incelemesi K2): asıl betik
-    /// oraya varmadan düşerse de Kurumsal'a dokunmak Kurumsal alanlarını açar. Dinleyici üç hidden atamasını taşıyan tek
-    /// fonksiyondur (mantığı <see cref="Ilk_cizim_betigi_bolumun_ardinda_uc_kabin_gorunurlugunu_atar"/>'ta), yüklemede de bir
-    /// kez koşar. O fonksiyonun dışında hidden'a yazılmadığı şu biçimlerle bağlı (F5S incelemesi K2): sayım düz ve bileşik
+    /// oraya varmadan düşerse de Kurumsal'a dokunmak Kurumsal alanlarını açar. Dinleyici üç hidden atamasını ve bölüm kökünün
+    /// iki özniteliğini (data-kind, data-same; head'deki ".js" kuralları onlarla gizler) taşıyan tek fonksiyondur (mantığı
+    /// <see cref="Ilk_cizim_betigi_bolumun_ardinda_uc_kabin_gorunurlugunu_atar"/>'ta), yüklemede de bir kez koşar; betikte
+    /// başka setAttribute yok. O fonksiyonun dışında hidden'a yazılmadığı şu biçimlerle bağlı (F5S incelemesi K2): sayım düz ve bileşik
     /// atamayı (<c>||=</c>, <c>&amp;&amp;=</c>, <c>??=</c>) sayar, karşılaştırmayı (<c>==</c>, <c>===</c>) saymaz; köşeli
     /// atamaya ve öznitelik yazımına (<c>setAttribute</c>, <c>toggleAttribute</c>) karşı betikte <c>'hidden'</c> ya da
     /// <c>"hidden"</c> dizesi yok. Betikte iki dinleyici kaydı var, ikisi de change: iki radyoya ortak (seçilen radyo change
     /// alır, bırakılan almaz) ve "aynı" kutusuna. disabled'a dokunmaz; asıl syncInvoice aynı change'lerde her şeyi kurar.
     /// Yüklemede ilk çizimin koştuğu metinden üç özellikle bağlı (JS motoru yok; F4S ve F5S incelemeleri K1): metin hemen
     /// çağrılan bir fonksiyondur (<c>(function () {</c> … <c>})();</c>); betikteki tek <c>return</c> korumanınkidir, yani
-    /// erken dönüş yalnız altı öğeden biri eksikse olur; ilk çizim çağrısı fonksiyonun son ve koşulsuz deyimidir, yani
+    /// erken dönüş yalnız yedi öğeden (altısı ve bölüm kökü) biri eksikse olur; ilk çizim çağrısı fonksiyonun son ve
+    /// koşulsuz deyimidir, yani
     /// korumadan ve iki dinleyici kaydından sonra gelir: metin "aynı" kutusunun kaydı, çağrı ve <c>})();</c> ile biter
     /// (koşula bağlanmış çağrı düşer). Betikte yorum da yoktur (F6S incelemesi S1/K1): boşluk tekleşince satır sınırı
     /// kaybolur, önceki deyimle aynı satırda başlayan bir satır yorumu çağrıyı, korumayı ya da bir kaydı metinden
@@ -402,20 +425,27 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
         text.Should().NotContain("//", "betikte satır yorumu yok: boşluk tekleşince satır sınırı kaybolur, önceki deyimle aynı "
                 + "satırda başlayan bir yorum çağrıyı, korumayı ya da bir kaydı metinden görünmeden kapatabilirdi")
             .And.NotContain("/*", "blok yorumu da yok (betiğin açıklaması çizilmeyen Razor yorumunda)");
+        var root = VarOf(text, "invoiceSection");
         var guard = $"if (!{personal} || !{company} || !{same} || !{VarOf(text, "personalPart")} || "
-                    + $"!{VarOf(text, "companyPart")} || !{VarOf(text, "invAddrPart")}) return;";
+                    + $"!{VarOf(text, "companyPart")} || !{VarOf(text, "invAddrPart")} || !{root}) return;";
         text.Should().Contain(guard,
-            "erken dönüş yalnız altı öğeden biri eksikse; olumlu ya da ters bir koruma betiği bölüm çizilmişken de durdururdu");
+            "erken dönüş yalnız yedi öğeden (altı ve bölüm kökü) biri eksikse; olumlu ya da ters bir koruma betiği bölüm "
+            + "çizilmişken de durdururdu");
         Regex.Matches(text, "\\breturn\\b").Should().ContainSingle(
             "tek erken dönüş korumadır: korumanın ardında ya da ilk çizimden önce ikinci bir return çizimi atlatırdı:\n" + text);
 
         // hidden yazımı: düz ve bileşik atama (||=, &&=, ??=); karşılaştırma (==, ===) sayılmaz.
         const string hiddenWrite = "\\.hidden\\s*(?:\\|\\||&&|\\?\\?)?=(?!=)";
-        var paint = Regex.Matches(text, "function (\\w+) ?\\(\\) ?\\{([^{}]*)\\}")
+        var paintMatch = Regex.Matches(text, "function (\\w+) ?\\(\\) ?\\{([^{}]*)\\}")
             .Where(m => Regex.Matches(m.Groups[2].Value, hiddenWrite).Count == 3)
             .Should().ContainSingle("üç hidden ataması tek fonksiyonda; ilk çizim de dinleyiciler de onu çağırır:\n" + text)
-            .Subject.Groups[1].Value;
+            .Subject;
+        var paint = paintMatch.Groups[1].Value;
         Regex.Matches(text, hiddenWrite).Should().HaveCount(3, "o fonksiyonun dışında hidden ataması yok (bileşik atama dahil)");
+        // Kökün iki özniteliği de aynı fonksiyonda (ilk çizimde ve her change'te kaplarla birlikte güncellenir), dışında yok.
+        Regex.Matches(paintMatch.Groups[2].Value, $"\\b{root}\\.setAttribute\\(").Should().HaveCount(2,
+            "data-kind ve data-same üç hidden atamasıyla aynı fonksiyonda:\n" + text);
+        Regex.Matches(text, "setAttribute\\(").Should().HaveCount(2, "o fonksiyonun dışında öznitelik yazımı yok");
         text.Should().NotContain("'hidden'",
                 "hidden köşeli atamayla ya da öznitelik olarak (setAttribute, toggleAttribute) da yazılmaz")
             .And.NotContain("\"hidden\"", "çift tırnaklı dizeyle de");
@@ -438,6 +468,190 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
             .And.BeGreaterThan(text.IndexOf(sameListener, StringComparison.Ordinal),
                 "ve \"aynı\" kutusunun dinleyicisi kurulduktan sonra");
         text.Should().NotContain("disabled", "disabled'a dokunmaz");
+    }
+
+    /// <summary>Gizlemenin üç kuralının seçicileri (head'deki stil): <c>.js</c> + bölüm kökünün sunucunun bastığı
+    /// öznitelikleri.</summary>
+    private static readonly string[] FirstPaintHideSelectors =
+    [
+        ".js #invoiceSection[data-kind=\"personal\"] #companyPart",
+        ".js #invoiceSection[data-kind=\"company\"] #personalPart",
+        ".js #invoiceSection[data-same=\"true\"] #invAddrPart",
+    ];
+
+    /// <summary>İlk çizim içerikten önce (plan Görev 12 Step 4 "yavaş telefonda bölüm ilk çizimde açılıp kapanmaz"; uçtan
+    /// uca turu B5): bölümün ardındaki betik ancak büyük bölümün (fatura ilçesi seçimi bütün ilçeleri taşır) sonunda koşar,
+    /// ayrıştırıcı ortada durunca tarayıcı yarım bölümü boyuyordu. Gizleme bu yüzden head'de kurulur: head'in başındaki betik
+    /// (meta charset'in ardında, her stilden ve body'den önce) belge köküne "js" sınıfını koyar; head'deki üç kural ".js" +
+    /// bölüm kökünün data-kind / data-same özniteliğiyle seçilmeyen tarafı ve ayrı fatura adresini gizler. Kurallar :has'sız,
+    /// supports ve media bloklarının dışında: her tarayıcıda geçerli. JS motoru yok: kuralların seçicileri çizilen belgede
+    /// AngleSharp'la eşlenir, doğruluk tablosu kökün öznitelikleri değiştirilerek sınanır (kap ya da atası eşleşirse gizli);
+    /// "js" sınıfı yokken (JS kapalı ya da betiği koşamayan tarayıcı) hiçbir kap gizlenmez, iki taraf görünür.</summary>
+    [Fact]
+    public async Task Ilk_boyamadan_once_head_betigi_ve_kurallari_secilmeyen_tarafi_gizler()
+    {
+        var (slug, _) = await SeedAsync(_factory);
+        var html = await NewClient(_factory).GetStringAsync($"/musteri-kayit/{slug}");
+        var doc = await ParseAsync(html);
+
+        var head = doc.Head!;
+        var headScript = head.QuerySelectorAll("script").Should().ContainSingle("head'de yalnız ilk çizim betiği").Subject;
+        head.FirstElementChild!.GetAttribute("charset").Should().Be("utf-8");
+        head.FirstElementChild.NextElementSibling.Should().BeSameAs(headScript, "betik head'in başında: meta charset'in ardında");
+        Text(headScript).Should().Be("if (document.addEventListener) document.documentElement.className += ' js';",
+            "betik yalnız sınıfı koyar; bölümün betiğini koşamayacak kadar eski tarayıcıda koymaz (iki taraf görünür kalır)");
+        headScript.Attributes.Select(a => a.Name).Should().BeEmpty("sayfanın öbür betikleri gibi: CSP 'unsafe-inline', nonce yok");
+        var scriptAt = html.IndexOf("document.documentElement.className += ' js'", StringComparison.Ordinal);
+        scriptAt.Should().BePositive();
+        scriptAt.Should().BeLessThan(html.IndexOf("<style", StringComparison.Ordinal), "sınıf her stilden önce konur")
+            .And.BeLessThan(html.IndexOf("<body", StringComparison.Ordinal), "ve body'den önce");
+
+        var css = StyleText(doc);
+        var outside = RulesOf(Regex.Replace(css, "@(supports|media)[^{]*\\{(?:[^{}]|\\{[^{}]*\\})*\\}", ""));
+        foreach (var selector in FirstPaintHideSelectors)
+            outside.Should().Contain(r => r.Selectors.Contains(selector) && r.Body == "display:none;",
+                $"{selector}: supports ve media bloklarının dışında, her tarayıcıda geçerli bir gizleme kuralı");
+        RulesOf(css).SelectMany(r => r.Selectors).Where(s => s.StartsWith(".js ", StringComparison.Ordinal))
+            .Should().BeEquivalentTo(FirstPaintHideSelectors, "\".js\" ile başlayan başka kural yok");
+        outside.Where(r => r.Selectors.Any(s => s.StartsWith(".js ", StringComparison.Ordinal)))
+            .Should().AllSatisfy(r => r.Selectors.Should().NotContain(s => s.Contains(":has"),
+                ":has'lı seçiciyle aynı listede olsaydı :has'ı tanımayan tarayıcı gizlemeyi de atardı"));
+        doc.QuerySelectorAll("style").Where(s => s.TextContent.Contains(".js #invoiceSection")).Should().ContainSingle()
+            .Which.ParentElement.Should().BeSameAs(head, "kurallar head'de: bölümün ilk boyamasından önce yüklü");
+
+        var root = doc.GetElementById("invoiceSection")!;
+        var parts = new[] { "personalPart", "companyPart", "invAddrPart" }.Select(id => doc.GetElementById(id)!).ToList();
+        string[] HiddenParts(bool js, string kind, string same)
+        {
+            if (js) doc.DocumentElement.ClassList.Add("js"); else doc.DocumentElement.ClassList.Remove("js");
+            root.SetAttribute("data-kind", kind);
+            root.SetAttribute("data-same", same);
+            return parts.Where(p => AncestorsAndSelf(p).Any(e => FirstPaintHideSelectors.Any(e.Matches)))
+                .Select(p => p.Id!).ToArray();
+        }
+
+        var company = IntakeFormModel.InvoiceKindCompany;
+        var personal = IntakeFormModel.InvoiceKindPersonal;
+        HiddenParts(true, personal, "true").Should().Equal(new[] { "companyPart", "invAddrPart" },
+            "Bireysel: Kurumsal tarafı ve içindeki ayrı fatura adresi gizli, TC Kimlik No görünür");
+        HiddenParts(true, personal, "false").Should().Equal(new[] { "companyPart", "invAddrPart" },
+            "Bireysel'de \"aynı\" kutusu bir şey açmaz");
+        HiddenParts(true, company, "true").Should().Equal(new[] { "personalPart", "invAddrPart" },
+            "Kurumsal + aynı adres: TC Kimlik No ve ayrı fatura adresi gizli");
+        HiddenParts(true, company, "false").Should().Equal(new[] { "personalPart" },
+            "Kurumsal + ayrı adres: yalnız TC Kimlik No gizli");
+        foreach (var (kind, same) in new[] { (personal, "true"), (personal, "false"), (company, "true"), (company, "false") })
+            HiddenParts(false, kind, same).Should().BeEmpty(
+                $"\"js\" sınıfı yokken ({kind}, aynı={same}) hiçbir kap gizlenmez: JS kapalıyken iki taraf görünür");
+    }
+
+    /// <summary>Asıl betiğin syncInvoice'ı da kökün özniteliklerini seçime göre yazar (head kuralları onlarla gizler): taslaktan
+    /// geri gelen (OAuth dönüşü) ya da sonradan seçilen taraf açılır. syncInvoice taslak geri yüklendikten SONRA koşar: OAuth
+    /// dönüşünde sunucu Bireysel çizer, taslak Kurumsal'ı geri koyar, kök onu izler. Bölüm kökü olmayan sayfada fatura kodu
+    /// atlanır (invoiceOn).</summary>
+    [Fact]
+    public async Task Asil_betik_secimi_bolum_kokune_yazar_taslaktan_sonra()
+    {
+        var (slug, _) = await SeedAsync(_factory);
+        var script = ScriptOf(await GetPageAsync(_factory, slug));
+
+        script.Should().Contain("var invoiceSection = document.getElementById('invoiceSection');")
+            .And.Contain("var invoiceOn = !!(kindPersonal && kindCompany && personalPart && companyPart && invAddrPart && invoiceSection);")
+            .And.Contain("var sameAddr = document.getElementById('Input_InvoiceAddressSameAsShipping');");
+        var syncAt = script.IndexOf("function syncInvoice()", StringComparison.Ordinal);
+        syncAt.Should().BePositive();
+        var sync = BlockAt(script, syncAt);
+        sync.Should().Contain("var company = kindCompany.checked;")
+            .And.Contain($"invoiceSection.setAttribute('data-kind', company ? '{IntakeFormModel.InvoiceKindCompany}' : '{IntakeFormModel.InvoiceKindPersonal}');")
+            .And.Contain("invoiceSection.setAttribute('data-same', sameAddr.checked ? 'true' : 'false');");
+
+        var restoredAt = script.IndexOf("sessionStorage.removeItem(DRAFT_KEY); // tek kullanımlık", StringComparison.Ordinal);
+        restoredAt.Should().BePositive("taslak geri yüklemesinin sonu");
+        script.LastIndexOf("syncInvoice();", StringComparison.Ordinal).Should().BeGreaterThan(restoredAt,
+            "yüklemedeki syncInvoice taslak geri yüklendikten sonra: geri gelen seçim kökü de belirler");
+    }
+
+    public static TheoryData<string, string, bool> RenderedChoiceCases => new()
+    {
+        { "ilk-get", IntakeFormModel.InvoiceKindPersonal, true },
+        { "kurumsal-ayni-adres-hatali", IntakeFormModel.InvoiceKindCompany, true },
+        { "kurumsal-ayri-adres-hatali", IntakeFormModel.InvoiceKindCompany, false },
+        { "bireysel-hatali", IntakeFormModel.InvoiceKindPersonal, true },
+    };
+
+    /// <summary>Bölüm kökü sunucunun çizdiği seçimi taşır: ilk GET (Bireysel, aynı adres), sunucunun Kurumsal'la yeniden
+    /// çizdiği sayfa (aynı adresle ve ayrı adresle) ve Bireysel'in yeniden çizimi (Kurumsal değerleri de postalanmış). Head
+    /// kuralları bunlarla gizlediği için yeniden çizilen Kurumsal sayfada TC Kimlik No ilk boyamada da kapalıdır.</summary>
+    [Theory]
+    [MemberData(nameof(RenderedChoiceCases))]
+    public async Task Bolum_koku_sunucunun_cizdigi_secimi_tasir(string scenario, string kind, bool same)
+    {
+        var (slug, customerId) = await SeedAsync(_factory);
+        IDocument doc;
+        if (scenario == "ilk-get")
+            doc = await GetPageAsync(_factory, slug);
+        else
+        {
+            (string Key, string Value)[] fields = scenario switch
+            {
+                "kurumsal-ayni-adres-hatali" =>
+                [
+                    .. CompanyValues(TestVkn.WithWrongCheckDigit()),
+                    ("Input.InvoiceAddressSameAsShipping", "true"), ("Input.InvoiceAddressSameAsShipping", "false"),
+                ],
+                "kurumsal-ayri-adres-hatali" => [.. CompanyValues(TestVkn.WithWrongCheckDigit()), .. SeparateAddress()],
+                "bireysel-hatali" =>
+                [
+                    .. CompanyValues(TestVkn.NewValid()).Where(f => f.Key != "Input.InvoiceKind"),
+                    ("Input.InvoiceKind", IntakeFormModel.InvoiceKindPersonal), ("Input.Email", BadEmail),
+                ],
+                _ => throw new ArgumentOutOfRangeException(nameof(scenario), scenario, "bilinmeyen senaryo"),
+            };
+            var resp = await SubmitAsync(_factory, slug, fields);
+            resp.StatusCode.Should().Be(HttpStatusCode.OK, $"{scenario}: sayfa yeniden çizilir");
+            doc = await ParseAsync(await resp.Content.ReadAsStringAsync());
+            (await RowsAsync(_factory, customerId)).Should().BeEmpty();
+        }
+
+        ShouldCarryRenderedChoices(doc, kind, same);
+    }
+
+    /// <summary>Telefonda (Görev 12 uçtan uca turu, 390 genişlik) Kurumsal tarafın iki üst satırı tek sütun: Firma Adı tam
+    /// genişlik (uzun unvan yarım kutuda kesiliyordu), VKN'nin "Vergi numarası geçersiz…" iletisi yarım sütunda dört satıra
+    /// kırılmaz. Kırılma noktası kartın en geniş hâlinin (.wrap 480) hemen altı: masaüstünde iki sütun (prototip) değişmez.
+    /// Ayrı fatura adresinin il | ilçe satırı (#invAddrPart) kargo adresininki gibi iki sütun kalır: seçici yalnız
+    /// #companyPart'ın doğrudan çocuğu olan iki satırı alır. Tek sütunda E-fatura kutusu Firma Adı'nın altına iner: üst
+    /// boşluğu (iki sütunda girdiyle hizalayan) sıfırlanır, alt boşluğu öbür kutularınki (10).</summary>
+    [Fact]
+    public async Task Telefonda_kurumsal_ust_satirlar_tek_sutun()
+    {
+        var (slug, _) = await SeedAsync(_factory);
+        var doc = await GetPageAsync(_factory, slug);
+        var css = StyleText(doc);
+
+        RulesOf(css).Should().Contain(r => r.Selectors.Contains(".wrap") && r.Body.Contains("max-width:480px"),
+            "kartın en geniş hâli 480: kırılma noktası onun hemen altı");
+        var block = Regex.Match(css, "@media \\(max-width: 479\\.98px\\)\\s*\\{(?<body>(?:[^{}]|\\{[^{}]*\\})*)\\}");
+        block.Success.Should().BeTrue("bölümün stilinde telefon bloğu olmalı");
+        var inside = RulesOf(block.Groups["body"].Value);
+        inside.Select(r => string.Join(", ", r.Selectors))
+            .Should().Equal(new[] { "#companyPart > .row2", ".chk-cell", ".chk-cell .check" }, "blokta yalnız bu üç kural");
+        inside[0].Body.Should().Be("grid-template-columns:1fr;gap:0;", "iki üst satır tek sütun, satır arası .field'ın boşluğu");
+        inside[1].Body.Should().Be("padding-top:0;");
+        inside[2].Body.Should().Be("margin-bottom:10px;");
+        RulesOf(css.Remove(block.Index, block.Length))
+            .Should().Contain(r => r.Selectors.Contains(".row2") && r.Body.Contains("grid-template-columns:1fr1fr"),
+                "blok dışında .row2 iki sütun: masaüstü düzeni değişmez")
+            .And.NotContain(r => r.Selectors.Any(s => s.Contains("#companyPart > .row2")), "tek sütun yalnız telefonda");
+
+        var rows = doc.QuerySelectorAll("#companyPart > .row2").ToList();
+        rows.Should().HaveCount(2, "seçici Kurumsal tarafın iki üst satırını alır");
+        rows[0].QuerySelectorAll("[name]").Select(e => e.GetAttribute("name"))
+            .Should().Equal("Input.InvoiceTaxNumber", "Input.InvoiceTaxOffice");
+        rows[1].QuerySelectorAll("[name]").Select(e => e.GetAttribute("name")).Distinct()
+            .Should().Equal("Input.InvoiceTitle", "Input.InvoiceEInvoiceDeclared");
+        doc.QuerySelectorAll("#invAddrPart .row2").Should().ContainSingle()
+            .Which.Matches("#companyPart > .row2").Should().BeFalse("ayrı fatura adresinin il | ilçe satırı iki sütun kalır");
     }
 
     // ─── İstemci aynası ─────────────────────────────────────────────────────
@@ -467,17 +681,27 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
     }
 
     /// <summary>Sunucu tek otoritedir; istemci aynası aynı iletileri birebir gösterir (spec §6; hız sınırı hatalı denemeleri
-    /// de saydığı için ayna şart). İletiler betikte tam metin dize olarak durur, parça birleştirmeyle değil.</summary>
+    /// de saydığı için ayna şart). İletiler betikte tam metin dize olarak durur, parça birleştirmeyle değil. VKN/TCKN'nin altı
+    /// iletisi vergi nosunun aynası taxNoError'un içinde aranır: şahıs şirketinin iki TCKN iletisi Bireysel tarafın
+    /// tcknError'undakilerle harfi harfine aynı (Görev 12 uçtan uca turu), betiğin tamamında aramak taxNoError'da eski metin
+    /// kalsa da geçerdi.</summary>
     [Fact]
     public async Task Istemci_aynasi_sunucunun_iletilerini_birebir_tasir()
     {
         var (slug, _) = await SeedAsync(_factory);
         var script = ScriptOf(await GetPageAsync(_factory, slug));
+        var taxNoAt = script.IndexOf("function taxNoError(", StringComparison.Ordinal);
+        taxNoAt.Should().BePositive("vergi nosunun istemci aynası");
+        var taxNoError = BlockAt(script, taxNoAt);
 
         foreach (var message in new[]
                  {
                      VknValidator.RequiredMessage, VknValidator.DigitsMessage, VknValidator.LengthMessage,
                      VknValidator.VknInvalidMessage, VknValidator.SoleLeadingZeroMessage, VknValidator.SoleInvalidMessage,
+                 })
+            taxNoError.Should().Contain($"'{message}'", $"taxNoError sunucunun iletisini birebir taşır: {message}");
+        foreach (var message in new[]
+                 {
                      CompanyInvoiceRules.TaxOfficeRequiredMessage, CompanyInvoiceRules.TitleRequiredMessage,
                      CompanyInvoiceRules.InvoiceCityRequiredMessage, CompanyInvoiceRules.InvoiceDistrictRequiredMessage,
                      CompanyInvoiceRules.InvoiceAddressRequiredMessage,
@@ -564,6 +788,7 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
         var box = input.Closest(".field")!.QuerySelector(".err")!;
         box.GetAttribute("data-valmsg-for").Should().Be(field);
         box.TextContent.Trim().Should().Be(message);
+        ShouldCarryRenderedChoices(doc, IntakeFormModel.InvoiceKindCompany, same: !separateAddress);
         (await RowsAsync(_factory, customerId)).Should().BeEmpty();
     }
 
@@ -593,6 +818,7 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
         Select(doc, "invCitySel").Value.Should().Be("Ankara");
         Select(doc, "invDistrictSel").Value.Should().Be("Çankaya");
         TextArea(doc, "Input_InvoiceAddress").Value.Should().Be(InvoiceAddress);
+        ShouldCarryRenderedChoices(doc, IntakeFormModel.InvoiceKindCompany, same: false);
         (await RowsAsync(_factory, customerId)).Should().BeEmpty();
     }
 
@@ -643,6 +869,7 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
         Input(doc, "kindPersonal").IsChecked.Should().BeTrue("tanınmayan tür Bireysel sayılır");
         Input(doc, "kindCompany").IsChecked.Should().BeFalse();
         Input(doc, "Input_InvoiceTaxNumber").Value.Should().BeEmpty("Bireysel sayılan gönderimde Kurumsal değerler düşer");
+        ShouldCarryRenderedChoices(doc, IntakeFormModel.InvoiceKindPersonal, same: true);
         (await RowsAsync(_factory, customerId)).Should().BeEmpty();
     }
 
@@ -685,7 +912,11 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
             ErrorOf(doc, "Input.Email").Should().NotBeEmpty($"{kind}: sayfa e-posta hatasıyla döndü");
             var box = Input(doc, IdOf(field));
             if (kind == IntakeFormModel.InvoiceKindCompany)
+            {
                 box.IsChecked.Should().BeFalse("Kurumsal'da bozuk değer işaretsiz sayılır");
+                ShouldCarryRenderedChoices(doc, IntakeFormModel.InvoiceKindCompany,
+                    same: field != "Input.InvoiceAddressSameAsShipping");
+            }
             else
                 ShouldBePersonalWithEmptyCompanySide(doc);
             (await RowsAsync(_factory, customerId)).Should().BeEmpty();
@@ -709,6 +940,7 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
             ErrorOf(doc, "Input.InvoiceCity").Should().Be(CompanyInvoiceRules.InvoiceCityRequiredMessage);
             ErrorOf(doc, "Input.InvoiceAddress").Should().Be(CompanyInvoiceRules.InvoiceAddressRequiredMessage);
             Input(doc, "Input_InvoiceAddressSameAsShipping").IsChecked.Should().BeFalse("bozuk değer işaretsiz çizilir");
+            ShouldCarryRenderedChoices(doc, IntakeFormModel.InvoiceKindCompany, same: false);
             (await RowsAsync(_factory, customerId)).Should().BeEmpty();
         }
     }
@@ -781,14 +1013,54 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
 
     // ─── Yardımcılar ────────────────────────────────────────────────────────
 
+    /// <summary>Bölüm kökünün ilk çizim öznitelikleri (head'deki ".js" kuralları bunlarla gizler) çizilen seçimle aynı:
+    /// data-kind işaretli radyonun değeri, data-same "aynı" kutusunun işareti; ikisi de beklenen değerde. Öznitelik seçimden
+    /// ayrışsaydı yavaş telefonda ilk boyamada yanlış taraf açık görünürdü.</summary>
+    private static void ShouldCarryRenderedChoices(IDocument doc, string kind, bool same)
+    {
+        var root = doc.QuerySelectorAll("#invoiceSection").Should().ContainSingle("bölüm kökü").Subject;
+        var companyChecked = Input(doc, "kindCompany").IsChecked;
+        Input(doc, "kindPersonal").IsChecked.Should().Be(!companyChecked, "iki radyodan biri işaretli çizilir");
+        root.GetAttribute("data-kind").Should().Be(
+            companyChecked ? IntakeFormModel.InvoiceKindCompany : IntakeFormModel.InvoiceKindPersonal,
+            "data-kind çizilen radyo seçimiyle aynı");
+        root.GetAttribute("data-same").Should().Be(
+            Input(doc, "Input_InvoiceAddressSameAsShipping").IsChecked ? "true" : "false",
+            "data-same çizilen \"aynı\" kutusuyla aynı");
+        root.GetAttribute("data-kind").Should().Be(kind);
+        root.GetAttribute("data-same").Should().Be(same ? "true" : "false");
+    }
+
+    /// <summary>Öğe ve ataları (belge köküne dek).</summary>
+    private static IEnumerable<IElement> AncestorsAndSelf(IElement element)
+    {
+        for (var e = element; e is not null; e = e.ParentElement)
+            yield return e;
+    }
+
+    /// <summary><paramref name="from"/>'dan sonraki ilk <c>{</c> ile onu kapatan <c>}</c> arası (ikisi dahil), süslü parantez
+    /// sayılarak: fonksiyon gövdesi.</summary>
+    private static string BlockAt(string script, int from)
+    {
+        var open = script.IndexOf('{', from);
+        open.Should().BeGreaterThanOrEqualTo(0, "blok açılmalı");
+        for (int i = open, depth = 0; i < script.Length; i++)
+        {
+            if (script[i] == '{') depth++;
+            else if (script[i] == '}' && --depth == 0) return script[open..(i + 1)];
+        }
+        throw new InvalidOperationException("blok kapanmıyor");
+    }
+
     /// <summary>Bireysel seçili, Kurumsal tarafı varsayılanında: metinler ve seçimler boş, e-fatura işaretsiz, "aynı"
-    /// işaretli.</summary>
+    /// işaretli; bölüm kökü de bunu taşır.</summary>
     private static void ShouldBePersonalWithEmptyCompanySide(IDocument doc)
     {
         Input(doc, "kindPersonal").IsChecked.Should().BeTrue("Bireysel seçili çizilir");
         Input(doc, "kindCompany").IsChecked.Should().BeFalse();
         Input(doc, "Input_InvoiceAddressSameAsShipping").IsChecked.Should()
             .BeTrue("disabled kutunun gizli \"false\"u ya da bozuk değer \"aynı\"yı söndürmez");
+        ShouldCarryRenderedChoices(doc, IntakeFormModel.InvoiceKindPersonal, same: true);
         Input(doc, "Input_InvoiceEInvoiceDeclared").IsChecked.Should().BeFalse();
         foreach (var id in new[] { "Input_InvoiceTaxNumber", "Input_InvoiceTaxOffice", "Input_InvoiceTitle" })
             Input(doc, id).Value.Should().BeEmpty($"{id}: Bireysel'de Kurumsal değerler düşer, geri basılmaz");

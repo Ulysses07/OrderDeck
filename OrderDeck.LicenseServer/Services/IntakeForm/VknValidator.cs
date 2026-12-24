@@ -24,9 +24,11 @@ public static class VknValidator
     public const string VknInvalidMessage =
         "Vergi numarası geçersiz görünüyor. Vergi levhanızdaki numarayı kontrol edin.";
 
-    public const string SoleLeadingZeroMessage = "TC kimlik no 0 ile başlayamaz.";
+    // Şahıs şirketinin iki TCKN iletisi Bireysel tarafın TcknValidator iletileriyle harfi harfine aynı ("TC Kimlik No",
+    // alanın etiketindeki yazım): aynı numara iki tarafta aynı sözle reddedilir (Görev 12 uçtan uca turu).
+    public const string SoleLeadingZeroMessage = "TC Kimlik No 0 ile başlayamaz.";
 
-    public const string SoleInvalidMessage = "TC kimlik no geçersiz. Kimliğindeki numarayı kontrol et.";
+    public const string SoleInvalidMessage = "TC Kimlik No geçersiz. Kimliğindeki numarayı kontrol et.";
 
     /// <summary>Dış boşlukları temizler, boş girdiyi <c>null</c>'a çevirir. İç boşluk
     /// silinmez: <see cref="Validate"/>'te "yalnız rakam" iletisine gider.</summary>

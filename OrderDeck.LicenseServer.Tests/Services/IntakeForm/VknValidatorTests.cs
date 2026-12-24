@@ -62,7 +62,7 @@ public class VknValidatorTests
         => VknValidator.Validate(InputOf(label)).Should().Be(expected);
 
     // 11 hane şahıs şirketidir: sahibinin TC kimlik nosu bugünkü TcknValidator kuralıyla
-    // denetlenir; iletiler Kurumsal tarafın sözüyle ("TC kimlik no").
+    // denetlenir; iletiler Bireysel tarafınkilerle aynı söz ("TC Kimlik No").
     [Fact]
     public void On_bir_hane_TCKN_kuraliyla_denetlenir()
     {
@@ -71,6 +71,22 @@ public class VknValidatorTests
         VknValidator.Validate(tckn).Should().BeNull();
         VknValidator.Validate("0" + TestPhone.Digits(10)).Should().Be(VknValidator.SoleLeadingZeroMessage);
         VknValidator.Validate(WithLastDigitPlusOne(tckn)).Should().Be(VknValidator.SoleInvalidMessage);
+    }
+
+    // Aynı numara iki tarafta aynı sözle reddedilir (Görev 12 uçtan uca turu): şahıs şirketinin
+    // iki TCKN iletisi, Bireysel tarafın TC Kimlik No alanının bugünkü iletileriyle (TcknValidator)
+    // harfi harfine aynı, büyük/küçük harf dahil. Bireysel iletisi değişirse bu test ikisini
+    // birlikte değiştirtir.
+    [Fact]
+    public void Sahis_sirketi_TCKN_iletileri_Bireysel_tarafin_iletileriyle_ayni()
+    {
+        var leadingZero = "0" + TestPhone.Digits(10);
+        var badCheckDigit = WithLastDigitPlusOne(TestTckn.NewValid());
+
+        TcknValidator.Validate(leadingZero).Should().NotBeNull("Bireysel taraf da 0 ile başlayan numarayı reddeder");
+        VknValidator.SoleLeadingZeroMessage.Should().Be(TcknValidator.Validate(leadingZero));
+        TcknValidator.Validate(badCheckDigit).Should().NotBeNull("Bireysel taraf da kontrol hanesi tutmayanı reddeder");
+        VknValidator.SoleInvalidMessage.Should().Be(TcknValidator.Validate(badCheckDigit));
     }
 
     // i. hane = i: her konumda t = 9 ve t·2^(9−i) 9'a bölünür, "x = 9" dalı çalışır
@@ -176,8 +192,8 @@ public class VknValidatorTests
             "VKN/TCKN şirkette 10 hane, şahıs şirketinde 11 haneli TC kimlik no olmalı.");
         VknValidator.VknInvalidMessage.Should().Be(
             "Vergi numarası geçersiz görünüyor. Vergi levhanızdaki numarayı kontrol edin.");
-        VknValidator.SoleLeadingZeroMessage.Should().Be("TC kimlik no 0 ile başlayamaz.");
-        VknValidator.SoleInvalidMessage.Should().Be("TC kimlik no geçersiz. Kimliğindeki numarayı kontrol et.");
+        VknValidator.SoleLeadingZeroMessage.Should().Be("TC Kimlik No 0 ile başlayamaz.");
+        VknValidator.SoleInvalidMessage.Should().Be("TC Kimlik No geçersiz. Kimliğindeki numarayı kontrol et.");
     }
 
     /// <summary>
