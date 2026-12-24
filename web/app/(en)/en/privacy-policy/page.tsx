@@ -42,6 +42,9 @@ export default function PrivacyEn() {
         emarglobal@hs01.kep.tr. Contact:{' '}
         <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>
       </p>
+      <p>
+        In this policy, &quot;{BRAND}&quot;, &quot;we&quot; and &quot;us&quot; refer to the company named above.
+      </p>
 
       <h2>1. Data we collect</h2>
       <p>The {BRAND} desktop application processes two kinds of data:</p>
@@ -50,7 +53,7 @@ export default function PrivacyEn() {
       <ul>
         <li>Email address (for sign-up and license management)</li>
         <li>License key, machine fingerprint</li>
-        <li>Payment amount, license and update-pack status (payment details are stored only by our payment processors, never by us)</li>
+        <li>Payment amount, license and update-pack status</li>
         <li>IP address and login timestamp (for security logs, deleted within 90 days)</li>
       </ul>
 
@@ -221,9 +224,11 @@ export default function PrivacyEn() {
 
       <h2>6. User rights</h2>
       <p>
-        You may exercise your rights under Article 11 of Türkiye&apos;s Personal Data Protection Law No. 6698 (KVKK);
-        for example, you may learn whether your personal data is processed, request information about it, and request
-        its correction or deletion (including full account closure).
+        You may exercise your rights under{' '}
+        <a href="https://www.kvkk.gov.tr/Icerik/6649/Personal-Data-Protection-Law" target="_blank" rel="noreferrer">
+          Article 11 of Türkiye&apos;s Personal Data Protection Law No. 6698 (KVKK)
+        </a>; for example, you may learn whether your personal data is processed, request information about it, and
+        request its correction or deletion (including full account closure).
       </p>
       <p>
         You may submit a request in writing to the postal address above, to our registered electronic mail (KEP)

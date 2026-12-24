@@ -40,13 +40,17 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// hareketleri (politika Bölüm 1.4, saklama ve haklar) ve form paragrafında
 /// havale cümlesi; <c>kvkk-2026-10-21</c> v2 taslağının (#535) yanlışlıkla
 /// yayına girdiği değerdi, #540 geri aldı: yeniden KULLANMA;
-/// <c>kvkk-2026-12-25</c> veri sorumlusu şahıs yerine şirket olarak yazıldı,
-/// posta adresi, KEP adresi ve yeni iletişim e-postası eklendi; banka bölümü
-/// (1.4) sistemin bugünkü davranışına göre düzeltildi (havale soruları,
-/// bildirimler, saklama süreleri, çalışan kayıtları), Bölüm 1.5 (sunucu ve
-/// yurt dışına aktarım) eklendi, haklar ve başvuru yolları (Bölüm 6) yeniden
-/// yazıldı, form paragrafındaki havale cümlesi genişledi. Tarih yer tutucu:
-/// birleşme günü gerçek tarihe çekilir (yürürlük tarihleriyle birlikte).</para>
+/// <c>kvkk-2026-12-25</c> veri sorumlusu şahıs yerine şirket olarak yazıldı
+/// ("OrderDeck" ve "biz" bu şirket), posta adresi, KEP adresi ve yeni
+/// iletişim e-postası eklendi; 1.1'deki "ödeme bilgisini yalnız ödeme
+/// sağlayıcıları tutar" ifadesi çıktı; banka bölümü (1.4) sistemin bugünkü
+/// davranışına göre düzeltildi (havale soruları, bildirimler, saklama
+/// süreleri, çalışan kayıtları), Bölüm 1.5 (sunucu, sağlayıcılar ve yurt
+/// dışına aktarım) eklendi, haklar ve başvuru yolları (Bölüm 6) yeniden
+/// yazıldı; form paragrafındaki havale cümlesi genişledi, doğruluk ölçümünü
+/// OrderDeck'in kendi adına yaptığı eklendi. Tarih yer tutucu: birleşme
+/// günü gerçek tarihe çekilir (yürürlük tarihleriyle birlikte) ve bu cümle
+/// silinir.</para>
 /// </summary>
 public static class KvkkNotice
 {
