@@ -19,8 +19,11 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 /// <item>anahtar etkin bir takma adsa ve itilen satırın telefonu dolu ve takma adın GÜNCEL hedefinin telefonuna eşitse
 /// satır yeni asıl kayıt açmaz, R'nin kopyası olur ve yönlendirme döner (S5 kural 4); telefon boş ya da farklıysa, R'nin
 /// telefonu boşsa ya da takma ad kaldırılmışsa olağan yeni asıl kayıt;</item>
-/// <item>bekleyen Shopper bağı, anahtarın asıl kaydı yoksa, takma adın hedefi bu partide itildiyse ve yalnız R'ye karşı
-/// telefon kanıtıyla (<c>PhoneProves</c>) bağlanır (§9 #2, S5 kural 5).</item>
+/// <item>bekleyen Shopper bağı, takma adın hedefi bu partide itildiyse, yalnız R'ye karşı telefon kanıtıyla
+/// (<c>PhoneProves</c>) bağlanır (§9 #2, S5 kural 5). R olağan eşleşmenin yedeğidir: bağın anahtarında asıl kayıt (gerçek
+/// öbür hesap, silinmiş dahil) olsa da sorulur, ama o anahtarın canlı asıl kaydı bağı telefonla kanıtlıyorsa bağ R'ye
+/// kurulmaz (olağan eşleşmenin alanı). İtişin kendi yedeği (üstteki madde) dar kalır: anahtarın asıl kaydı varsa satır ona
+/// katılır.</item>
 /// </list>
 /// Takma adla R'ye gelen ve anahtarı R'nin (kaldırılmış dahil) bir takma adı olan kopya Id'siyle gelen gönderimin GroupId
 /// birimi yok sayılır (§11); "@" ikizi kopyasının bugünkü davranışı değişmez. Düzeltmenin sonucu (kopya + takma ad) testte
@@ -254,8 +257,13 @@ public sealed class WpfCustomersAliasPushTests : IClassFixture<ApiFactory>
         (await LinkAsync(otherLink)).WpfCustomerId.Should().BeNull("telefonu R'yi kanıtlamayan bağ beklemede kalır");
     }
 
+    /// <summary>
+    /// Eski yazımla telefonsuz bir asıl kayıt (X) varken (düzeltmeden sonra sohbetten açılmış gerçek öbür hesap; spec §9 #2,
+    /// S5 kural 5): takma ad olağan eşleşmenin yedeğidir. R itilince bekleyen bağın kendi anahtarının asıl kaydı X onu
+    /// kanıtlamaz; R'nin telefonu doğrulanmış telefona eşit: bağ R'ye kurulur.
+    /// </summary>
     [Fact]
-    public async Task Eski_yazimda_asil_kayit_varken_bekleyen_bag_ona_baglanir()
+    public async Task Eski_yazimda_telefonsuz_asil_kayit_varken_bekleyen_bag_takma_adla_R_ye_baglanir()
     {
         var (client, tenantId, licenseId) = await SetupAsync();
         var phone = TestPhone.NewE164();
@@ -263,18 +271,100 @@ public sealed class WpfCustomersAliasPushTests : IClassFixture<ApiFactory>
         var wrong = await SeedAsync(licenseId, Wrong, phone: phone);
         await FixAsync(tenantId, wrong, real);
         // Düzeltmeden sonra eski yazımla gerçek bir hesap da açıldı (sohbetten; telefonsuz).
-        var other = await SeedAsync(licenseId, Wrong);
+        await SeedAsync(licenseId, Wrong);
+        var (_, link) = await PendingLinkAsync(licenseId, Wrong, phone, verified: true);
+
+        (await PushAsync(client, licenseId, Item(real, Real))).RetroactiveMatches.Should().Be(1,
+            "olağan aday X bağı kanıtlamıyor: takma ad yedeği R'yi doğrulanmış telefonla kanıtlar");
+
+        (await LinkAsync(link)).WpfCustomerId.Should().Be(real);
+    }
+
+    /// <summary>
+    /// Bekleyen bağın anahtarının canlı asıl kaydı (X) farklı telefonlu ve bu partide yok (spec §9 #2, S5 kural 5; Görev 20:
+    /// yeni bilgisayarın oynattığı farklı telefonlu form): X bağı kanıtlamaz. R itilince bağ takma ad yedeğiyle R'ye kurulur,
+    /// doğrulanmış telefon R'ninkine eşit.
+    /// </summary>
+    [Fact]
+    public async Task Bagin_anahtarinda_farkli_telefonlu_asil_kayit_varken_R_itilince_bag_R_ye_kurulur()
+    {
+        var (client, tenantId, licenseId) = await SetupAsync();
+        var phone = TestPhone.NewE164();
+        var real = await SeedAsync(licenseId, Real, phone: phone);
+        var wrong = await SeedAsync(licenseId, Wrong, phone: phone);
+        await FixAsync(tenantId, wrong, real);
+        await SeedAsync(licenseId, Wrong, phone: TestPhone.NewE164());
+        var (_, link) = await PendingLinkAsync(licenseId, Wrong, phone, verified: true);
+
+        (await PushAsync(client, licenseId, Item(real, Real))).RetroactiveMatches.Should().Be(1);
+
+        (await LinkAsync(link)).WpfCustomerId.Should().Be(real, "olağan aday kanıtlanmadı, R kanıtlandı");
+    }
+
+    /// <summary>
+    /// Eşitlikte olağan eşleşme kazanır (spec §9 #2, S5 kural 5): bekleyen bağın anahtarının canlı asıl kaydı (X) bu partide yok
+    /// ama bağı telefonla kanıtlıyor; R de aynı telefonu taşıyor. R itilince bağ R'ye kurulmaz ve bu yol X'e de bağlamaz: bağ
+    /// X'in olağan eşleşmesini bekler, X itilince ona kurulur.
+    /// </summary>
+    [Fact]
+    public async Task Bagin_anahtarindaki_asil_kayit_bagi_kanitliyorsa_R_itilince_bag_R_ye_kurulmaz()
+    {
+        var (client, tenantId, licenseId) = await SetupAsync();
+        var phone = TestPhone.NewE164();
+        var real = await SeedAsync(licenseId, Real, phone: phone);
+        var wrong = await SeedAsync(licenseId, Wrong, phone: phone);
+        await FixAsync(tenantId, wrong, real);
+        var other = await SeedAsync(licenseId, Wrong, phone: phone);
         var (_, link) = await PendingLinkAsync(licenseId, Wrong, phone, verified: true);
 
         (await PushAsync(client, licenseId, Item(real, Real))).RetroactiveMatches.Should().Be(0,
-            "anahtarın asıl kaydı var: takma ada bakılmaz, telefon R'yi kanıtlasa da bağ R'ye kurulmaz");
-        (await LinkAsync(link)).WpfCustomerId.Should().BeNull();
+            "bağın kendi anahtarının asıl kaydı onu kanıtlıyor: olağan eşleşmenin alanı");
+        (await LinkAsync(link)).WpfCustomerId.Should().BeNull("bu yol X'e de bağlamaz");
 
-        var body = await PushAsync(client, licenseId,
-            Item(other, Wrong, phone: phone, phoneChangedAt: DateTimeOffset.UtcNow));
-
-        body.RetroactiveMatches.Should().Be(1);
+        (await PushAsync(client, licenseId, Item(other, Wrong, phone: phone, phoneChangedAt: DateTimeOffset.UtcNow)))
+            .RetroactiveMatches.Should().Be(1);
         (await LinkAsync(link)).WpfCustomerId.Should().Be(other, "olağan eşleşme: bağ eski yazımın asıl kaydına kuruldu");
+    }
+
+    /// <summary>
+    /// Ne R ne bağın anahtarının asıl kaydı (X) bağı kanıtlıyor (spec §9 #2): bekleyen bağın doğrulanmış telefonu ikisininkinden
+    /// de farklı. R itilince bağ beklemede kalır; takma ad yedeği de telefon kanıtı ister.
+    /// </summary>
+    [Fact]
+    public async Task Ne_R_ne_bagin_anahtarindaki_asil_kayit_kanitlamiyorsa_bag_beklemede_kalir()
+    {
+        var (client, tenantId, licenseId) = await SetupAsync();
+        var phone = TestPhone.NewE164();
+        var real = await SeedAsync(licenseId, Real, phone: phone);
+        var wrong = await SeedAsync(licenseId, Wrong, phone: phone);
+        await FixAsync(tenantId, wrong, real);
+        await SeedAsync(licenseId, Wrong, phone: TestPhone.NewE164());
+        var (_, link) = await PendingLinkAsync(licenseId, Wrong, TestPhone.NewE164(), verified: true);
+
+        (await PushAsync(client, licenseId, Item(real, Real))).RetroactiveMatches.Should().Be(0);
+
+        (await LinkAsync(link)).WpfCustomerId.Should().BeNull("telefon kanıtı yok: bağ beklemede");
+    }
+
+    /// <summary>
+    /// Bağın anahtarının asıl kaydı (X, telefonsuz) R ile aynı partide itilir (spec §9 #2): olağan eşleşme X'i dener, tutmaz;
+    /// takma ad yedeği aynı yanıtta bağı R'ye kurar. Sonuç X'in partide olup olmamasına bağlı değildir.
+    /// </summary>
+    [Fact]
+    public async Task Bagin_anahtarindaki_asil_kayit_R_ile_ayni_partide_itilince_de_bag_R_ye_kurulur()
+    {
+        var (client, tenantId, licenseId) = await SetupAsync();
+        var phone = TestPhone.NewE164();
+        var real = await SeedAsync(licenseId, Real, phone: phone);
+        var wrong = await SeedAsync(licenseId, Wrong, phone: phone);
+        await FixAsync(tenantId, wrong, real);
+        var other = await SeedAsync(licenseId, Wrong);
+        var (_, link) = await PendingLinkAsync(licenseId, Wrong, phone, verified: true);
+
+        (await PushAsync(client, licenseId, Item(real, Real), Item(other, Wrong))).RetroactiveMatches.Should().Be(1,
+            "X partide ama bağı kanıtlamıyor: takma ad yedeği R'yi kanıtlar");
+
+        (await LinkAsync(link)).WpfCustomerId.Should().Be(real);
     }
 
     /// <summary>
@@ -327,12 +417,11 @@ public sealed class WpfCustomersAliasPushTests : IClassFixture<ApiFactory>
     }
 
     /// <summary>
-    /// "Anahtarda asıl kayıt var" silinmiş asıl kaydı da sayar (spec S5 kural 5; projeksiyon evresinin kimlik aramasıyla aynı
-    /// koşul): eski yazımla açılmış gerçek bir hesap KVKK ile silindiyse bekleyen bağ takma adla R'ye bağlanmaz, telefonu R'yi
-    /// kanıtlasa da; bağ beklemede kalır.
+    /// Eski yazımla açılmış gerçek bir hesap KVKK ile silinmişken (spec §9 #2, S5 kural 5): silinmiş kayıt canlı değildir,
+    /// bağı kanıtlayamaz. R itilince takma ad yedeği bekleyen bağı R'nin telefonuyla R'ye kurar.
     /// </summary>
     [Fact]
-    public async Task Eski_yazimda_silinmis_asil_kayit_varken_bekleyen_bag_takma_adla_baglanmaz()
+    public async Task Eski_yazimda_silinmis_asil_kayit_varken_bekleyen_bag_takma_adla_R_ye_baglanir()
     {
         var (client, tenantId, licenseId) = await SetupAsync();
         var phone = TestPhone.NewE164();
@@ -344,9 +433,9 @@ public sealed class WpfCustomersAliasPushTests : IClassFixture<ApiFactory>
             (await db.WpfCustomerProjections.SingleAsync(p => p.Id == purged)).MarkPurged(DateTimeOffset.UtcNow));
         var (_, link) = await PendingLinkAsync(licenseId, Wrong, phone, verified: true);
 
-        (await PushAsync(client, licenseId, Item(real, Real))).RetroactiveMatches.Should().Be(0,
-            "anahtarın silinmiş de olsa asıl kaydı var: takma ada bakılmaz");
-        (await LinkAsync(link)).WpfCustomerId.Should().BeNull();
+        (await PushAsync(client, licenseId, Item(real, Real))).RetroactiveMatches.Should().Be(1,
+            "silinmiş asıl kayıt olağan aday değildir: takma ad yedeği R'yi kanıtlar");
+        (await LinkAsync(link)).WpfCustomerId.Should().Be(real);
     }
 
     /// <summary>
@@ -398,10 +487,10 @@ public sealed class WpfCustomersAliasPushTests : IClassFixture<ApiFactory>
         updatedAt = DateTimeOffset.UtcNow, format = 2,
     };
 
-    private static async Task<SyncBody> PushAsync(HttpClient client, Guid licenseId, object item)
+    private static async Task<SyncBody> PushAsync(HttpClient client, Guid licenseId, params object[] items)
     {
         var resp = await client.PostAsJsonAsync($"/api/v1/licenses/{licenseId}/wpf-customers/sync",
-            new { customers = new[] { item } });
+            new { customers = items });
         resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
         return (await resp.Content.ReadFromJsonAsync<SyncBody>())!;
     }

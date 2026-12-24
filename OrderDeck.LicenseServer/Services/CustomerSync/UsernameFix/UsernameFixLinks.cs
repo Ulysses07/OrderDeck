@@ -74,8 +74,8 @@ public sealed class UsernameFixLinks(LicenseDbContext db, CustomerIdentityMerger
     ///   <item><b>Bekleyen bağlar.</b> R'nin anahtarıyla ya da eski yazımın anahtarıyla (<paramref name="aliasKey"/>) R'nin
     ///   platformunda bekleyen, ayrılmamış bağ R'yi kanıtlarsa R'ye bağlanır. Geriye dönük eşleştirme yalnız itişteki Id'ler için
     ///   koşar; burada bağlanmasaydı doğru adla kayıtlı Shopper beklemede kalırdı. Eşleşme anahtarladır: Shopper adını kendi
-    ///   yazdığı gibi tutar. Eski yazımla bekleyen bağ yalnız eski yazımla asıl kayıt yokken ele alınır (S5 kural 5); bu
-    ///   işlemde koşul hep tutar: o anahtarın tek asıl kaydı T'ydi (kimlik indeksi) ve T kopya oluyor. Bağlarda anahtar kolonu
+    ///   yazdığı gibi tutar. Eski yazımla bekleyen bağda R olağan adayların yedeğidir (S5 kural 5); bu işlemde olağan aday
+    ///   yoktur: o anahtarın tek asıl kaydı T'ydi (kimlik indeksi) ve T kopya oluyor. Bağlarda anahtar kolonu
     ///   yoktur, adaylar lisansın R'nin platformundaki bütün bekleyen bağlarıdır: izlenmeden okunur, anahtar ve kanıt bellekte
     ///   süzülür, yalnız tutanlar Id ile izlenerek yüklenir. Kilit altında izleyici ve ikinci kaydın değişiklik taraması küçük
     ///   kalır.</item>

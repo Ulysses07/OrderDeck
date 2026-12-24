@@ -41,9 +41,10 @@ namespace OrderDeck.LicenseServer.Controllers.Licenses;
 /// <para>Takma ad yedeği (yazım düzeltmesi, spec 2026-12-22 §9 #1–#2, §11): yeni
 /// bir Id'nin kimliğinin asıl kaydı yoksa ve anahtarı etkin bir takma adsa satır
 /// yalnız telefonu takma adın güncel hedefinin (R) telefonuna eşitse R'nin
-/// kopyası olur; bekleyen Shopper bağı da yalnız R'ye karşı telefon kanıtıyla
-/// bağlanır. Takma adla ya da takma adın kopyası üzerinden gelen gönderimin
-/// GroupId birimi yok sayılır.</para>
+/// kopyası olur. Bekleyen Shopper bağı ise anahtarında asıl kayıt olsa da R'ye
+/// yedek olarak bağlanabilir: o kaydın canlı hâli bağı kanıtlamıyorsa, yalnız R'ye
+/// karşı telefon kanıtıyla. Takma adla ya da takma adın kopyası üzerinden gelen
+/// gönderimin GroupId birimi yok sayılır.</para>
 /// </summary>
 [ApiController]
 [Authorize(AuthenticationSchemes = "Bearer-Customer")]
@@ -557,18 +558,19 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
                 }
             }
 
-            // Takma ad yedeği (yazım düzeltmesi spec 2026-12-22 §9 #2, S5 kural 5): yukarıda bağlanmayan bekleyen
-            // bağın anahtarının asıl kaydı yoksa ve anahtar, bu partide eşleştirmeye aday bir asıl kayda (R)
-            // hedeflenen etkin bir takma adsa, bağ R'ye yalnız R'ye karşı telefon kanıtıyla kurulur. Anahtarın asıl
-            // kaydı varsa (eski yazımla açılmış gerçek öbür hesap; bu partide olmasa da, silinmiş olsa da) takma ada
-            // bakılmaz: bağ o kaydın olağan eşleşmesini bekler. Takma adlar partideki asıl kayıtlardan aranır. Okuma
-            // yalnız eşleşmeyen bekleyen bağ varken (lisansın, partinin platformunda, anahtarı partide olmayan tek bir eski
-            // bekleyen bağı yeter: olağan bir itişte sık) ve lisansta etkin takma ad varken: önce tek parametreli bir EXISTS,
-            // tutarsa takma ad hedefleri okuması (bir sorgu, partinin aday asıl kayıtları kadar parametre, en çok ~1000),
-            // eşleşen anahtar varsa anahtarların asıl kayıt okuması (bir sorgu). Takma adsız lisansta yalnız EXISTS koşar.
-            var matchedKeys = matchableProjections.Select(p => (p.Platform, p.IdentityKey)).ToHashSet();
+            // Takma ad yedeği (yazım düzeltmesi spec 2026-12-22 §9 #2, S5 kural 5): yukarıda bağlanmayan her bekleyen
+            // bağın anahtarı, bu partide eşleştirmeye aday bir asıl kayda (R) hedeflenen etkin bir takma adsa R yedek
+            // adaydır, anahtarda asıl kayıt (eski yazımla açılmış gerçek öbür hesap) olsa da. Önce olağan eşleşme: bağın
+            // kendi anahtarının canlı asıl kayıtlarından biri (bu partide olmasa da) bağı telefonla kanıtlıyorsa bağ R'ye
+            // kurulmaz, o kayda da bu yolda bağlanmaz: olağan eşleşmenin alanıdır (eşitlikte olağan aday kazanır). Yoksa bağ
+            // yalnız R'ye karşı telefon kanıtıyla kurulur. Shopper yollarıyla aynı kural, gerekçe
+            // ShopperAuthController.AliasCandidateAsync'te (Görev 20: dar kural sıraya bağlıydı). Takma adlar partideki
+            // asıl kayıtlardan aranır. Okuma yalnız eşleşmeyen bekleyen bağ varken (lisansın, partinin platformunda tek bir
+            // eski bekleyen bağı yeter: olağan bir itişte sık) ve lisansta etkin takma ad varken: önce tek parametreli bir
+            // EXISTS, tutarsa takma ad hedefleri okuması (bir sorgu, partinin aday asıl kayıtları kadar parametre, en çok
+            // ~1000), eşleşen anahtar varsa o anahtarların canlı asıl kayıtlarının telefonlarıyla okunması (bir sorgu,
+            // anahtar sayısı kadar parametre). Takma adsız lisansta yalnız EXISTS koşar.
             var unmatched = pendingLinks
-                .Where(g => !matchedKeys.Contains(g.Key))
                 .SelectMany(g => g.Where(r => r.Link.WpfCustomerId is null).Select(r => (Key: g.Key, Row: r)))
                 .ToList();
             if (unmatched.Count > 0 && await _usernameAliases.AnyActiveAsync(licenseId, ct))
@@ -582,10 +584,12 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
                 var usernameAliasKeys = unmatched.Select(u => u.Key).Where(k => realOf.ContainsKey(k)).Distinct().ToList();
                 if (usernameAliasKeys.Count > 0)
                 {
-                    var claimed = await CanonicalKeysAsync(licenseId, usernameAliasKeys, ct);
+                    var phonesOfKey = await CanonicalPhonesAsync(licenseId, usernameAliasKeys, ct);
                     foreach (var (linkKey, row) in unmatched)
                     {
-                        if (claimed.Contains(linkKey) || !realOf.TryGetValue(linkKey, out var real)) continue;
+                        if (!realOf.TryGetValue(linkKey, out var real)) continue;
+                        if (phonesOfKey[linkKey].Any(phone =>
+                                WpfCustomerLinkMatcher.PhoneProves(phone, row.Phone, row.PhoneVerifiedAt))) continue;
                         if (!WpfCustomerLinkMatcher.PhoneProves(real.Phone, row.Phone, row.PhoneVerifiedAt)) continue;
                         row.Link.WpfCustomerId = real.Id;
                         retroactiveMatches++;
@@ -892,7 +896,10 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
             // Aksi hâlde olağan yeni asıl kayıt. İtiş satırın kaynağını bilmez: sohbetten açılan
             // satır telefonsuz gelir ve yeni asıl kayıt olur (S5 kural 1: eski yazıma eşit sohbet
             // adı gerçekten başka bir hesaptır). Veri yazılan R güncellenen asıl kayıtlar
-            // kümesine, böylece müşteri kilidine kendiliğinden girer (bkz. Sync).
+            // kümesine, böylece müşteri kilidine kendiliğinden girer (bkz. Sync). Shopper
+            // yollarının yedeği anahtarda asıl kayıt varken de sorulur, bu yol dar kalır:
+            // itilen masaüstü satırının kimliği kendi tanıtıcısıdır, Shopper'ınki doğrulanmış
+            // telefonudur.
             var viaUsernameAlias = false;
             if (!canonicalByKey.TryGetValue(key, out var canonical)
                 && usernameAliasHits.TryGetValue(key, out var usernameAliasHit)
@@ -1027,23 +1034,24 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     private static (string Platform, string IdentityKey) KeyOf(SyncItem item)
         => (item.Platform!.ToLowerInvariant(), WpfCustomerProjection.IdentityKeyOf(item.Username!));
 
-    /// <summary>Verilen kimliklerden (platform, anahtar) lisansta asıl kaydı olanlar; silinmiş ve geçici asıl kayıtlar
-    /// dahil (projeksiyon evresinin kimlik aramasıyla aynı koşul). Eşleşme ordinaldir: anahtar SQL'de BIN2, platform
-    /// ayrıca bellekte birebir denetlenir.</summary>
-    private async Task<HashSet<(string Platform, string IdentityKey)>> CanonicalKeysAsync(
+    /// <summary>Verilen kimliklerin (platform, anahtar) lisanstaki canlı asıl kayıtlarının telefonları, kimlik başına:
+    /// kopyalar ve KVKK ile silinmişler dışarıda, geçici asıl kayıtlar dahil (varsayılan süzgeçler). Geriye dönük bağ
+    /// eşleştirmesinin takma ad yedeği bağın kendi anahtarının asıl kaydı onu kanıtlıyor mu diye bakar (önce olağan
+    /// eşleşme). Tek sorgu; eşleşme ordinaldir: anahtar SQL'de BIN2, platform ayrıca bellekte birebir denetlenir. Kaydı
+    /// olmayan kimlik boş dizi döner.</summary>
+    private async Task<ILookup<(string Platform, string IdentityKey), string?>> CanonicalPhonesAsync(
         Guid licenseId, IReadOnlyCollection<(string Platform, string IdentityKey)> keys, CancellationToken ct)
     {
         var wanted = keys.ToHashSet();
         var platforms = wanted.Select(k => k.Platform).Distinct().ToList();
         var identityKeys = wanted.Select(k => k.IdentityKey).Distinct().ToList();
         return (await _db.WpfCustomerProjections
-                .Where(p => p.LicenseId == licenseId && p.MergedIntoId == null && p.IdentityKey != ""
+                .Where(p => p.LicenseId == licenseId && p.MergedIntoId == null && p.PurgedAt == null && p.IdentityKey != ""
                     && platforms.Contains(p.Platform) && identityKeys.Contains(p.IdentityKey))
-                .Select(p => new { p.Platform, p.IdentityKey })
+                .Select(p => new { p.Platform, p.IdentityKey, p.Phone })
                 .ToListAsync(ct))
-            .Select(p => (p.Platform, p.IdentityKey))
-            .Where(k => wanted.Contains(k))
-            .ToHashSet();
+            .Where(p => wanted.Contains((p.Platform, p.IdentityKey)))
+            .ToLookup(p => (p.Platform, p.IdentityKey), p => p.Phone);
     }
 
     /// <summary>Kopyanın kimliği (platform + kullanıcı adının anahtarı) asıl kaydına hedeflenen takma adlardan birinin
