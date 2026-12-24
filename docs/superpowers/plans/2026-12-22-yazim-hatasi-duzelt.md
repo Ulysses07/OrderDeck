@@ -541,6 +541,7 @@ public async Task Kisi_komutu_yarisinda_para_ve_siparis_kopyada_kalmaz(string co
   - Anahtarda asıl kayıt yok + etkin takma ad + `Same(item.Phone, hit.TargetPhone)` → satır kopya yolundan R'ye katılır ve yönlendirme döner; değilse `AddCanonical`. Takma ad okuması parti başına tek sorgu, yalnız eşleşmeyen anahtarlarla.
   - `GroupId` ve damgası, alan birleştirmeden önce boşaltılır: (a) satır takma adla R'ye geldiyse, (b) satır kopya Id'siyle geldiyse **ve** kopyanın anahtarı asıl kaydın (kaldırılmış dahil) bir takma adıysa. Ölçüt anahtar eşitsizliği **değildir**: "@ ikizi" birleşmelerinde kopyanın anahtarı da asıldan farklıdır ve onların bugünkü davranışı değişmez.
   - Bekleyen bağ: anahtarda asıl kayıt varsa olağan eşleşme; yoksa etkin takma adın hedefi R (bu partide R itilmişse) ve yalnız `PhoneProves` ile.
+    - *Görev 20 ile değişti:* R, anahtarda asıl kayıt olsa da (KVKK ile silinmiş ya da aynı partide itilmiş dahil) yedek adaydır. Bağın anahtarının canlı asıl kaydı bağı `PhoneProves` ile kanıtlıyorsa bağ R'ye kurulmaz (olağan eşleşmenin alanı, eşitlikte olağan aday kazanır); yoksa bağ yalnız R'ye karşı `PhoneProves` ile kurulur (spec §9 #2, S5 kural 5). İtiş yedeği (ilk madde) dar kalır.
 
 - [ ] **Step 1: Başarısız testleri yaz**
 
@@ -576,6 +577,7 @@ public async Task Kilitte_beklerken_T_kopya_olunca_itis_takma_ad_kuraliyla_yenid
 **Interfaces:**
 - Consumes: `UsernameAliasReader.FindActiveAsync` (Görev 1), `WpfCustomerLinkMatcher.FindProven`.
 - Produces (davranış, spec §9 #3–5): `candidates.Count == 0` ise etkin takma adın hedefi R aday listesine eklenir; `FindProven` karar verir. R aday olduğu için geçici satır açılmaz ve kanıt yoksa bağ beklemede kalır (bugünkü "aday var, kanıt yok" kuralı). OTP yolu silinmiş R'yi aday almaz. Üç yolda da anahtarda asıl kayıt varsa takma ada hiç bakılmaz.
+  - *Görev 20 ile değişti:* üç yolda da (parola sıfırlaması dahil) takma ad her zaman sorulur; hedefi R olağan adayların ardına eklenir (listede yoksa), anahtarda asıl kayıt (KVKK ile silinmiş dahil) olsa da. `FindProven` ilk kanıtlananı döndüğü için eşitlikte olağan aday kazanır. Geçici satır koşulu olağan aday sayısından (yedek eklenmeden önce) ve takma ad isabetinden okunur; OTP yolu silinmiş R'yi yine aday almaz (spec §9 #3–5, S5 kural 5).
 
 - [ ] **Step 1: Başarısız testleri yaz**
 
@@ -585,6 +587,7 @@ public async Task Kilitte_beklerken_T_kopya_olunca_itis_takma_ad_kuraliyla_yenid
 [Fact] public async Task OTP_sonrasi_telefon_farkliysa_beklemede_kalir() { }
 [Fact] public async Task Dogrulanmis_shopper_eski_yazimla_katilinca_R_ye_baglanir() { }
 [Fact] public async Task Eski_yazimda_asil_kayit_varken_olagan_eslesme_kosar() { /* R telefonu tutsa da bağ öbür kayda ya da beklemeye */ }
+// Görev 20 ile değişti: öbür kayıt bağı kanıtlamazsa takma ad yedeği R'yi dener; R'yi kanıtlayan bağ beklemeye değil R'ye kurulur.
 [Fact] public async Task Kaldirdan_sonra_eski_yazimla_kayit_bugunku_gibi_gecici_satir_acar() { }
 ```
 
