@@ -14,7 +14,10 @@ public static class InvoiceText
 {
     private const string TaxOfficeSuffix = "Vergi Dairesi";
 
-    private const string Separator = " · ";
+    /// <summary>Parçaların ayracı: önce bölünmez boşluk (U+00A0), sonra "·", sonra düz boşluk. Satır kartın metin kutusunda
+    /// kaydırılır; düz " · " ile yeni satır "·" ile başlayabiliyordu (Görev 12 uçtan uca turu). Bölünmez boşluk "·"yu önceki
+    /// parçaya bağlar, satır yalnız "·"dan sonra kırılır: ayraç satır sonunda kalır.</summary>
+    private const string Separator = "\u00A0· ";
 
     /// <summary>Sonu ayrı bir sözcük olarak (öncesinde boşluk ya da başlangıç) "V.D." ya da "VD", harf duyarsız.</summary>
     private static readonly Regex AbbreviatedSuffix =
@@ -35,7 +38,8 @@ public static class InvoiceText
     /// "{adres}, {ilçe} / {il}". Vergi no olduğu gibi yazılır (baştaki sıfır korunur). Daire adı eki zaten taşıyorsa
     /// (<see cref="TaxOfficeText"/>) ek tekrarlanmaz. Boş parça ayracıyla birlikte yazılmaz: unvan ya da daire boşsa o bölüm;
     /// ayrı fatura adresinde yalnız dolu parçalar birleşir, hiçbiri yoksa adres bölümü yazılmaz. Eksik blok
-    /// (<see cref="InvoiceBlock.IsComplete"/> değil) da kartta görünür.
+    /// (<see cref="InvoiceBlock.IsComplete"/> değil) da kartta görünür. Parçalar arasındaki " · " ayracının ilk boşluğu
+    /// bölünmez boşluktur (<see cref="Separator"/>): kaydırılan satır "·" ile başlamaz.
     /// </summary>
     public static string CardLine(InvoiceBlock b)
     {
