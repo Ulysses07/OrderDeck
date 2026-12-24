@@ -761,7 +761,8 @@ public sealed class PanelVersionCutoverTests(SqlServerContainerFixture sql, ITes
             foreach (var id in new[] { m.Receipt, m.Session, m.Product, m.Customer, m.Conversation, m.Post })
                 markerLicense.Add(id, license);
             var t = at.AddHours(-n);
-            context.WpfCustomerProjections.Add(new WpfCustomerProjection
+            // Müşteri yalnız eski sütunlarla: güncel model fatura bloğu göçünün (CustomerInvoiceBlock) sütunlarını yazardı.
+            await PreInvoiceBlockRows.InsertProjectionAsync(context, new WpfCustomerProjection
             {
                 Id = m.Customer, LicenseId = license, Platform = "instagram", Username = $"alici_{m.Customer:N}",
                 UpdatedAt = t,

@@ -442,8 +442,9 @@ internal static class BankDecisionsS2aMigrationScenario
         }
     }
 
-    /// <summary>Yeni sütunu olmayan tablolar (projeksiyon, shopper, bağ, hareket, IBAN hafızası) EF ile, üç eski tablo eski
-    /// kolon listesiyle.</summary>
+    /// <summary>Yeni sütunu olmayan tablolar (shopper, bağ, hareket, IBAN hafızası) EF ile, üç eski tablo eski kolon
+    /// listesiyle. Projeksiyon fatura bloğu öncesi kolonlarla, hemen: S2a ona kolon eklemez, ama sonraki bir göç
+    /// (CustomerInvoiceBlock) ekledi, bugünkü model eski şemaya yazamaz.</summary>
     private static async Task<Seed> SeedAsync(string connectionString, SqlConnection conn)
     {
         var account = await InsertAccountAsync(conn);
@@ -459,7 +460,7 @@ internal static class BankDecisionsS2aMigrationScenario
                 Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "tiktok", Username = $"m{Guid.NewGuid():N}",
                 MergedIntoId = mergedInto, UpdatedAt = t0,
             };
-            db.WpfCustomerProjections.Add(row);
+            PreInvoiceBlockRows.InsertProjection(db, row);
             return row.Id;
         }
 
