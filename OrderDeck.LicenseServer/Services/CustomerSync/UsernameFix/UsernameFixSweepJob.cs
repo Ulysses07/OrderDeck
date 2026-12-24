@@ -2,6 +2,7 @@ using Hangfire;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 
 namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
@@ -18,13 +19,16 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 ///   <item>İzleyici temizlenir: aynı bağlamın izlediği bayat örnekler kimlik çözümüyle geri dönmesin.</item>
 ///   <item>T'nin güncel asıl kaydı zincirle çözülür (<see cref="CustomerIdResolver"/>): R sonradan başka bir kayda birleştiyse
 ///   onun asıl kaydı. T kopya değilse (asıl kayıt, bilinmeyen ya da başka lisansın Id'si) hiçbir şey yazılmaz.</item>
-///   <item>Kendi işleminde (InMemory'de işlemsiz ve kilitsiz), ilk iş olarak, okumalardan önce asıl kaydın müşteri kilidi
-///   (<see cref="SalesCommandLock.CustomerResource"/>) ÖZEL kipte alınır; bütçe düzeltmeninkidir
-///   (<see cref="CustomerUsernameFixOptions.LockTimeout"/>). İşlemin ilk ve tek uygulama kilidi budur: kilitlenme döngüsü
-///   doğmaz. Süpürme böylece asıl kaydın telefonunu değiştiren itişle (paylaşımlı kilit), aynı kaydı yazan düzeltmeyle (özel)
-///   ve ödeme isteğinin <c>begin</c>'i ile geri doldurmasıyla (paylaşımlı) serileşir: bağı, onu yazdığı anda commit edilmiş
-///   telefona karşı kanıtlar. Kilidi tutan itiş commit edene dek süpürme bekler; süpürme kilidi tutarken de hiçbir itiş asıl
-///   kaydın telefonunu değiştiremez. Zaman aşımında
+///   <item>Kendi işleminde (InMemory'de işlemsiz ve kilitsiz), ilk iş olarak, okumalardan önce lisansın banka karar kilidi
+///   (<see cref="BankDecisionAppLock.Resource"/>) PAYLAŞIMLI, sonra asıl kaydın müşteri kilidi
+///   (<see cref="SalesCommandLock.CustomerResource"/>) ÖZEL kipte alınır; ikisinin de bütçesi düzeltmeninkidir
+///   (<see cref="CustomerUsernameFixOptions.LockTimeout"/>). İşlemin uygulama kilitleri yalnız bunlardır ve sıraları düzeltmeninkiyle
+///   aynıdır: kilitlenme döngüsü doğmaz (sıra <see cref="SalesCommandLock.CustomerResource"/>'ta). Karar kilidi KVKK silmesiyle
+///   (aynı kaynağı özel tutar) serileşir: süpürmenin T'den taşıdıkları silmenin okuması ile kaydı arasına düşmez (bütün dal
+///   düzeltmesi W8A madde 1). Müşteri kilidiyle süpürme asıl kaydın telefonunu değiştiren itişle (paylaşımlı kilit), aynı kaydı
+///   yazan düzeltmeyle (özel) ve ödeme isteğinin <c>begin</c>'i ile geri doldurmasıyla (paylaşımlı) serileşir: bağı, onu yazdığı
+///   anda commit edilmiş telefona karşı kanıtlar. Kilidi tutan itiş commit edene dek süpürme bekler; süpürme kilidi tutarken de
+///   hiçbir itiş asıl kaydın telefonunu değiştiremez. İki kilidin zaman aşımında
 ///   <see cref="SalesCommandRejection"/> çağırana çıkar, işlem geri alınır: hemen süpürmede uygulama günlüğe yazar,
 ///   zamanlanmış işi Hangfire yeniden dener. Ardından <see cref="CustomerIdentityMerger.RepointReferencesAsync"/>
 ///   (T → asıl kayıt). Taşıma projeksiyon satırına dokunmaz.</item>
@@ -67,7 +71,8 @@ public sealed class UsernameFixSweepJob(
     /// <param name="wrongId">Düzeltilen satır (T).</param>
     /// <param name="ct">İptal.</param>
     /// <exception cref="InvalidOperationException">Hedef commit'ten önce asıl kayıt değil; işlem geri alındı.</exception>
-    /// <exception cref="SalesCommandRejection">Asıl kaydın müşteri kilidi süresinde alınamadı; işlem geri alındı.</exception>
+    /// <exception cref="SalesCommandRejection">Lisansın karar kilidi ya da asıl kaydın müşteri kilidi süresinde alınamadı;
+    /// işlem geri alındı.</exception>
     public async Task RunAsync(Guid licenseId, Guid wrongId, CancellationToken ct)
     {
         db.ChangeTracker.Clear();
@@ -84,8 +89,11 @@ public sealed class UsernameFixSweepJob(
         try
         {
             await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
+            var lockTimeout = options.CurrentValue.LockTimeout;
+            await SalesCommandLock.AcquireAsync(db, BankDecisionAppLock.Resource(licenseId), lockTimeout, ct,
+                SalesCommandLock.SharedMode);
             await SalesCommandLock.AcquireCustomersAsync(
-                db, licenseId, [canonical], options.CurrentValue.LockTimeout, ct, SalesCommandLock.ExclusiveMode);
+                db, licenseId, [canonical], lockTimeout, ct, SalesCommandLock.ExclusiveMode);
             counts = await merger.RepointReferencesAsync(licenseId, wrongId, canonical, ct);
             // Kaydedilmiş telefon: bağı yeniden kanıtlayan, asıl kaydın şimdiki hâlidir (kopya süzgeci aşılır: zincir adım
             // sınırında bir kopyada durduysa da okunur, aşağıdaki denetim onu reddeder).
