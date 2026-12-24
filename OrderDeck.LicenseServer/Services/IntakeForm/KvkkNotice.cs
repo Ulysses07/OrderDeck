@@ -38,10 +38,14 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// yeni sekmede giden bağlantıydı; <c>kvkk-2026-10-14</c> politika metni
 /// formun içinde açılan kutuda; <c>kvkk-2026-10-19</c> banka hesap
 /// hareketleri (politika Bölüm 1.4, saklama ve haklar) ve form paragrafında
-/// havale cümlesi. TASLAK: tarih yer tutucu, yayın günü gerçek tarihe
-/// çekilir (yürürlük tarihiyle birlikte).</para>
+/// havale cümlesi; <c>kvkk-2026-10-21</c> v2 taslağının (#535) yanlışlıkla
+/// yayına girdiği değerdi, #540 geri aldı: yeniden KULLANMA;
+/// <c>kvkk-2026-12-25</c> veri sorumlusu şahıs yerine şirket olarak yazıldı,
+/// posta adresi, KEP adresi ve yeni iletişim e-postası eklendi. Tarih yer
+/// tutucu: birleşme günü gerçek tarihe çekilir (yürürlük tarihleriyle
+/// birlikte).</para>
 /// </summary>
 public static class KvkkNotice
 {
-    public const string TextVersion = "kvkk-2026-10-19";
+    public const string TextVersion = "kvkk-2026-12-25";
 }

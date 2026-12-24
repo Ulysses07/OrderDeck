@@ -14,7 +14,7 @@ export const metadata: Metadata = {
 // OrderDeck.LicenseServer/Services/IntakeForm/KvkkNotice.cs'te). Müşteri formda
 // bu metni okuduğunu onaylıyor; IntakeFormKvkkTests bu dosyanın özetini tutuyor
 // ve metnini formdaki kopyayla blok blok karşılaştırıyor.
-const EFFECTIVE_DATE = '2026-10-19';
+const EFFECTIVE_DATE = '2026-12-25';
 
 export default function PrivacyTr() {
   return (
@@ -30,7 +30,8 @@ export default function PrivacyTr() {
         işlediğini, sakladığını ve paylaştığını açıklar.
       </p>
       <p>
-        <strong>Veri sorumlusu:</strong> {LEGAL_NAME} (şahıs). İletişim:{' '}
+        <strong>Veri sorumlusu:</strong> {LEGAL_NAME}. Posta adresi: Gazi Mah. Yeşilırmak Cad. No:172/A
+        Kepez/ANTALYA. KEP adresi: emarglobal@hs01.kep.tr. İletişim:{' '}
         <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>
       </p>
 

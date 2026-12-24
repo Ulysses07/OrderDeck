@@ -7,14 +7,14 @@ export const metadata: Metadata = {
   description: `How ${BRAND} handles personal data — scope, retention, sharing, user rights.`,
 };
 
-const EFFECTIVE_DATE = '2026-09-04';
+const EFFECTIVE_DATE = '2026-12-25';
 
 /**
  * Effective date of the Turkish policy (web/app/(tr)/gizlilik-politikasi/page.tsx). While this translation lags behind, the note
  * below says the Turkish text prevails; PolicyEffectiveDateParityTests (server tests) keeps this equal to the Turkish date.
  * When the full translation is published with the Turkish effective date, delete this constant and the note.
  */
-const TURKISH_EFFECTIVE_DATE = '2026-10-19';
+const TURKISH_EFFECTIVE_DATE = '2026-12-25';
 
 export default function PrivacyEn() {
   return (
@@ -36,7 +36,9 @@ export default function PrivacyEn() {
         store and share personal data.
       </p>
       <p>
-        <strong>Data controller:</strong> {LEGAL_NAME} (sole proprietor). Contact:{' '}
+        <strong>Data controller:</strong> {LEGAL_NAME}, a limited liability company registered in Türkiye. Postal
+        address: Gazi Mah. Yeşilırmak Cad. No:172/A Kepez/ANTALYA, Türkiye. Registered electronic mail (KEP):
+        emarglobal@hs01.kep.tr. Contact:{' '}
         <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>
       </p>
 
