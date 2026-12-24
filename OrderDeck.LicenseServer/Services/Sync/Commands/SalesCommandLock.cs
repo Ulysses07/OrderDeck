@@ -85,14 +85,21 @@ public static class SalesCommandLock
 
     /// <summary>
     /// Bir müşteri satırının senkron kilidi (yazım düzeltmesi, spec 2026-12-22 §10): düzeltme yazacağı ya da telefonuna
-    /// dayandığı satırları <see cref="ExclusiveMode"/>, senkron itişi güncellediği asıl kayıtları ve ödeme isteğinin
-    /// <c>begin</c>'i ile geri doldurması isteğin sahibinin ve üyelerinin asıl kayıtlarını <see cref="SharedMode"/> alır
+    /// dayandığı satırları <see cref="ExclusiveMode"/>, geç yazım süpürmesi (<c>UsernameFixSweepJob</c>) T'nin güncel asıl kaydını
+    /// <see cref="ExclusiveMode"/>, senkron itişi güncellediği asıl kayıtları ve ödeme isteğinin <c>begin</c>'i ile geri
+    /// doldurması isteğin sahibinin ve üyelerinin asıl kayıtlarını <see cref="SharedMode"/> alır
     /// (<see cref="AcquireCustomersAsync"/>). Tanecik müşteri satırıdır, lisans düzeyinde kilit yoktur. Id'ler küçük harf "N"
     /// biçimindedir: <c>sp_getapplock</c> adları ikili karşılaştırır, aynı satırı farklı yazan iki yol birbirini beklemezdi.
-    /// <para><b>Kilit sırası.</b> Bu kilidi alan her yol onu ilk alır: düzeltme sonra kargo (<see cref="ShipmentResource"/>)
-    /// ve takma ad anahtarı (<see cref="UsernameKeyResource"/>), <c>begin</c> sonra ödeme isteği kilitlerini
-    /// (<c>payreq:</c>, <c>payreq-m:</c>) alır; itiş ve geri doldurma başka kilit almaz. Bu kilitlerden birini tutup sonra bunu
-    /// isteyen yol yoktur: yeni bir kilitlenme döngüsü doğmaz.</para>
+    /// <para><b>Kilit sırası.</b> Düzeltme ve süpürme bu kilitten ÖNCE, işlemin ilk kilidi olarak lisansın banka karar kilidini
+    /// (<c>BankDecisionAppLock</c>, <c>bank-decisions:</c>) <see cref="SharedMode"/> alır: KVKK silmesi (<c>ShopperPurgeService</c>)
+    /// aynı kaynağı <see cref="ExclusiveMode"/> tutar, ikisi silmenin okuması ile kaydı arasına giremez (bütün dal düzeltmesi
+    /// W8A madde 1). Karar kilidi onu alan her yolda kendi işleminin ilk kilididir (karar yazarları paylaşımlı; silme, durdurma,
+    /// banka veri talebi ve gölge sıfırlaması özel, silme lisans sırasıyla): hiçbir yol başka bir uygulama kilidini tutarken onu
+    /// istemez, onu tutan yollardan bu kilidi yalnız düzeltme ve süpürme ister. Bu kilidi alan öbür yollar onu ilk alır: <c>begin</c>
+    /// sonra ödeme isteği kilitlerini (<c>payreq:</c>, <c>payreq-m:</c>) alır; itiş ve geri doldurma başka kilit almaz. Düzeltme
+    /// bundan sonra kargo (<see cref="ShipmentResource"/>) ve takma ad anahtarı (<see cref="UsernameKeyResource"/>) kilitlerini
+    /// alır; süpürme bundan sonra kilit almaz. Sonraki kilitlerden birini tutup bunu ya da karar kilidini isteyen yol yoktur:
+    /// yeni bir kilitlenme döngüsü doğmaz.</para>
     /// </summary>
     public static string CustomerResource(Guid licenseId, Guid customerId) =>
         $"customer-sync:{licenseId:N}:{customerId:N}";

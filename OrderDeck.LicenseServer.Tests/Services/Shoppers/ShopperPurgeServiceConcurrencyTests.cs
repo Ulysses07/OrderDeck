@@ -739,6 +739,66 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
             .Should().BeNull("silme dekontun müşterisini her zaman yazar; okumasından sonra yazılan da boşalır");
     }
 
+    /// <summary>
+    /// Silme projeksiyonun kişisel alanlarını boş okuduktan sonra bir yazım (senkron itişi; yazım düzeltmesinin alan yazımı
+    /// gibi) onları doldurup commit olursa silmenin kaydı onları yine boşaltır (bütün dal düzeltmesi W8A madde 1 a, w8
+    /// incelemesi R2-1). EF değişmeyen boş değeri UPDATE'e koymaz: okunan değer zaten boştu, yazılan kalır ve "silindi"
+    /// damgalı satırda kişisel veri dururdu. Boşaltılan sütunlar <see cref="WpfCustomerProjection.ScrubPersonal"/>'dan yansımayla
+    /// bulunur (<see cref="ScrubbedColumns"/>): listeye eklenen alan bu testi de kapsar. Rakip yazım silmenin kaydından hemen
+    /// önce ayrı bağlamda koşar (<see cref="RaceSaveHook"/>).
+    /// </summary>
+    [Fact]
+    public async Task Silmenin_okumasindan_sonra_projeksiyona_yazilan_kisisel_alanlar_da_bosalir()
+    {
+        var s = await SeedAsync();
+        var columns = ScrubbedColumns();
+        columns.Keys.Should().Contain(nameof(WpfCustomerProjection.Phone), "ön koşul: telefon boşaltılan alanlardandır");
+        var hook = new RaceSaveHook();
+        var written = false;
+        hook.Once(async () =>
+        {
+            await using var other = NewDb(interceptor: null);
+            var row = await other.WpfCustomerProjections.SingleAsync(c => c.Id == s.WpfCustomerId);
+            foreach (var column in columns.Keys)
+                typeof(WpfCustomerProjection).GetProperty(column)!.SetValue(row, FilledValue(column));
+            await other.SaveChangesAsync();
+            written = true;
+        });
+        ShopperPurgeResult? result;
+        await using (var db = NewDb(hook))
+            result = await Service(db).PurgeAsync(s.ShopperId, CancellationToken.None);
+
+        result.Should().NotBeNull();
+        written.Should().BeTrue("kanca yazımı silmenin kaydından önce commit ettirmeli");
+        await using var verify = NewDb(interceptor: null);
+        var stored = await verify.WpfCustomerProjections.AsNoTracking().SingleAsync(c => c.Id == s.WpfCustomerId);
+        stored.PurgedAt.Should().NotBeNull();
+        columns.Keys.ToDictionary(c => c, c => typeof(WpfCustomerProjection).GetProperty(c)!.GetValue(stored))
+            .Should().BeEquivalentTo(columns, "silme projeksiyonun kişisel alanlarını her zaman yazar; okumasından sonra yazılanlar da boşalır");
+    }
+
+    /// <summary>
+    /// <see cref="WpfCustomerProjection.ScrubPersonal"/>'ın boşalttığı sütunlar ve boşaltılmış değerleri: herkese açık yazılabilir
+    /// her metin ve bool alanı dolu bir örnekte ScrubPersonal'dan sonra değişenler.
+    /// </summary>
+    private static Dictionary<string, object?> ScrubbedColumns()
+    {
+        var candidates = typeof(WpfCustomerProjection).GetProperties()
+            .Where(p => p.SetMethod is { IsPublic: true } && (p.PropertyType == typeof(string) || p.PropertyType == typeof(bool)))
+            .ToList();
+        var probe = new WpfCustomerProjection();
+        foreach (var p in candidates) p.SetValue(probe, FilledValue(p.Name));
+        probe.ScrubPersonal();
+        return candidates
+            .Where(p => !Equals(p.GetValue(probe), FilledValue(p.Name)))
+            .ToDictionary(p => p.Name, p => p.GetValue(probe));
+    }
+
+    /// <summary>Alanın dolu değeri: bool alanda true, metin alanda alanın adından üretilen kısa değer (en kısa sütun sınırı,
+    /// telefonun 20 karakteri, içinde kalır).</summary>
+    private static object FilledValue(string column) =>
+        typeof(WpfCustomerProjection).GetProperty(column)!.PropertyType == typeof(bool) ? true : $"v-{column}";
+
     /// <summary>Dekont onayının bağdaştırması gibi: satırı ayrı bir bağlamda müşteriye bağlar, jetonu ilerletir.</summary>
     private async Task LinkConcurrentlyAsync(Seeded s, Guid paymentId)
     {
@@ -1526,8 +1586,9 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
 
     /// <summary>
     /// Yazım düzeltmesi (spec 2026-12-22 §10 adım 4): <see cref="WpfCustomerProjection.MergedIntoId"/> eşzamanlılık jetonudur.
-    /// Silme bağlantının kaydını (T) asıl kayıt diye okuduktan sonra ve kaydetmeden önce T kopyaya döner (yazım düzeltmesi T'yi
-    /// R'ye katar; birleştirme işi de): silmenin UPDATE'i 0 satır etkiler. Çakışma kaydın yeniden denemesinin süzgecine uymaz,
+    /// Silme bağlantının kaydını (T) asıl kayıt diye okuduktan sonra ve kaydetmeden önce T kopyaya döner (birleştirme işi ya da
+    /// itişin devralması T'yi başka kayda katar; yazım düzeltmesi silmenin karar kilidinde bekler, bu pencereye düşmez:
+    /// <c>UsernameFixPurgeRaceRelationalTests</c>): silmenin UPDATE'i 0 satır etkiler. Çakışma kaydın yeniden denemesinin süzgecine uymaz,
     /// eskiden ham çıkardı (silme talepleri sayfası 500, talebin izleyicisi kirli). Artık işlem geri alınır, izleyici ayrılır ve
     /// silme bir kez baştan dener: taze okuma bağlantının kaydını kopya zinciriyle asıl kayda (R) çözer, silme biter. Rakip
     /// yazım silmenin kaydından hemen önce ayrı bağlamda koşar (<see cref="RaceSaveHook"/>).
@@ -1612,11 +1673,12 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
     // taraması, an ve bağlılık süzgeçleri ve tam işaret araması SQL'e çevrilip koşar.
 
     /// <summary>
-    /// Lisansta T'nin kullanıcı adı anahtarını silme kümesi dışında taşıyan kayıt yok: düzeltmeden önce yazılmış önerisiz satır
-    /// boşalır, hareketinin metni silinir; düzeltmeden sonra yazılmış aynı işaretli satır kalır.
+    /// Lisansta T'nin kullanıcı adı anahtarını silme kümesi dışında taşıyan kayıt yok: an sınırı yoktur (bütün dal düzeltmesi
+    /// W8A madde 4). Düzeltmeden önce ve sonra yazılmış önerisiz satırların ikisi de boşalır, hareketlerinin metni silinir:
+    /// işaretin sahibi yalnız silinen kişi olabilir.
     /// </summary>
     [Fact]
-    public async Task Yazim_duzeltmesi_isareti_SQLde_duzeltmeden_onceki_satiri_bosaltir_sonrakini_tutar()
+    public async Task Yazim_duzeltmesi_isareti_SQLde_baska_sahip_yokken_duzeltmeden_once_ve_sonraki_satiri_bosaltir()
     {
         var fixAt = DateTimeOffset.UtcNow.AddDays(-5);
         var f = await SeedUsernameFixAsync(fixAt);
@@ -1628,26 +1690,26 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
             (await Service(db).PurgeAsync(f.ShopperId, CancellationToken.None)).Should().NotBeNull();
 
         await using var verify = NewDb(interceptor: null);
-        (await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == before.MatchId)).Evidence
-            .Should().BeNull("düzeltmeden önceki işaret T'nindir");
-        (await verify.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == before.TxId)).Description.Should().BeNull();
-        var kept = await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == after.MatchId);
-        kept.Evidence.Should().Be(marker, "düzeltmeden sonra yazılan işaret ancak başka kişiden gelir");
-        (await verify.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == after.TxId)).Description
-            .Should().Be(UsernameFixTxDescription);
+        (await verify.PaymentMatches.AsNoTracking().Where(m => m.Id == before.MatchId || m.Id == after.MatchId)
+                .Select(m => m.Evidence).ToListAsync())
+            .Should().Equal([null, null], "anahtarı yalnız silinen kişinin kayıtları taşıyor: iki işaret de onundur");
+        (await verify.BankTransactions.AsNoTracking().Where(t => t.Id == before.TxId || t.Id == after.TxId)
+                .Select(t => t.Description).ToListAsync())
+            .Should().Equal([null, null], "kanıtın kaynağı açıklamadır ve eski yazımı taşır");
         (await verify.WpfCustomerProjections.AsNoTracking().SingleAsync(c => c.Id == f.RealId)).PurgedAt.Should().NotBeNull();
         var records = await verify.DataDestructionRecords.AsNoTracking().Where(r => r.SubjectId == f.ShopperId).ToListAsync();
-        records.Should().ContainSingle(r => r.Target == BankSubjectScrub.MatchEvidenceTarget).Which.RowCount.Should().Be(1);
-        records.Should().ContainSingle(r => r.Target == BankSubjectScrub.TransactionTextTarget).Which.RowCount.Should().Be(1);
+        records.Should().ContainSingle(r => r.Target == BankSubjectScrub.MatchEvidenceTarget).Which.RowCount.Should().Be(2);
+        records.Should().ContainSingle(r => r.Target == BankSubjectScrub.TransactionTextTarget).Which.RowCount.Should().Be(2);
     }
 
     /// <summary>
     /// Lisansta T'nin anahtarını silme kümesi dışında başka bir kayıt taşıyor (T2: düzeltmeden sonra eski yazımla açılan asıl
-    /// kayıt): UpdatedAt kolu SQL'de koşar. Düzeltmeden önce yazılıp düzeltmeden sonra yeniden değerlendirilen (T2'nin işaretini
-    /// alan) satır kalır; düzeltmeden önce yazılıp o günden beri değişmeyen satır T'nindir, boşalır.
+    /// kayıt): an ve UpdatedAt kolları SQL'de koşar. Düzeltmeden önce yazılıp düzeltmeden sonra yeniden değerlendirilen (T2'nin
+    /// işaretini alan) satır ve düzeltmeden sonra yazılan satır kalır; düzeltmeden önce yazılıp o günden beri değişmeyen satır
+    /// T'nindir, boşalır.
     /// </summary>
     [Fact]
-    public async Task Yazim_duzeltmesi_isareti_SQLde_baska_sahip_varken_yeniden_hesaplanan_satiri_tutar()
+    public async Task Yazim_duzeltmesi_isareti_SQLde_baska_sahip_varken_yeniden_hesaplanan_ve_sonraki_satiri_tutar()
     {
         var fixAt = DateTimeOffset.UtcNow.AddDays(-5);
         var f = await SeedUsernameFixAsync(fixAt);
@@ -1656,6 +1718,7 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
         var untouched = await SeedUsernameMatchAsync(f, marker, fixAt.AddDays(-3), fixAt.AddDays(-3));
         var recomputed = await SeedUsernameMatchAsync(f, marker + PaymentMatcher.ReevaluationEvidenceSuffix, fixAt.AddDays(-3),
             fixAt.AddDays(1));
+        var after = await SeedUsernameMatchAsync(f, marker, fixAt.AddDays(1), fixAt.AddDays(1));
 
         await using (var db = NewDb(interceptor: null))
             (await Service(db).PurgeAsync(f.ShopperId, CancellationToken.None)).Should().NotBeNull();
@@ -1667,6 +1730,10 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
         var kept = await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == recomputed.MatchId);
         kept.Evidence.Should().Be(marker + PaymentMatcher.ReevaluationEvidenceSuffix, "T2'nin kanıtıdır");
         (await verify.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == recomputed.TxId)).Description
+            .Should().Be(UsernameFixTxDescription);
+        (await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == after.MatchId)).Evidence
+            .Should().Be(marker, "düzeltmeden sonra yazılan işaret, anahtar başkasında da varken, ondan gelmiş olabilir");
+        (await verify.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == after.TxId)).Description
             .Should().Be(UsernameFixTxDescription);
         (await verify.WpfCustomerProjections.AsNoTracking().SingleAsync(c => c.Id == t2)).PurgedAt.Should().BeNull();
     }

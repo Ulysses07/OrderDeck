@@ -18,11 +18,12 @@ namespace OrderDeck.LicenseServer.Tests.Services.Shoppers;
 /// KVKK silmesinin 3b kanıtı ve yazım düzeltmesi (spec 2026-12-22 §9 #8, §13; S5 kural 6). Düzeltmeden sonra T, R'nin
 /// kopyasıdır; banka eşleşmesinin kanıtındaki <c>username={anahtar}</c> işareti T'nin eski yazımını taşıyabilir ve bugünkü arama
 /// onu R'nin anahtarıyla bulmaz. R silinirken R'ye (kopya zinciriyle) çözülen düzeltme kaydı T'nin anahtarını ek işaret olarak
-/// verir, yalnız düzeltmeden ÖNCE yazılmış eşleşmelerde (<see cref="PaymentMatch.CreatedAt"/>): o ana kadar anahtar yalnız
-/// T'deydi. Lisansta aynı anahtarı silme kümesi dışında başka bir kayıt taşıyorsa satırın <see cref="PaymentMatch.UpdatedAt"/>'i
-/// de düzeltmeden önce olmalı: yeniden değerlendirilen eski satır o kişinin işaretini almış olabilir; o durumda ek işaret yalnız
-/// kimseye bağlı olmayan satıra bakar (kişiye bağlı satırı var olan arama bulur ya da satır kümenin dışındaki müşterinindir).
-/// Anahtar başkasında yoksa bağlılık süzgeci yoktur: başka ödeyene elle bağlanmış eski yazımlı satır da boşalır. Kanıt
+/// verir. Lisansta aynı anahtarı silme kümesi dışında başka bir kayıt taşıyorsa ek işaret yalnız düzeltmeden ÖNCE yazılmış
+/// (<see cref="PaymentMatch.CreatedAt"/>) ve o günden beri değişmemiş (<see cref="PaymentMatch.UpdatedAt"/>) eşleşmelere bakar:
+/// yeniden değerlendirilen eski satır o kişinin işaretini almış olabilir; ek işaret o durumda yalnız kimseye bağlı olmayan satıra
+/// bakar (kişiye bağlı satırı var olan arama bulur ya da satır kümenin dışındaki müşterinindir). Anahtar başkasında yoksa ne an
+/// ne bağlılık süzgeci vardır (bütün dal düzeltmesi W8A madde 4): işaretin sahibi yalnız silinen kişi olabilir; düzeltmeden sonra
+/// yazılmış satır ve başka ödeyene elle bağlanmış eski yazımlı satır da boşalır. Kanıt
 /// düzeltme kaydından okunur, takma ad satırından değil: "Kaldır" onu etkilemez. Geçici kopya sınırı değişmez. Kurallar burada
 /// InMemory'de sınanır; ek işaretin sorguları (düzeltme kaydı, T'nin süzgeçsiz adı, lisansın sahip taraması, an ve bağlılık
 /// süzgeçleri) gerçek SQL Server'da da koşar (<c>ShopperPurgeServiceConcurrencyTests</c>, <c>Yazim_duzeltmesi_isareti_*</c>).
@@ -104,10 +105,12 @@ public sealed class ShopperPurgeUsernameAliasTests
     }
 
     [Fact]
-    public async Task Duzeltmeden_sonraki_ayni_isaretli_eslesme_kalir()
+    public async Task Baska_sahip_yokken_duzeltmeden_sonra_yazilan_onerisiz_eslesme_de_bosaltilir()
     {
-        // Düzeltmeden sonra eşleştirici kopyaları aday almaz: T'nin anahtarıyla yazılan yeni işaret ancak eski yazımlı başka bir
-        // asıl kayıttan, yani başka kişiden gelir. Lisansta öyle bir kayıt olmasa da (yalnız an süzgeci) satır kalır.
+        // Lisansta T'nin anahtarını silme kümesi dışında taşıyan kayıt yok (bütün dal düzeltmesi W8A madde 4, w8 incelemesi
+        // R1-3): önerisiz işaretin sahibi yalnız silinen kişi olabilir, an sınırı yoktur. Düzeltmeden SONRA yazılmış satır da
+        // (eşleştiricinin aday önbelleği düzeltmeden önce yüklenmişti ya da satır kaydın anı ile commit arasında yazıldı) T'nin
+        // eski yazımını taşır: kanıtı ve hareketinin metni R silinince boşalır. Fazla boşaltma KVKK'da güvenli yöndür.
         using var db = NewDb();
         var fix = SeedFix(db, FixAt);
         var (tx, match) = SeedMatch(db, fix.License, ConflictMarker(WrongKey), AfterFix, AfterFix);
@@ -115,10 +118,11 @@ public sealed class ShopperPurgeUsernameAliasTests
 
         await Build(db).PurgeAsync(fix.Shopper.Id, default);
 
-        var stored = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == match.Id);
-        stored.Evidence.Should().Be(ConflictMarker(WrongKey));
-        stored.UpdatedAt.Should().Be(AfterFix, "satıra yazılmaz");
-        (await db.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == tx.Id)).Description.Should().Be($"HAVALE {WrongName}");
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == match.Id)).Evidence
+            .Should().BeNull("anahtarı yalnız silinen kişinin kayıtları taşıyor: işaret onundur");
+        var storedTx = await db.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == tx.Id);
+        (storedTx.Description, storedTx.CounterpartyName, storedTx.RawJson).Should()
+            .Be(((string?)null, (string?)null, (string?)null), "kanıtın kaynağı açıklamadır ve eski yazımı taşır");
         (await db.WpfCustomerProjections.AsNoTracking().SingleAsync(c => c.Id == fix.Real.Id)).PurgedAt.Should().NotBeNull(
             "R silindi");
     }
@@ -244,9 +248,12 @@ public sealed class ShopperPurgeUsernameAliasTests
     {
         // Aynı eski yazım iki düzeltmeyle R'ye katıldı (iki platform, aynı kullanıcı adı anahtarı): ilki FixAt'te, ikincisi iki gün
         // sonra. Arada yazılmış önerisiz satırın anahtarı ikinci düzeltmeye kadar ikinci satırdaydı, o da R'nin kişisidir: ek
-        // işaretin anı en yeni kayıttır (iki koşul da ana göre tekdüze, birleşim odur). İlk kaydın anı alınsaydı satır kalırdı.
+        // işaretin anı en yeni kayıttır (iki koşul da ana göre tekdüze, birleşim odur). Anahtar lisansta silme kümesi dışında da
+        // taşınıyor (X, "ornek.hesap"): an süzgeci yalnız o kolda koşar. İlk kaydın anı alınsaydı satır kalırdı.
         using var db = NewDb();
         var fix = SeedFix(db, FixAt);
+        var other = Row(db, fix.License, "ornek.hesap", BeforeFix.AddDays(-30));
+        BankTextNormalizer.UsernameKey(other.Username).Should().Be(WrongKey, "sınanan durum: anahtar başkasında da var");
         var laterAt = FixAt.AddDays(2);
         var second = Row(db, fix.License, WrongName, laterAt, mergedInto: fix.Real.Id);
         second.Platform = "tiktok";

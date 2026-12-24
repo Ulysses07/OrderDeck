@@ -339,9 +339,10 @@ public sealed class PaymentRequestRecordService
     ///   baştan değerlendirir: kazananın satırı artık vardır.</item>
     ///   <item><b>Müşteri satırı kilidi</b> (yazım düzeltmesi spec'i 2026-12-22 §6 <c>open-payment-request</c>, §10): parti
     ///   tek işlemdir ve ilk iş olarak öğelerin GUID'li üyelerinin asıl kayıtlarını
-    ///   (<see cref="SalesCommandLock.CustomerResource"/>) PAYLAŞIMLI kipte, <see cref="PaymentRequestRules.CustomerLockTimeout"/>
-    ///   ile alır. Yazım düzeltmesi aynı satırları ÖZEL kipte tutarken açık istek denetimini yapar: ikisi serileşir, denetimle
-    ///   commit arasında T'ye <c>c:T</c> anahtarlı açık kayıt yazılamaz (bölünme). Kişiler kilit altında kurulur: düzeltme
+    ///   (<see cref="SalesCommandLock.CustomerResource"/>) PAYLAŞIMLI kipte,
+    ///   <see cref="CustomerUsernameFixOptions.PaymentRequestLockTimeout"/> (üretimde 2 sn) ile alır. Yazım düzeltmesi aynı
+    ///   satırları ÖZEL kipte tutarken açık istek denetimini yapar: ikisi serileşir, denetimle commit arasında T'ye <c>c:T</c>
+    ///   anahtarlı açık kayıt yazılamaz (bölünme). Kişiler kilit altında kurulur: düzeltme
     ///   beklenirken commit ettiyse kayıt doğru sahibe (R'ye) yazılır. İlk küme sahiplerin sunucu gruplarını da taşır; yazılacak
     ///   kayıtların bir üyesi yine kilitlenmemişse (arada birleştirme ya da grup değişikliği) deneme geri alınır ve küme
     ///   genişletilerek bir kez yinelenir;
@@ -385,8 +386,9 @@ public sealed class PaymentRequestRecordService
     /// <summary>
     /// Partinin tek işlemi: önce müşteri satırı kilitleri, sonra kilit altında değerlendirme ve kayıt
     /// (<see cref="BackfillOnceAsync"/>). İlk kilit kümesi kilitsiz kurulur ve kilit altındaki denetimin kümesini taşır:
-    /// öğelerin üyelerinin asıl kayıtları ve sahiplerin sunucu grupları (silinmişler dahil; ayrık sahip başına bir kişi, ayrık
-    /// grup başına bir okuma). İstemcinin bilmediği grup üyesi olağandır (silinmiş üye istemciye hiç gelmez): olağan parti tek
+    /// öğelerin üyelerinin asıl kayıtları ve sahiplerin sunucu grupları (silinmişler dahil; sahiplerin grupları toplu,
+    /// <see cref="PaymentPersonResolver.OwnerGroupsAsync"/>, ayrık grup başına bir okuma: sorgu sayısı partideki sahip
+    /// sayısıyla büyümez). İstemcinin bilmediği grup üyesi olağandır (silinmiş üye istemciye hiç gelmez): olağan parti tek
     /// turda kilitlenir. Kilit altında yazılacak bir üye yine kilitlenmemişse (arada birleştirme ya da grup değişikliği) deneme
     /// geri alınır, küme genişletilir ve en çok <see cref="PaymentRequestRules.MaxCustomerLockAttempts"/> kez denenir;
     /// ilişkisel olmayan sağlayıcıda (testler) işlem ve kilit yoktur.
@@ -396,13 +398,9 @@ public sealed class PaymentRequestRecordService
     {
         var locked = PaymentPersonResolver.CustomerIdsOf(
             await _people.CanonicalMembersAsync(licenseId, items.SelectMany(i => i.MemberIds), ct));
-        var groups = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var owner in items.Select(i => i.OwnerId).Distinct(StringComparer.Ordinal))
-        {
-            var person = await _people.ResolveAsync(licenseId, owner, [owner], ct);
-            if (person.GroupId is { } group && groups.Add(group))
-                locked.UnionWith(PaymentPersonResolver.CustomerIdsOf(await _people.ServerGroupAsync(licenseId, group, ct)));
-        }
+        // Sahiplerin grupları toplu (sahip başına sorgu yok), sunucu grubu ayrık grup başına bir okuma.
+        foreach (var group in await _people.OwnerGroupsAsync(licenseId, items.Select(i => i.OwnerId), ct))
+            locked.UnionWith(PaymentPersonResolver.CustomerIdsOf(await _people.ServerGroupAsync(licenseId, group, ct)));
         for (var attempt = 1; ; attempt++)
         {
             await using var transaction = _db.Database.IsRelational()

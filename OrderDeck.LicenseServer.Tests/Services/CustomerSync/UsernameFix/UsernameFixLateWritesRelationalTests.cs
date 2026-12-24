@@ -3,11 +3,16 @@ using System.Net.Http.Json;
 using FluentAssertions;
 using Hangfire;
 using Hangfire.Storage.Monitoring;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
+using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.UsernameFixTestKit;
@@ -26,7 +31,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 ///   zamanlanan süpürme (Hangfire'ın koşusu; testte iş doğrudan çağrılır).</item>
 /// </list>
 /// Süpürme taşıdığı Shopper bağını asıl kaydın güncel telefonuna karşı yeniden kanıtlar; hedefi commit'ten önce asıl kayıt
-/// değilse iş atar ve hiçbir şey yazmaz. Rakip istek, düzeltmenin, Bakiye Ekle'nin ya da süpürmenin bir kaydının ya da
+/// değilse iş atar ve hiçbir şey yazmaz; karar ya da müşteri kilidini üretim bütçesinde alamazsa <c>SalesCommandRejection</c>
+/// atar, geç yazım T'de kalır (Hangfire yeniden dener). Rakip istek, düzeltmenin, Bakiye Ekle'nin ya da süpürmenin bir kaydının ya da
 /// okumasının hemen önünde, ayrı istekte koşar (<see cref="RaceSaveHook"/>, <see cref="ReadQueryHook"/>). Kapatma anahtarı
 /// açıktır. Testcontainers kullandığı için canlı yayın sırasında ÇALIŞTIRILMAZ. Kimlikler ve metinler üretilir, telefonlar
 /// <see cref="TestPhone"/>'dan.
@@ -38,7 +44,10 @@ public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
     /// <summary>Kancanın içindeki istek hiç gönderilmediyse kalan değer (durum 0): iddia onu yakalar.</summary>
     private static readonly (HttpStatusCode Status, string Body) NotSent = (0, "kancadaki istek gönderilmedi");
 
+    private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
+
     private readonly SqlServerContainerFixture _sql;
+    private string _cs = null!;
     private UsernameFixRaceFactory _factory = null!;
     private UsernameFixTestKit _kit = null!;
 
@@ -46,7 +55,8 @@ public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        _factory = new UsernameFixRaceFactory(await _sql.CreateDatabaseAsync());
+        _cs = await _sql.CreateDatabaseAsync();
+        _factory = new UsernameFixRaceFactory(_cs);
         _kit = await CreateAsync(_factory);
     }
 
@@ -323,7 +333,111 @@ public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
         (await BalancesAsync(wrong, survivor)).Should().Be((0m, 20m));
     }
 
+    /// <summary>
+    /// Süpürmenin zaman aşımı kolu, üretim bütçesiyle (bütün dal düzeltmesi W8A madde 8, w7b W7E S2/K1): düzeltmeden sonra T'ye
+    /// geç bir sipariş düşer. Süpürme önce lisansın banka karar kilidini paylaşımlı, sonra asıl kaydın (R) müşteri kilidini özel
+    /// kipte ister (W8A madde 1). Test, işleminde ya R'nin müşteri kilidini paylaşımlı (R'yi güncelleyen bir itiş gibi) ya da
+    /// lisansın karar kilidini özel (KVKK silmesi gibi) tutar. Süpürme kendi DI kapsamında koşar (Hangfire'ın koşusu gibi) ve
+    /// kilitte bekler; bütçe (<see cref="CustomerUsernameFixOptions.LockTimeout"/>, üretimde 2 sn) dolunca
+    /// <see cref="SalesCommandRejection"/> atar: işlem geri alınır, sipariş T'de kalır, Hangfire işi yeniden dener. Süre SQL
+    /// Server'ın saatiyle ölçülür: bütçeden kısa değildir, kilidin 5 sn'lik varsayılanını beklemez. Kilit bırakılınca ikinci koşu
+    /// siparişi R'ye taşır.
+    /// </summary>
+    [Theory]
+    [InlineData("musteri")]
+    [InlineData("karar")]
+    public async Task Supurme_kilidi_dolunca_SalesCommandRejection_atar_siparis_T_de_kalir_ikinci_kosu_tasir(string held)
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        await ExpectOkAsync(kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
+        var late = await kit.OrderAsync(wrong);
+
+        Exception? thrown;
+        TimeSpan total, afterSeen;
+        var waited = false;
+        await using (await HeldLock.AcquireAsync(_cs, held == "musteri"
+                         ? SalesCommandLock.CustomerResource(kit.LicenseId, real.Id)
+                         : BankDecisionAppLock.Resource(kit.LicenseId),
+                         held == "musteri" ? SalesCommandLock.SharedMode : SalesCommandLock.ExclusiveMode))
+        {
+            var start = await SqlServerClock.NowAsync(_cs);
+            var sweep = SweepAsync(wrong);
+            waited = await WaitsOnLockAsync(sweep);
+            var seen = await SqlServerClock.NowAsync(_cs);
+            thrown = await Record.ExceptionAsync(() => sweep.WaitAsync(WaitLimit));
+            var end = await SqlServerClock.NowAsync(_cs);
+            (total, afterSeen) = (end - start, end - seen);
+        }
+
+        thrown.Should().BeOfType<SalesCommandRejection>("süpürme kilidi bütçesinde alamadı; istisna çağırana (Hangfire'a) çıkar");
+        (await kit.Sales.OrderAsync(late.Id)).CustomerId.Should().Be(Hex(wrong), "işlem geri alındı: geç sipariş T'de");
+        total.Should().BeGreaterThanOrEqualTo(UsernameFixService.CustomerLockTimeout - TimeSpan.FromMilliseconds(100),
+            "süpürme kilidi üretim bütçesi dolana dek bekledi (sunucunun saatiyle)");
+        afterSeen.Should().BeLessThan(SalesCommandLock.DefaultTimeout - TimeSpan.FromMilliseconds(500),
+            "bütçe kısadır: 5 sn'lik varsayılan değil");
+        waited.Should().BeTrue("süpürme testin tuttuğu kilitte bekledi");
+
+        await SweepAsync(wrong);
+
+        (await kit.Sales.OrderAsync(late.Id)).CustomerId.Should().Be(Hex(real), "kilit bırakılınca ikinci koşu siparişi taşır");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
+
+    /// <summary>İstek bitmeden bu veritabanında bekleyen bir uygulama kilidi isteği görüldü mü; istek bekleyen görülmeden
+    /// biterse false.</summary>
+    private async Task<bool> WaitsOnLockAsync(Task request)
+    {
+        using var stop = new CancellationTokenSource();
+        var probe = AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, stop.Token);
+        if (await Task.WhenAny(probe, request) == probe) return await probe;
+        stop.Cancel();
+        try
+        {
+            await probe;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
+        {
+            // Yoklama durduruldu; sonuç zaten belli.
+        }
+        return false;
+    }
+
+    /// <summary>Testin kendi işleminde tuttuğu uygulama kilidi (üretimdeki yardımcıyla); çıkış işlemi geri alır, kilit
+    /// bırakılır.</summary>
+    private sealed class HeldLock : IAsyncDisposable
+    {
+        private readonly LicenseDbContext _db;
+        private readonly IDbContextTransaction _transaction;
+
+        private HeldLock(LicenseDbContext db, IDbContextTransaction transaction) => (_db, _transaction) = (db, transaction);
+
+        public static async Task<HeldLock> AcquireAsync(string connectionString, string resource, string mode)
+        {
+            var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connectionString).Options);
+            var held = new HeldLock(db, await db.Database.BeginTransactionAsync());
+            try
+            {
+                await SalesCommandLock.AcquireAsync(db, resource, SalesCommandLock.DefaultTimeout, CancellationToken.None, mode);
+                return held;
+            }
+            catch
+            {
+                await held.DisposeAsync();
+                throw;
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _transaction.RollbackAsync();
+            await _transaction.DisposeAsync();
+            await _db.DisposeAsync();
+        }
+    }
 
     /// <summary>Panelin Bakiye Ekle'si (<c>manual-adjustment</c>, artı tutar), kiracının istemcisiyle; açıklama üretilir.</summary>
     private Task<HttpResponseMessage> AdjustAsync(WpfCustomerProjection row, decimal amount) =>

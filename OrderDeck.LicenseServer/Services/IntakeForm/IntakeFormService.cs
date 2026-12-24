@@ -159,7 +159,11 @@ public sealed class IntakeFormService
     ///
     /// <paramref name="dataControllerVersion"/>: formda gösterilen veri
     /// sorumlusu bloğunun sürümü (KVKK m. 10/1-a ispatı, karar 24); çağıran
-    /// doğrular.</summary>
+    /// doğrular.
+    ///
+    /// Alınış adımı, kayıt ya da commit hata atarsa işlem geri alınır, istek
+    /// kapsamındaki bağlamın izleyicisi temizlenir (çağıranın izlediği
+    /// varlıklar da ayrılır) ve hata çağırana çıkar.</summary>
     public async Task<IntakeFormSubmission> SaveSubmissionAsync(
         Guid configId,
         string? youTubeUsername, string? instagramUsername,

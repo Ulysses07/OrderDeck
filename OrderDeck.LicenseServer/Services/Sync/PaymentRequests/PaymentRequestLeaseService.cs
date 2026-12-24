@@ -25,8 +25,9 @@ namespace OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 ///   <item><b>Hızlı yeniden oynatma</b> (a), kilitsiz.</item>
 ///   <item><b>Müşteri satırı kilidi</b> (yazım düzeltmesi spec'i 2026-12-22 §6 <c>open-payment-request</c>, §10). Tek
 ///   işlemin İLK kilidi: kişinin GUID'li üyelerinin asıl kayıtları (<see cref="SalesCommandLock.CustomerResource"/>)
-///   PAYLAŞIMLI kipte, <see cref="PaymentRequestRules.CustomerLockTimeout"/> ile. Yazım düzeltmesi T'yi, R'yi, iki kişiyi
-///   ve taşınanları ÖZEL kipte tutarken açık istek denetimini yapar: ikisi serileşir, denetimle commit arasında T'ye
+///   PAYLAŞIMLI kipte, <see cref="CustomerUsernameFixOptions.PaymentRequestLockTimeout"/> (üretimde 2 sn) ile. Yazım
+///   düzeltmesi T'yi, R'yi, iki kişiyi ve taşınanları ÖZEL kipte tutarken açık istek denetimini yapar: ikisi serileşir,
+///   denetimle commit arasında T'ye
 ///   <c>c:T</c> anahtarlı istek yazılamaz (bölünme). Kişi kilit altında yeniden kurulur: düzeltme beklenirken commit
 ///   ettiyse T artık R'nin kopyasıdır ve kira doğru sahibe (R'ye) açılır; yeni kişi kilitlenmemiş bir asıl kayda varırsa
 ///   deneme geri alınır, küme genişletilerek bir kez yinelenir, sürerse 409 <c>members-stale</c>. Zaman aşımı yolun meşgul

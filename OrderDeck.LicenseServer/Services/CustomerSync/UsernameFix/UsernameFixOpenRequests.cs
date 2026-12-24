@@ -69,11 +69,12 @@ public sealed class UsernameFixOpenRequests(
         Guid licenseId, Guid canonicalId, DateTimeOffset now, CancellationToken ct) =>
         (await expectations.ReadAsync(licenseId, canonicalId, 0m, now, ct)).OpenRecordIds;
 
-    /// <summary>Satırın kendi kayıtları: üyesi satır ya da kopyalarından biri olan kayıtlar
+    /// <summary><see cref="RowHasOpenAsync(Guid, Guid, Func{Task{IReadOnlyList{Guid}}}, CancellationToken)"/>'in iç adımı:
+    /// satırın kendi kayıtları, üyesi satır ya da kopyalarından biri olan kayıtlar
     /// (<see cref="PaymentExpectationReader.MemberRecordIdsAsync"/>), açık olsun olmasın.</summary>
     /// <param name="licenseId">Lisans.</param>
     /// <param name="rowId">Satır (asıl kayıt; kopya değil).</param>
     /// <param name="ct">İptal.</param>
-    public async Task<IReadOnlyList<Guid>> OwnRecordIdsAsync(Guid licenseId, Guid rowId, CancellationToken ct) =>
+    private async Task<IReadOnlyList<Guid>> OwnRecordIdsAsync(Guid licenseId, Guid rowId, CancellationToken ct) =>
         await PaymentExpectationReader.MemberRecordIdsAsync(db, people, licenseId, [rowId], ct);
 }

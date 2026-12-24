@@ -8,6 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -331,6 +332,55 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
         (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0);
     }
 
+    // ── Okunduğunda kopyaya dönmüş hedef ───────────────────────────────────────
+
+    /// <summary>
+    /// Takma adın hedefi okunduğunda kopyadır (bütün dal düzeltmesi W8A madde 5, w7b W7C S1): takma ad okuması hedefi zincirle
+    /// çözdükten sonra, hedefin kendi okumasından önce hedef başka bir kayda birleşirse (ikinci bir düzeltme ya da birleştirme
+    /// işi) okunan satır kopyadır; süzgeçli okuma onu bulmaz, kayıt eski yazımla geçici satır açardı. Aynı durumu düzleşmemiş,
+    /// <see cref="CustomerIdResolver.MaxHops"/>'tan uzun bir zincir de üretir (takma ad okuması bir kopyada durur); InMemory'de
+    /// komut kancası olmadığı için test onu kurar. Hedef süzgeçsiz okunur ve kopyaysa bir kez daha çözülür: zincirin ucu (U)
+    /// adaydır, geçici satır açılmaz, bağ beklemede kalır; OTP'den sonra telefonu U'yu kanıtlayan bağ U'ya kurulur.
+    /// </summary>
+    [Fact]
+    public async Task Takma_adin_hedefi_okundugunda_kopyaysa_bir_kez_daha_cozulur_gecici_satir_acilmaz()
+    {
+        var license = await SeedLicenseAsync();
+        var phone = TestPhone.NewE164();
+        var pair = await SeedFixedAsync(license, TestPhone.NewE164());
+        var end = await ChainAsync(license, pair.RealId, CustomerIdResolver.MaxHops + 1, phone);
+
+        var (client, shopperId) = await RegisterAsync(license.Code, phone, WrongUsername);
+
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0, "zincirin ucu aday: yanlış yazım geri doğmaz");
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().BeNull("telefon kayıtta doğrulanmadı: bağ beklemede");
+
+        await VerifyPhoneAsync(client, phone);
+
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().Be(end, "OTP'den sonra bağ zincirin ucuna kurulur");
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0);
+    }
+
+    /// <summary>
+    /// Hedef bir kez daha çözülünce de kopyada kalırsa (zincir iki kez <see cref="CustomerIdResolver.MaxHops"/>'tan uzun) takma
+    /// adın isabeti yine "aday var" sayılır: doğrulanmış telefonla katılma eski yazımla geçici satır açmaz, bağ beklemede kalır
+    /// (bağlanacak asıl kayıt okunamadı).
+    /// </summary>
+    [Fact]
+    public async Task Takma_adin_hedefi_cozulemezse_aday_var_sayilir_katilma_gecici_satir_acmaz()
+    {
+        var license = await SeedLicenseAsync();
+        var phone = TestPhone.NewE164();
+        var pair = await SeedFixedAsync(license, TestPhone.NewE164());
+        await ChainAsync(license, pair.RealId, 2 * CustomerIdResolver.MaxHops + 1, phone);
+        var (client, shopperId) = await VerifiedShopperAsync(phone);
+
+        await JoinAsync(client, license.Code, WrongUsername);
+
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0, "takma adın isabeti var: yanlış yazım geri doğmaz");
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().BeNull("bağlanacak asıl kayıt okunamadı: bağ beklemede");
+    }
+
     // ── Tohum ──────────────────────────────────────────────────────────────────
 
     /// <summary>Yayıncı (kiracı) ve lisansı; kod Shopper'ın kayıt ve katılma kapısıdır.</summary>
@@ -453,6 +503,33 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
                      .Where(o => o.LicenseId == license.LicenseId && o.CustomerId == pair.RealId.ToString("N")).ToListAsync())
             order.CustomerId = survivor.ToString("N");
         await db.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// Düzleşmemiş kopya zinciri (yarışın izi): <paramref name="from"/>'dan başlayarak <paramref name="hops"/> adım; her ara kayıt
+    /// bir sonrakinin kopyasıdır (kişisel alanları boş), uç asıl kayıttır ve telefonu <paramref name="endPhone"/>. Takma adın
+    /// yazılı hedefi değişmez. Adlar üretilir; ucun Id'si.
+    /// </summary>
+    private async Task<Guid> ChainAsync(SeededLicense license, Guid from, int hops, string endPhone)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var now = DateTimeOffset.UtcNow;
+        var previous = await db.WpfCustomerProjections.IgnoreQueryFilters().SingleAsync(p => p.Id == from);
+        for (var hop = 1; hop <= hops; hop++)
+        {
+            var next = new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(), LicenseId = license.LicenseId, Platform = Platform,
+                Username = $"ornek.zincir{Guid.NewGuid():N}", Phone = hop == hops ? endPhone : null, UpdatedAt = now,
+            };
+            db.WpfCustomerProjections.Add(next);
+            previous.ScrubPersonal();
+            previous.MergedIntoId = next.Id;
+            previous = next;
+        }
+        await db.SaveChangesAsync();
+        return previous.Id;
     }
 
     // ── Uçlar ──────────────────────────────────────────────────────────────────

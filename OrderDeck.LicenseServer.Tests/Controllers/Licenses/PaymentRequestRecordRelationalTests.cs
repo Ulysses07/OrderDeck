@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Net;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -17,6 +18,8 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 /// <para>Yarış sırayla kurulur (zamanlamayla değil): isteğin yazımı diske inmeden hemen önce kanca rakip isteği
 /// çalıştırır ve sonunu bekler. Rakip kilit tutmayan bir okumadan sonra commit eder; ilk isteğin yazımı onun üzerine
 /// iner.</para>
+/// <para>Geri doldurmanın kilitsiz ön geçişinin projeksiyon okumaları da burada sayılır (komut kancası): sahip sayısıyla
+/// büyümez.</para>
 /// Canlı yayın sırasında ÇALIŞTIRILMAZ.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
@@ -145,7 +148,92 @@ public sealed class PaymentRequestRecordRelationalTests : IAsyncLifetime
         }
     }
 
+    /// <summary>
+    /// Geri doldurmanın kilitsiz ön geçişi (müşteri satırı kilidinin kümesi) sahip başına sorgu atmaz (bütün dal düzeltmesi
+    /// W8A madde 6, w7b W7C S3/K1): sahiplerin asıl kayıtları tek çözümle, grupları tek sorguyla okunur, sunucu grubu yalnız ayrık
+    /// gruplar için. Sahipleri ayrık iki partinin (2 ve 8 sahip; grupsuz ya da hepsi aynı grupta) ön geçişi aynı sayıda
+    /// projeksiyon okuması atar. Ön geçiş işlem açmadan koşar; kilit altındaki değerlendirme işlemin içindedir ve sayılmaz.
+    /// Kümenin kendisi değişmez: parti tek turda kilitlenir ve yazılır.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Geri_doldurmanin_on_gecisi_sahip_sayisiyla_buyumez(bool grouped)
+    {
+        var small = await CountedPrePassAsync(2, grouped);
+        var large = await CountedPrePassAsync(8, grouped);
+
+        large.Should().Be(small, "ön geçişin projeksiyon okumaları partideki sahip sayısıyla büyümez");
+    }
+
+    /// <summary>Ayrık sahipli bir partinin geri doldurması; ön geçişin (işlemsiz) projeksiyon okumalarının sayısı. Sahipler
+    /// üretilir; <paramref name="grouped"/> ise hepsi aynı, üretilmiş gruptadır.</summary>
+    private async Task<int> CountedPrePassAsync(int owners, bool grouped)
+    {
+        var at = DateTimeOffset.UtcNow.AddDays(-2);
+        var group = grouped ? $"g-{Guid.NewGuid():N}" : null;
+        var items = new List<object?>();
+        for (var i = 0; i < owners; i++)
+        {
+            var owner = await _kit.SeedProjectionAsync(group);
+            items.Add(Kit.BackfillItem(Guid.NewGuid(), owner, [owner], at, netAmount: 10m));
+        }
+
+        _factory.Commands.Start();
+        using var resp = await _kit.BackfillAsync(Kit.BackfillBody(_pcA, items.ToArray()));
+        var reads = _factory.Commands.Stop();
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        (await Kit.ReadBackfillAsync(resp)).Records.Should().HaveCount(owners)
+            .And.OnlyContain(r => r.Status == "applied", "kümenin kendisi değişmez: parti yazılır");
+        return reads;
+    }
+
     // ── Kurulum ───────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// İşlem dışında atılan projeksiyon okumalarının sayacı (<see cref="Start"/> ile <see cref="Stop"/> arası): geri doldurmanın
+    /// kilitsiz ön geçişi işlem açmadan koşar, kilit altındaki değerlendirme işlemin içindedir.
+    /// </summary>
+    private sealed class ProjectionReadLog : DbCommandInterceptor
+    {
+        private int _reads;
+        private volatile bool _recording;
+
+        public void Start()
+        {
+            Interlocked.Exchange(ref _reads, 0);
+            _recording = true;
+        }
+
+        public int Stop()
+        {
+            _recording = false;
+            return Volatile.Read(ref _reads);
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            Note(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
+        {
+            Note(command);
+            return result;
+        }
+
+        private void Note(DbCommand command)
+        {
+            if (_recording && command.Transaction is null
+                && command.CommandText.Contains("[WpfCustomerProjections]", StringComparison.Ordinal))
+                Interlocked.Increment(ref _reads);
+        }
+    }
 
     /// <summary>
     /// Tek atımlık kanca: koşulu tutan ilk kaydetmede, yazım diske inmeden önce rakibi çalıştırır ve bekler. Rakibin kendi
@@ -205,11 +293,13 @@ public sealed class PaymentRequestRecordRelationalTests : IAsyncLifetime
     {
         public InjectHook Hook { get; } = new();
 
+        public ProjectionReadLog Commands { get; } = new();
+
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
         };
 
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook);
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook, Commands);
     }
 }
