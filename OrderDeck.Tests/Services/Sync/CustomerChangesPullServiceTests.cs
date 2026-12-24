@@ -1473,7 +1473,7 @@ public sealed class CustomerChangesPullServiceTests
     [Fact]
     public async Task Geri_sarmanin_yerel_yazimi_duserse_tur_dusmez_sonraki_tur_yeniden_dener()
     {
-        // F3 incelemesi (T9 S2): geri sarmanın yerel yazımı (imleç 0, sonra işaret) düşerse tur düşmez: uyarı günlüğe yazılır,
+        // F3 incelemesi (T9 S2): geri sarmanın yerel yazımı (imleç 0 ve işaret, tek işlemde; F5D K4) düşerse tur düşmez: uyarı günlüğe yazılır,
         // tur kayıtlı imleçten sürer. İşaret yazılmadığı için sonraki tur geri sarar, önceki sürümün geçtiği blok iner.
         var id = Guid.NewGuid();
         Fixture? fixture = null;
@@ -1483,7 +1483,7 @@ public sealed class CustomerChangesPullServiceTests
             if (after == 9 && faulty)
             {
                 faulty = false;
-                // Sayfa yanıtından sonraki ilk imleç bağlantısı = geri sarmanın imleç yazımı.
+                // Sayfa yanıtından sonraki ilk imleç bağlantısı = geri sarmanın tek işlemli yazımı (UpsertSeqPair: imleç ve işaret birlikte).
                 fixture!.CursorFaults.FailNextOpen(new SqliteException("disk I/O error", 10));
             }
             return after == 0
@@ -1543,7 +1543,7 @@ public sealed class CustomerChangesPullServiceTests
         var local = LocalRow(fx, "ornek", id);                     // önceki sürümün indirdiği satır: blok yok
         fx.Cursors.Upsert(CustomerChangesPullService.CursorName, Lisans, seq: 9);
         fx.Cursors.Upsert(WpfCustomerProjectionSyncService.CursorName, Lisans, seq: MaxSyncSeq(fx));
-        // Sayfa yanıtından sonraki ilk imleç bağlantısı = geri sarmanın imleç yazımı.
+        // Sayfa yanıtından sonraki ilk imleç bağlantısı = geri sarmanın tek işlemli yazımı (UpsertSeqPair: imleç ve işaret birlikte).
         inject = f => f.FailNextOpen(new SqliteException("disk I/O error", 10));
 
         (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
@@ -1701,7 +1701,7 @@ public sealed class CustomerChangesPullServiceTests
         });
         fx.Cursors.Upsert(CustomerChangesPullService.CursorName, Lisans, seq: 9);
         fx.Cursors.Upsert(CustomerChangesPullService.CursorName, Lisans2, seq: 9);
-        // Sayfa yanıtından sonraki ilk imleç bağlantısı = geri sarmanın imleç yazımı.
+        // Sayfa yanıtından sonraki ilk imleç bağlantısı = geri sarmanın tek işlemli yazımı (UpsertSeqPair: imleç ve işaret birlikte).
         void FailRewindWrite() => inject = f => f.FailNextOpen(new SqliteException("disk I/O error", 10));
 
         FailRewindWrite();

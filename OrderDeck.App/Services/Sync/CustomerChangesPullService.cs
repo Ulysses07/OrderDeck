@@ -677,11 +677,12 @@ public sealed class CustomerChangesPullService
     /// <para><see cref="RequestFullResyncAsync"/>'ten farkı: gönderim imleci (<see cref="WpfCustomerProjectionSyncService.CursorName"/>),
     /// akış hata kayıtları, form imleci ve oynatma işareti (U14) değişmez; sunucu sıfırlamadıkça yerel satırlar yeniden
     /// gönderilmez. Günlükte kişi verisi yok.</para>
-    /// <para>Yerel yazımın hatası turu düşürmez (T9 S2): günlüğe yazılır, işaret yazılmadığı için sonraki tur yeniden dener. Yığın
-    /// izi hata serisinin ilk uyarısında bir kez, her uyarı hata türünü yazar; seri işaret yazılınca kapanır (F4D K2, sınıfın N-2
-    /// deseni; ortam hatası ve yerel bakım serilerinden ayrı; iki uyarı da aynı seride). İmleçle işaretin işlemi düştüyse ikisi de
-    /// yazılmamıştır: tur bu sayfayla (kayıtlı imleçten) sürer ve o tur ilk tam yetişme sayılmaz (F4D S1,
-    /// <see cref="PullOnceCoreAsync"/>); "imleç 0, işaret yok" yarım durumu oluşmaz. Yalnız işaretin yazımı düştüyse (imleç zaten 0
+    /// <para>Yerel yazımın hatası turu düşürmez (T9 S2): günlüğe yazılır, işaret yazılmadığı için yeniden denenir (durma sonrası
+    /// ikinci geçişte ya da sonraki turda). Yığın izi hata serisinin ilk uyarısında bir kez, her uyarı hata türünü yazar; seri
+    /// işaret yazılınca kapanır (F4D K2, sınıfın N-2 deseni; ortam hatası ve yerel bakım serilerinden ayrı; iki uyarı da aynı
+    /// seride). İmleçle işaretin işlemi düştüyse ikisi de yazılmamıştır: bu geçiş bu sayfayla (kayıtlı imleçten) sürer; geri sarma
+    /// o turda yapılmazsa tur ilk tam yetişme sayılmaz (F4D S1, <see cref="PullOnceCoreAsync"/>; U5'in ikinci geçişi bayrağı
+    /// yeniden hesaplar, F5D K3); "imleç 0, işaret yok" yarım durumu oluşmaz. Yalnız işaretin yazımı düştüyse (imleç zaten 0
     /// ya da sunucu sıfırladı) akış bu tur zaten baştan okunur; uyarı bunu ayrı iletiyle söyler (F5D K2).</para>
     /// </summary>
     /// <param name="after">Turun ilk sayfasının istendiği imleç; sunucu sıfırladıysa 0 (sıfırlama yolu imleci zaten yazdı).</param>
@@ -704,11 +705,11 @@ public sealed class CustomerChangesPullService
             _invoiceRewindErrorLogged = true;
             if (rewind)
                 _log.LogWarning(trace,
-                    "Fatura bloğu için akış geri sarması yazılamadı ({Error}); tur kayıtlı imleçten sürer ve ilk tam yetişme sayılmaz, sonraki turda yeniden denenir",
+                    "Fatura bloğu için akış geri sarması yazılamadı ({Error}); bu geçiş kayıtlı imleçten sürer, geri sarma yapılmadıkça ilk tam yetişme sayılmaz; yeniden denenir (durma sonrası ikinci geçişte ya da sonraki turda)",
                     ErrorKind(ex));
             else
                 _log.LogWarning(trace,
-                    "Fatura bloğu geri sarmasının işareti yazılamadı ({Error}); akış bu tur zaten baştan okunuyor, işaret sonraki turda yeniden yazılır",
+                    "Fatura bloğu geri sarmasının işareti yazılamadı ({Error}); akış bu tur zaten baştan okunuyor, işaret yeniden yazılır (durma sonrası ikinci geçişte ya da sonraki turda)",
                     ErrorKind(ex));
             return false;                                      // F5D K4: tek işlem, hiçbiri yazılmadı
         }
