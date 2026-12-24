@@ -170,8 +170,11 @@
            tarayıcı virgüllü listenin tamamını atardı. .is-on'u betikteki syncInvoice, .is-focus'u radyoların focus/blur
            dinleyicileri koyar (focus yalnız görünür odakta). Radyoyu görünmez yapan kural yalnız :has'ı tanıyan
            tarayıcıda geçerli (supports bloğu; Razor'da at-işareti iki kez): :has'sız ve JS kapalı tarayıcıda seçimi ne
-           :has'lı kural ne yedek gösterir, yerel radyo görünür kalır. [hidden] kuralları .yt-confirm[hidden] emsali: bir
-           yazar kuralının display'i tarayıcının [hidden] kuralını ezmesin; bölümün taraflarını betik gizliyor. *@
+           :has'lı kural ne yedek gösterir, yerel radyo görünür kalır. :has'sız ama JS açık tarayıcıda da yerel radyo
+           görünür, .is-on'lu (odakta .is-focus'lu) etiketin içinde yazının yanında durur: işlevsel, yalnız eski
+           tarayıcılarda (:has öncesi sürümler, ör. Firefox ESR 115), prototipten bilinçli görsel sapma, kabul. [hidden]
+           kuralları .yt-confirm[hidden] emsali: bir yazar kuralının display'i tarayıcının [hidden] kuralını ezmesin;
+           bölümün taraflarını betik gizliyor. *@
         <style>
         .legend { display:block; font-size:13.5px; font-weight:600; margin-bottom:6px; }
         fieldset.seg { border:0; padding:0; margin:0 0 14px; min-width:0; }
@@ -541,19 +544,29 @@ else
                 @* İlk çizim (F2 incelemesi): sunucu bölümü hidden'sız çizer (JS kapalıyken iki taraf görünür); asıl syncInvoice
                    sayfanın sonundaki betikte, taslak geri yüklendikten sonra koşar ve hidden'ı, disabled'ı, sınıfları yeniden
                    kurar. Arada (yavaş telefonda) bölüm iki tarafıyla görünüp kapanmasın: bu betik yalnız sunucunun çizdiği
-                   seçime (işaretli radyo, "aynı" kutusu) göre üç kabın hidden'ını atar, disabled'a dokunmaz. Sayfanın öbür
-                   betikleri gibi düz satır içi betik: nonce yok, CSP script-src 'unsafe-inline' (deploy/Caddyfile). *@
+                   seçime (işaretli radyo, "aynı" kutusu) göre üç kabın hidden'ını atar, disabled'a dokunmaz. Aynı kuralla iki
+                   radyonun ve "aynı" kutusunun change'ine de bağlanır (F2S incelemesi K2): asıl betik oraya varmadan düşerse
+                   de Kurumsal'a dokunmak Kurumsal alanlarını açar (disabled'a yine dokunmaz, karar sunucunun). Asıl betik
+                   koşarsa syncInvoice aynı change'lerde her şeyi kurar; iki dinleyici aynı hidden'ı atar, zararsız.
+                   Sayfanın öbür betikleri gibi düz satır içi betik: nonce yok, CSP script-src 'unsafe-inline'
+                   (deploy/Caddyfile). *@
                 <script>
                 (function () {
+                    var personal = document.getElementById('kindPersonal');
                     var company = document.getElementById('kindCompany');
                     var same = document.getElementById('Input_InvoiceAddressSameAsShipping');
                     var personalPart = document.getElementById('personalPart');
                     var companyPart = document.getElementById('companyPart');
                     var invAddrPart = document.getElementById('invAddrPart');
-                    if (!company || !same || !personalPart || !companyPart || !invAddrPart) return;
-                    personalPart.hidden = company.checked;
-                    companyPart.hidden = !company.checked;
-                    invAddrPart.hidden = !(company.checked && !same.checked);
+                    if (!personal || !company || !same || !personalPart || !companyPart || !invAddrPart) return;
+                    function paintParts() {
+                        personalPart.hidden = company.checked;
+                        companyPart.hidden = !company.checked;
+                        invAddrPart.hidden = !(company.checked && !same.checked);
+                    }
+                    [personal, company].forEach(function (r) { r.addEventListener('change', paintParts); });
+                    same.addEventListener('change', paintParts);
+                    paintParts();
                 })();
                 </script>
             }

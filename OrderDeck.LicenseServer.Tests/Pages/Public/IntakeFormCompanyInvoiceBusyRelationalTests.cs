@@ -4,9 +4,7 @@ using AngleSharp.Dom;
 using AngleSharp.Html.Dom;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
@@ -27,9 +25,10 @@ namespace OrderDeck.LicenseServer.Tests.Pages.Public;
 /// düğmesinin üstündeki satırda (<c>#formErr</c>). Kurumsal gönderim Kurumsal seçili ve girilen fatura değerleriyle geri
 /// gelir, kilit bırakılınca aynı gönderim fatura bloğuyla kaydedilir; Bireysel gönderimde Kurumsal taraftan postalanan
 /// değerler geri basılmaz.
-/// <para>Tetik <c>UsernameFixKeyLockRelationalTests</c>'in meşgul yoluyla aynı: rakip kilit testin kendi işleminde, üretimdeki
-/// yardımcıyla özel kipte, gönderimin bekleme sınırından (<see cref="SalesCommandLock.DefaultTimeout"/>) uzun tutulur;
-/// isteğin kilitte beklediği SQL Server'dan okunur (<see cref="AppLockWaiterProbe"/>; sabit süre yok). Testcontainers
+/// <para>Tetik <c>UsernameFixKeyLockRelationalTests</c>'in meşgul yoluyla aynı, aynı ortak yardımcılarla: rakip kilit testin
+/// kendi işleminde (<see cref="LockHolder"/>), üretimdeki yardımcıyla özel kipte, gönderimin bekleme sınırından
+/// (<see cref="SalesCommandLock.DefaultTimeout"/>) uzun tutulur; isteğin kilitte beklediği SQL Server'dan okunur
+/// (<see cref="AppLockWaiterProbe.WaitsWhileRunningAsync(string, Task, TimeSpan)"/>; sabit süre yok). Testcontainers
 /// kullandığı için canlı yayın sırasında ÇALIŞTIRILMAZ. Kimlikler ve metinler üretilir, telefonlar <see cref="TestPhone"/>'dan,
 /// vergi no <see cref="TestVkn"/>'den.</para>
 /// </summary>
@@ -255,11 +254,13 @@ public sealed class IntakeFormCompanyInvoiceBusyRelationalTests : IAsyncLifetime
         HttpClient client, string slug, Guid licenseId, string handle, List<KeyValuePair<string, string>> fields)
     {
         HttpResponseMessage resp;
-        await using (await LockHolder.KeyAsync(
-                         _cs, licenseId, Instagram, WpfCustomerProjection.IdentityKeyOf(handle), SalesCommandLock.ExclusiveMode))
+        await using (await LockHolder.HoldAsync(_cs, SalesCommandLock.UsernameKeyResource(
+                         licenseId, Instagram, WpfCustomerProjection.IdentityKeyOf(handle)),
+                         SalesCommandLock.ExclusiveMode))
         {
             var post = client.PostAsync(SubmitPath(slug), new FormUrlEncodedContent(fields));
-            (await WaitsOnLockAsync(post)).Should().BeTrue("alınış yazımın anahtar kilidinde bekler");
+            (await AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, post, WaitLimit))
+                .Should().BeTrue("alınış yazımın anahtar kilidinde bekler");
             resp = await post.WaitAsync(WaitLimit);
         }
 
@@ -282,27 +283,6 @@ public sealed class IntakeFormCompanyInvoiceBusyRelationalTests : IAsyncLifetime
             .ToListAsync();
     }
 
-    /// <summary>
-    /// İsteğin bir uygulama kilidinde beklediğini SQL Server'dan okur (<see cref="AppLockWaiterProbe"/>); istek beklemeden
-    /// biterse false. Sabit süre varsayılmaz.
-    /// </summary>
-    private async Task<bool> WaitsOnLockAsync(Task request)
-    {
-        using var stop = new CancellationTokenSource();
-        var probe = AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, stop.Token);
-        if (await Task.WhenAny(probe, request) == probe) return await probe;
-        stop.Cancel();
-        try
-        {
-            await probe;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
-        {
-            // Yoklama durduruldu; sonuç zaten belli.
-        }
-        return false;
-    }
-
     private static IHtmlInputElement Input(IDocument doc, string id)
     {
         var input = doc.GetElementById(id) as IHtmlInputElement;
@@ -322,46 +302,5 @@ public sealed class IntakeFormCompanyInvoiceBusyRelationalTests : IAsyncLifetime
         var area = doc.GetElementById(id) as IHtmlTextAreaElement;
         area.Should().NotBeNull($"#{id} sayfada olmalı");
         return area!;
-    }
-
-    /// <summary>
-    /// Testin kendi işleminde tuttuğu yazımın anahtar kilidi (sürmekte olan bir düzeltme gibi), üretimdeki yardımcıyla. Çıkış
-    /// işlemi geri alır, kilit bırakılır.
-    /// </summary>
-    private sealed class LockHolder : IAsyncDisposable
-    {
-        private readonly LicenseDbContext _db;
-        private readonly IDbContextTransaction _transaction;
-
-        private LockHolder(LicenseDbContext db, IDbContextTransaction transaction)
-        {
-            _db = db;
-            _transaction = transaction;
-        }
-
-        public static async Task<LockHolder> KeyAsync(
-            string connectionString, Guid licenseId, string platform, string identityKey, string mode)
-        {
-            var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connectionString).Options);
-            var holder = new LockHolder(db, await db.Database.BeginTransactionAsync());
-            try
-            {
-                await SalesCommandLock.AcquireAsync(db, SalesCommandLock.UsernameKeyResource(licenseId, platform, identityKey),
-                    SalesCommandLock.DefaultTimeout, CancellationToken.None, mode);
-                return holder;
-            }
-            catch
-            {
-                await holder.DisposeAsync();
-                throw;
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await _transaction.RollbackAsync();
-            await _transaction.DisposeAsync();
-            await _db.DisposeAsync();
-        }
     }
 }

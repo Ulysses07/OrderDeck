@@ -12,8 +12,10 @@ namespace OrderDeck.LicenseServer.Tests.TestHelpers;
 /// </summary>
 public sealed class CompanyInvoiceFactory : ApiFactory
 {
-    /// <summary>"Fatura türü" bölümünün işaretlemesi (virgülle üç parça). Bölümün çizilmediğini iddia eden testler bunu
-    /// kullanır; anahtar açık sayfada her parçanın eşleştiği de aynı sabitle iddia edilir
+    /// <summary>"Fatura türü" bölümünün işaretlemesi (virgülle üç parça). Bölümün çizilmediğini iddia eden iki test bunu
+    /// kullanır: <c>IntakeFormOptionsTests.Okunamayan_deger_kapali_sayilir_form_acilir_acilista_tek_uyari</c> yalnız bu
+    /// seçiciyle, <c>IntakeFormCompanyInvoicePageTests.Anahtar_kapaliyken_bolum_cizilmez_TC_alani_bugunku_gibi</c> bu seçici
+    /// ve bölümün öbür kaplarıyla. Anahtar açık sayfada her parçanın eşleştiği de aynı sabitle iddia edilir
     /// (<c>IntakeFormCompanyInvoicePageTests.Bolum_birebir_metin_ve_sinirla_cizilir</c>): bir parça bayatlarsa (sınıf,
     /// ad ya da kimlik değişirse) olumsuz iddia sessizce boşta kalmaz, olumlu iddia düşer.</summary>
     public const string SectionSelector = "fieldset.seg, [name='Input.InvoiceKind'], #companyPart";
