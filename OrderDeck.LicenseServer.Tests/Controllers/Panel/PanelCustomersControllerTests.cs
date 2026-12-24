@@ -24,8 +24,8 @@ public class PanelCustomersControllerTests : IClassFixture<ApiFactory>
         int OrderCount,
         decimal TotalRevenue,
         int ActiveShipmentCount,
-        DateTimeOffset FirstOrderAt,
-        DateTimeOffset LastOrderAt,
+        DateTimeOffset? FirstOrderAt,
+        DateTimeOffset? LastOrderAt,
         List<RecentOrderDto> RecentOrders,
         List<ShipmentDto> ActiveShipments);
 
@@ -155,6 +155,10 @@ public class PanelCustomersControllerTests : IClassFixture<ApiFactory>
 
         // RecentOrders 5 satır içermeli (tüm satırlar — iptal/kargo dahil).
         body.RecentOrders.Should().HaveCount(5);
+
+        // Siparişli müşteride iki tarih de dolu: ilki en eski, sonuncusu en yeni satır (iptal/kargo dahil).
+        body.FirstOrderAt.Should().NotBeNull();
+        body.LastOrderAt.Should().BeAfter(body.FirstOrderAt!.Value);
     }
 
     [Fact]
@@ -973,6 +977,26 @@ public class PanelCustomersControllerTests : IClassFixture<ApiFactory>
         root.GetProperty("displayName").GetString().Should().Be("Yeni Musteri");
         root.GetProperty("wpfCustomerProjectionId").GetString().Should().Be(pid.ToString());
         root.GetProperty("recentOrders").GetArrayLength().Should().Be(0);
+    }
+
+    /// <summary>
+    /// Siparişsiz kayıtlı müşterinin sipariş tarihi yoktur: ilk ve son sipariş null döner. Eskiden ikisi de
+    /// projeksiyonun <c>UpdatedAt</c>'iydi (kaydın yazıldığı an, sipariş değil) ve panel hiç sipariş vermemiş
+    /// müşteriye "İlk sipariş: 10 dk önce" yazıyordu.
+    /// </summary>
+    [Fact]
+    public async Task Get_siparissiz_musteride_siparis_tarihleri_null()
+    {
+        var (client, licenseId) = await SeedListAsync();
+        var pid = Guid.NewGuid();
+        await SeedProjectionAsync(licenseId, pid, fullName: null, $"@kayit{Guid.NewGuid():N}"[..16], "instagram");
+
+        var resp = await client.GetAsync($"/api/panel/customers/{pid:N}");
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = System.Text.Json.JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("firstOrderAt").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null);
+        doc.RootElement.GetProperty("lastOrderAt").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null);
     }
 
     /// <summary>Detay uçu da (liste gibi) FullName boşsa DisplayName'e düşmeli — R3-02 yedeği kalkınca.</summary>
