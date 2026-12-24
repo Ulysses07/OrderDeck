@@ -1,6 +1,5 @@
 using System.Net;
 using FluentAssertions;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -73,8 +72,8 @@ public sealed class UsernameFixPurgeRaceRelationalTests : IAsyncLifetime
     /// Silme kilidi tutarken düzeltme gelir: silme R'yi okudu, kaydından hemen önce (kanca) T → R düzeltmesi gönderilir.
     /// Düzeltme silmenin karar kilidinde bekler; silme R'yi (telefonu ve adı boş okunan sohbet satırı) siler ve commit eder.
     /// Düzeltme kilit altında R'yi silinmiş ve sürümü değişmiş okur: 409 <c>stale</c>, hiçbir şey yazılmaz. Kilit olmasaydı
-    /// düzeltme silmenin okumasından sonra commit eder, T'nin telefonu ve adı silinmiş R'de, T'den taşınan IBAN bağı R'de
-    /// kalırdı (silme okuduğu kümeyi siler).
+    /// düzeltme silmenin okumasından sonra commit eder, T'den taşınan IBAN bağı R'de kalırdı (silme okuduğu kümeyi siler;
+    /// alanları W8A madde 1 a boşaltır).
     /// </summary>
     [Fact]
     public async Task Silme_kilidi_tutarken_gelen_duzeltme_bekler_silinen_R_ye_yazmaz()
@@ -112,8 +111,8 @@ public sealed class UsernameFixPurgeRaceRelationalTests : IAsyncLifetime
     /// Düzeltme kilidi tutarken silme gelir: düzeltmenin ilk kaydından (R) hemen önce (kanca) R'ye bağlı Shopper'ın silmesi
     /// başlar ve düzeltmenin karar kilidinde bekler. Düzeltme R'ye T'nin telefonunu ve adını yazar, T'nin IBAN bağını R'ye
     /// taşır, commit eder (200). Silme kilidi alınca kapsamını yeniden okur: R'nin düzeltmeden gelen alanları ve taşınan bağ
-    /// da silinir. Kilit olmasaydı silme beklemez, R'yi düzeltmeden önce siler ve düzeltmenin ilk kaydı R'nin silinmiş
-    /// jetonunda düşerdi (409).
+    /// da silinir. Kilit olmasaydı silme R'nin satır kilidinde (düzeltmenin HOLDLOCK okuması) bekler, düzeltmeden sonra
+    /// kaydeder; T'den taşınan bağ okuduğu kümede olmadığı için R'de kalırdı.
     /// </summary>
     [Fact]
     public async Task Duzeltme_karar_kilidini_tutarken_silme_bekler_duzeltmenin_yazdiklarini_da_siler()
@@ -194,22 +193,7 @@ public sealed class UsernameFixPurgeRaceRelationalTests : IAsyncLifetime
 
     /// <summary>İstek bitmeden bu veritabanında bekleyen bir uygulama kilidi isteği görüldü mü; istek bekleyen görülmeden
     /// biterse false.</summary>
-    private async Task<bool> WaitsOnLockAsync(Task request)
-    {
-        using var stop = new CancellationTokenSource();
-        var probe = AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, stop.Token);
-        if (await Task.WhenAny(probe, request) == probe) return await probe;
-        stop.Cancel();
-        try
-        {
-            await probe;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
-        {
-            // Yoklama durduruldu; sonuç zaten belli.
-        }
-        return false;
-    }
+    private Task<bool> WaitsOnLockAsync(Task request) => AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, request, WaitLimit);
 
     private LicenseDbContext NewDb(IInterceptor? interceptor)
     {

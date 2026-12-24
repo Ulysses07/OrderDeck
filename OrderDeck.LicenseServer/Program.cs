@@ -203,8 +203,8 @@ public class Program
         // Yanlış yazılmış adı düzelt (spec 2026-12-22 §17): kapatma anahtarı (CustomerUsernameFix__Enabled, varsayılan
         // false) yalnız aday arama, önizleme ve uygulamayı açar; okuyanlar her istekte IOptionsMonitor ile okur. Takma ad
         // okuyucusu anahtardan bağımsızdır (§9). Aynı bölümün iki kilit bütçesi açılışta doğrulanır (0 < bütçe <= 30 sn):
-        // çıplak sayı gün demektir ("2" = 2 gün, bekleyen istek bağlantıyı günlerce tutardı), 0 ya da eksi her isteğe anında
-        // busy verirdi; sunucu açılmaz, deploy geri alınır. Anahtarın okunuşu değişmez.
+        // çıplak sayı gün demektir ("2" = 2 gün, bekleyen istek bağlantıyı günlerce tutardı), 0 ya da eksi bütçe, kilit
+        // tutuluyken beklemeden busy verirdi; sunucu açılmaz, deploy geri alınır. Anahtarın okunuşu değişmez.
         builder.Services.AddOptions<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions>()
             .Bind(builder.Configuration.GetSection(
                 OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions.Section))

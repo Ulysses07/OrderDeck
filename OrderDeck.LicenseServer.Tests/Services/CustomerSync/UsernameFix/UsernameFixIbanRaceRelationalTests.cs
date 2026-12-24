@@ -98,6 +98,7 @@ public sealed class UsernameFixIbanRaceRelationalTests : IAsyncLifetime
         JsonDocument.Parse(raw).RootElement.GetProperty("title").GetString()
             .Should().Be("stale", "R'ye arada öğretilen bağ: bilgi değişti (spec §16)");
         (await kit.ReloadAsync(wrong)).MergedIntoId.Should().BeNull("işlem geri alındı");
+        (await kit.ReloadAsync(real)).Phone.Should().BeNull("R'nin ilk kaydı da geri alındı");
         (await BondOwnersAsync(hash)).Should().BeEquivalentTo(new[] { wrong.Id, real.Id },
             "T'nin bağı yerinde, öğretilen bağ R'de; düzeltme hiçbir şey yazmadı");
         var traces = await kit.Sales.ReadDbAsync(async db => new

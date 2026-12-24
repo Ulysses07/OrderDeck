@@ -753,6 +753,12 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
         var s = await SeedAsync();
         var columns = ScrubbedColumns();
         columns.Keys.Should().Contain(nameof(WpfCustomerProjection.Phone), "ön koşul: telefon boşaltılan alanlardandır");
+        await using (var before = NewDb(interceptor: null))
+        {
+            var seeded = await before.WpfCustomerProjections.AsNoTracking().SingleAsync(c => c.Id == s.WpfCustomerId);
+            columns.Keys.ToDictionary(c => c, c => typeof(WpfCustomerProjection).GetProperty(c)!.GetValue(seeded))
+                .Should().BeEquivalentTo(columns, "okunan değer boş olmalı, yoksa test zorunlu yazımı sınamaz");
+        }
         var hook = new RaceSaveHook();
         var written = false;
         hook.Once(async () =>

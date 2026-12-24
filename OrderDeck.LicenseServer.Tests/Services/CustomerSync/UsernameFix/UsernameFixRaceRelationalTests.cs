@@ -3,7 +3,6 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
@@ -424,9 +423,12 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
     ///   <item><b>Kanıtlayan</b>: R'nin telefonu önce başka bir numaraya çevrilmişti, itiş bağın telefonunu geri yazar: bağ
     ///   R'ye geçer.</item>
     /// </list>
-    /// Kilitsiz süpürme itişin commit edilmemiş telefonunu görmez, bayat telefona göre karar verir: ilk durumda bağ R'de kalır,
-    /// ikincide beklemeye düşerdi. İtiş normal satırın bağlarını telefon değişince yeniden kanıtlamaz (yalnız geçici satırınkileri);
-    /// süpürmenin kararı bu yüzden R'nin onu yazdığı andaki commit edilmiş telefonuna dayanmalıdır.
+    /// Kilitsiz süpürme itişin commit edilmemiş telefonunu görmez, bayat telefona göre karar verir: kanıtlamayan durumda bağ R'de
+    /// kalır; kanıtlayan durumda bağ beklemeye düşer, ama aynı itişin commit'ten sonraki takma ad yedeği onu R'ye bağlar, son yer
+    /// değişmez. O satırda kilidi bağın yeri değil, süpürmenin beklemesi (sweepWaited) ve itişin yanıtındaki geriye dönük eşleşme
+    /// sayısı (<c>retroactiveMatches</c>) gösterir: kilitliyken itiş bağı bağlanabilir bulmaz (0), kilitsiz kendisi bağlar (1).
+    /// İtiş normal satırın bağlarını telefon değişince yeniden kanıtlamaz (yalnız geçici satırınkileri); süpürmenin kararı bu
+    /// yüzden R'nin onu yazdığı andaki commit edilmiş telefonuna dayanmalıdır.
     /// </summary>
     [Theory]
     [InlineData(PushUnproves)]
@@ -458,16 +460,19 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
             sweepWaited = await WaitsOnLockAsync(sweep);
         });
 
-        await PushOkAsync(await PushCustomerAsync(item));
+        var retroactive = (await OkAsync(await PushCustomerAsync(item))).GetProperty("retroactiveMatches").GetInt32();
 
         sweep.Should().NotBeNull("kanca süpürmeyi itişin R'yi yazan kaydından önce başlattı");
         await sweep!.WaitAsync(WaitLimit);
-        // Üçü tek iddiada: kırmızı koşu süpürmenin beklemesini, commit edilen telefonu ve bağın yerini birlikte gösterir.
+        // Dördü tek iddiada: kırmızı koşu süpürmenin beklemesini, commit edilen telefonu, bağın yerini ve itişin geriye dönük
+        // eşleşmesini birlikte gösterir.
         var committedPhone = (await kit.ReloadAsync(real)).Phone;
         var placed = (await kit.LinkTargetsAsync(link))[link];
-        (sweepWaited, committedPhone, placed).Should().Be((true, pushedPhone, proves ? real.Id : (Guid?)null),
-            "süpürme asıl kaydın müşteri kilidinde itişin commit'ini bekledi, itişin telefonu commit edildi ve bağ R'nin "
-            + "commit edilmiş telefonuna göre yerleşti: kanıtlıyorsa R'de, kanıtlamıyorsa beklemede");
+        (sweepWaited, committedPhone, placed, retroactive).Should().Be(
+            (true, pushedPhone, proves ? real.Id : (Guid?)null, 0),
+            "süpürme asıl kaydın müşteri kilidinde itişin commit'ini bekledi, itişin telefonu commit edildi, bağ R'nin "
+            + "commit edilmiş telefonuna göre yerleşti (kanıtlıyorsa R'de, kanıtlamıyorsa beklemede) ve itiş bağı kendisi "
+            + "bağlamadı (geriye dönük eşleşme yok)");
     }
 
     // ── Kilit almayan push yolları ve kişi kapsamlı komutlar (S6) ──────────────
@@ -904,8 +909,8 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
     /// düşerdi, geniş bütçeyle yol bekler ve başarır.
     /// <list type="bullet">
     ///   <item><b>Düzeltme</b>, T'nin müşteri kilidinde (bir itiş paylaşımlı tutuyor): 200, T kopya.</item>
-    ///   <item><b>Düzeltme</b>, üçüncü kilidinde, T'nin yazımının anahtar kilidinde (bir form alınışı paylaşımlı tutuyor; müşteri
-    ///   ve kargo kilitleri alınmıştır): 200, T kopya.</item>
+    ///   <item><b>Düzeltme</b>, son kilidinde, T'nin yazımının anahtar kilidinde (bir form alınışı paylaşımlı tutuyor; önceki
+    ///   kilitleri alınmıştır): 200, T kopya.</item>
     ///   <item><b>Kaldır</b>, takma adın yazımının anahtar kilidinde (bir form alınışı paylaşımlı tutuyor): 204.</item>
     ///   <item><b>begin</b> ve <b>geri doldurma</b>, T'nin müşteri kilidinde (bir düzeltme özel tutuyor): 200, kayıt yazılır.</item>
     ///   <item><b>Süpürme</b>, asıl kaydın müşteri kilidinde (bir itiş paylaşımlı tutuyor): geç siparişi taşır.</item>
@@ -1095,22 +1100,7 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
     /// İsteğin bir uygulama kilidinde beklediğini SQL Server'dan okur (<see cref="AppLockWaiterProbe"/>); istek beklemeden
     /// biterse false. Sabit süre varsayılmaz.
     /// </summary>
-    private async Task<bool> WaitsOnLockAsync(Task request)
-    {
-        using var stop = new CancellationTokenSource();
-        var probe = AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, stop.Token);
-        if (await Task.WhenAny(probe, request) == probe) return await probe;
-        stop.Cancel();
-        try
-        {
-            await probe;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
-        {
-            // Yoklama durduruldu; sonuç zaten belli.
-        }
-        return false;
-    }
+    private Task<bool> WaitsOnLockAsync(Task request) => AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, request, WaitLimit);
 
     /// <summary>Lisansı Mod Off'a geçirir (yalnız kip alanları): masaüstünün push'u siparişin ve dosyanın birimlerini yazar.</summary>
     private Task ModeOffAsync() =>

@@ -14,7 +14,7 @@ public sealed class CustomerUsernameFixOptions
 {
     public const string Section = "CustomerUsernameFix";
 
-    /// <summary>Kilit bütçelerinin üst sınırı (dahil): bekleyen istek bağlantıyı ve HTTP isteğini bundan uzun tutmaz.</summary>
+    /// <summary>Kilit bütçelerinin üst sınırı (dahil): her kilit alımı en çok bu kadar bekler.</summary>
     public static readonly TimeSpan MaxLockTimeout = TimeSpan.FromSeconds(30);
 
     /// <summary>Varsayılan kapalı. Yalnız panelin aday arama, önizleme ve uygulama uçlarını açar; kapalıyken onlar 404

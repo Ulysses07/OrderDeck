@@ -2,12 +2,12 @@ using System.Net;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.TestHost;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Audit;
+using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
@@ -22,7 +22,7 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// <summary>
 /// Yazım düzeltmenin uygulaması gerçek SQL Server'da (spec 2026-12-22 §10, §12, §13, §18; plan Görev 7 dilim A, B ve C):
 /// rowversion sırası (R önce, T sonra), taşınan siparişlerin ve dosyaların satış akışına R'nin Id'siyle yeniden girmesi, sürüm
-/// belirteci, önizlemeden sonra değişen R ve üye telefonu, kilit altında değişen kilit kümesi, müşteri, kargo ve takma ad
+/// belirteci, önizlemeden sonra değişen R ve üye telefonu, kilit altında değişen kilit kümesi, karar, müşteri, kargo ve takma ad
 /// anahtarı kilitlerinin zaman aşımı (409 <c>busy</c>), düzeltmenin kilidinde bekleyen <c>begin</c> ile geri doldurmanın zaman
 /// aşımı (409 <c>in-progress-elsewhere</c>), kilitli yeniden okumanın işlem şartı, kanıtı düşen bağın arada gelen dekontu, ikinci
 /// kaydı düşen düzeltmenin hiçbir iz bırakmaması. Kilit bütçeleri üretimdekidir; zaman aşımının süresi SQL Server'ın saatiyle
@@ -253,6 +253,39 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
             Records = await db.CustomerUsernameFixRecords.CountAsync(r => r.LicenseId == kit.LicenseId),
         });
         traces.Should().BeEquivalentTo(new { Aliases = 0, Records = 0 }, "stale hiçbir iz bırakmaz");
+    }
+
+    /// <summary>
+    /// Lisansın banka karar kilidi (bütün dal düzeltmesi W8A madde 1): bir KVKK silmesi gibi test o kaynağı özel tutarken
+    /// düzeltmenin paylaşımlı isteği, işleminin ilk kilidi, orada bekler (SQL Server'dan okunur); üretim bütçesi (2 sn) dolunca
+    /// öbür kilitlerin zaman aşımı gibi 409 <c>busy</c>, 500 değil. Hiçbir şey yazılmaz: T kopya olmaz, takma ad ve kayıt yok.
+    /// Süre iki uçta SQL Server'ın saatiyle ölçülür (<see cref="TimedBusy"/>): bütçeden kısa değil, kilidin 5 sn'lik
+    /// varsayılanından kısa. Kilit bırakılınca aynı istek 200 alır.
+    /// </summary>
+    [Fact]
+    public async Task Karar_kilidi_dolunca_busy()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var body = await kit.FixBodyAsync(wrong, real);
+
+        HttpResponseMessage resp;
+        await using (await LockHolder.HoldAsync(
+                         _cs, BankDecisionAppLock.Resource(kit.LicenseId), SalesCommandLock.ExclusiveMode))
+            resp = await TimedBusy.SendAsync(_cs, () => kit.PostFixAsync(wrong.Id, body),
+                UsernameFixService.CustomerLockTimeout, "düzeltme lisansın karar kilidinde bekler");
+
+        await ExpectConflictAsync(resp, "busy");
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().BeNull("busy hiçbir şey yazmaz");
+        var traces = await kit.Sales.ReadDbAsync(async db => new
+        {
+            Aliases = await db.CustomerUsernameAliases.CountAsync(a => a.LicenseId == kit.LicenseId),
+            Records = await db.CustomerUsernameFixRecords.CountAsync(r => r.LicenseId == kit.LicenseId),
+        });
+        traces.Should().BeEquivalentTo(new { Aliases = 0, Records = 0 }, "busy hiçbir iz bırakmaz");
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
     }
 
     /// <summary>
@@ -548,8 +581,9 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
 
     /// <summary>
     /// Kalıcı kaydın anı (<c>At</c>) ile takma adın <c>CreatedAt</c>'i eşittir ve ikinci kayıttan hemen önce alınır (spec
-    /// §9 #8, §13): KVKK 3b silmesi <c>At</c>'i "anahtar o ana dek yalnız T'deydi" sınırı sayar (<c>CreatedAt &lt; At</c>).
-    /// Düzeltmenin başındaki an alınsaydı, eşleştiricinin düzeltme koşarken T'nin anahtarıyla yazdığı satır sınırın dışında
+    /// §9 #8, §13): KVKK 3b silmesi <c>At</c>'i "anahtar o ana dek yalnız T'deydi" sınırı sayar (<c>CreatedAt &lt; At</c>;
+    /// yalnız anahtar lisansta silme kümesi dışında da taşınıyorsa, HeldElsewhere; W8A madde 4). Düzeltmenin başındaki an
+    /// alınsaydı, eşleştiricinin düzeltme koşarken T'nin anahtarıyla yazdığı satır sınırın dışında
     /// kalırdı; sınırı geç almak güvenli yöndür (commit'ten önce o anahtarda başka asıl kayıt doğamaz). Kanca K1: R'yi yazan ilk
     /// kayıttan hemen önce saat okunur ve okuma kancası kurulur; kancanın tuttuğu, ilk kayıttan sonraki ilk gönderim okuması
     /// düzeltmenin gönderim taramasıdır (<see cref="UsernameFixForms.MatchingAsync"/>), saat o komuttan hemen önce yeniden
@@ -757,22 +791,7 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
     /// İsteğin bir uygulama kilidinde beklediğini SQL Server'dan okur (<see cref="AppLockWaiterProbe"/>); istek beklemeden
     /// biterse false. Sabit süre varsayılmaz.
     /// </summary>
-    private async Task<bool> WaitsOnLockAsync(Task request)
-    {
-        using var stop = new CancellationTokenSource();
-        var probe = AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, stop.Token);
-        if (await Task.WhenAny(probe, request) == probe) return await probe;
-        stop.Cancel();
-        try
-        {
-            await probe;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
-        {
-            // Yoklama durduruldu; sonuç zaten belli.
-        }
-        return false;
-    }
+    private Task<bool> WaitsOnLockAsync(Task request) => AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, request, WaitLimit);
 
     /// <summary>Satış akışının bir sayfası (uçtaki sahiplik denetimi dışında aynı okuma).</summary>
     private async Task<SalesChangesPage> FeedAsync(long afterSeq)
