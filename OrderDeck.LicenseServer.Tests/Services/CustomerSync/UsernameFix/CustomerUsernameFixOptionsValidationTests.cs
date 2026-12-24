@@ -12,8 +12,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// Yazım düzeltmesinin iki kilit bütçesi açılışta doğrulanır (bütün dal düzeltmesi W8A madde 9, w7b W7E K4):
 /// <c>0 &lt; LockTimeout &lt;= 30 sn</c> ve <c>0 &lt; PaymentRequestLockTimeout &lt;= 30 sn</c>. Bağlayıcı <see cref="TimeSpan"/>'ı
 /// "hh:mm:ss" okur; çıplak sayı gün demektir ("2" = 2 gün): bekleyen istek, kilit tutucusu takılırsa bağlantıyı ve HTTP isteğini
-/// günlerce tutardı (komut süresi bütçeye göre uzar). 0 ya da eksi bütçe her isteğe anında <c>busy</c> verirdi. Geçersiz değerle
-/// sunucu açılmaz; varsayılanlar ve sınırdaki geçerli değer geçer, kapatma anahtarı yine okunur.
+/// günlerce tutardı (komut süresi bütçeye göre uzar). 0 ya da eksi bütçe, kilit tutuluyken beklemeden <c>busy</c> verirdi.
+/// Geçersiz değerle sunucu açılmaz; varsayılanlar ve sınırdaki geçerli değer geçer, kapatma anahtarı yine okunur.
 /// </summary>
 public sealed class CustomerUsernameFixOptionsValidationTests
 {

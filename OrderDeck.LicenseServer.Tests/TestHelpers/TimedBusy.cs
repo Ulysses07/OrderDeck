@@ -26,10 +26,14 @@ public static class TimedBusy
     public static async Task<HttpResponseMessage> SendAsync(
         string connectionString, Func<Task<HttpResponseMessage>> send, TimeSpan budget, string waitsBecause)
     {
+        budget.Should().BeLessThan(SalesCommandLock.DefaultTimeout - TimeSpan.FromMilliseconds(500),
+            "TimedBusy yalnız kısa bütçeyi ölçer");
         var start = await SqlServerClock.NowAsync(connectionString);
         var request = send();
-        (await AppLockWaiterProbe.WaitsWhileRunningAsync(connectionString, request, WaitLimit))
-            .Should().BeTrue(waitsBecause);
+        var waited = await AppLockWaiterProbe.WaitsWhileRunningAsync(connectionString, request, WaitLimit);
+        // Bekleyen görülmeden düşen istek: asıl istisna yüzeye çıkar, "kilitte bekler" iddiasında kaybolmaz.
+        if (request.IsFaulted) await request;
+        waited.Should().BeTrue(waitsBecause);
         var seen = await SqlServerClock.NowAsync(connectionString);
         var resp = await request.WaitAsync(WaitLimit);
         var end = await SqlServerClock.NowAsync(connectionString);

@@ -163,6 +163,9 @@ public sealed class PaymentRequestRecordRelationalTests : IAsyncLifetime
         var small = await CountedPrePassAsync(2, grouped);
         var large = await CountedPrePassAsync(8, grouped);
 
+        small.Should().Be(grouped ? 4 : 3,
+            "ön geçiş üyelerin asıl kayıtlarını bir (CanonicalMembers), sahiplerin gruplarını iki (OwnerGroups: çözüm ve grup "
+            + "okuması), sunucu grubunu yalnız gruplu kolda bir sorguyla okur; sayaç ön geçişi görür");
         large.Should().Be(small, "ön geçişin projeksiyon okumaları partideki sahip sayısıyla büyümez");
     }
 

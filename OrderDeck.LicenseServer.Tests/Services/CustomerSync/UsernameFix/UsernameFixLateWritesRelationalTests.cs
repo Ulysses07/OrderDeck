@@ -3,11 +3,8 @@ using System.Net.Http.Json;
 using FluentAssertions;
 using Hangfire;
 using Hangfire.Storage.Monitoring;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
-using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.CustomerSync;
@@ -358,7 +355,7 @@ public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
         Exception? thrown;
         TimeSpan total, afterSeen;
         var waited = false;
-        await using (await HeldLock.AcquireAsync(_cs, held == "musteri"
+        await using (await LockHolder.HoldAsync(_cs, held == "musteri"
                          ? SalesCommandLock.CustomerResource(kit.LicenseId, real.Id)
                          : BankDecisionAppLock.Resource(kit.LicenseId),
                          held == "musteri" ? SalesCommandLock.SharedMode : SalesCommandLock.ExclusiveMode))
@@ -389,55 +386,7 @@ public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
 
     /// <summary>İstek bitmeden bu veritabanında bekleyen bir uygulama kilidi isteği görüldü mü; istek bekleyen görülmeden
     /// biterse false.</summary>
-    private async Task<bool> WaitsOnLockAsync(Task request)
-    {
-        using var stop = new CancellationTokenSource();
-        var probe = AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, stop.Token);
-        if (await Task.WhenAny(probe, request) == probe) return await probe;
-        stop.Cancel();
-        try
-        {
-            await probe;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
-        {
-            // Yoklama durduruldu; sonuç zaten belli.
-        }
-        return false;
-    }
-
-    /// <summary>Testin kendi işleminde tuttuğu uygulama kilidi (üretimdeki yardımcıyla); çıkış işlemi geri alır, kilit
-    /// bırakılır.</summary>
-    private sealed class HeldLock : IAsyncDisposable
-    {
-        private readonly LicenseDbContext _db;
-        private readonly IDbContextTransaction _transaction;
-
-        private HeldLock(LicenseDbContext db, IDbContextTransaction transaction) => (_db, _transaction) = (db, transaction);
-
-        public static async Task<HeldLock> AcquireAsync(string connectionString, string resource, string mode)
-        {
-            var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connectionString).Options);
-            var held = new HeldLock(db, await db.Database.BeginTransactionAsync());
-            try
-            {
-                await SalesCommandLock.AcquireAsync(db, resource, SalesCommandLock.DefaultTimeout, CancellationToken.None, mode);
-                return held;
-            }
-            catch
-            {
-                await held.DisposeAsync();
-                throw;
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await _transaction.RollbackAsync();
-            await _transaction.DisposeAsync();
-            await _db.DisposeAsync();
-        }
-    }
+    private Task<bool> WaitsOnLockAsync(Task request) => AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, request, WaitLimit);
 
     /// <summary>Panelin Bakiye Ekle'si (<c>manual-adjustment</c>, artı tutar), kiracının istemcisiyle; açıklama üretilir.</summary>
     private Task<HttpResponseMessage> AdjustAsync(WpfCustomerProjection row, decimal amount) =>

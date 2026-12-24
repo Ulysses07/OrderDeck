@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
 using FluentAssertions;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -240,20 +239,5 @@ public sealed class WpfCustomersAliasPushRelationalTests : IAsyncLifetime
 
     /// <summary>İtişin bir uygulama kilidinde beklediğini SQL Server'dan okur (<see cref="AppLockWaiterProbe"/>). İtiş
     /// beklemeden biterse hemen false; sabit süre varsayılmaz.</summary>
-    private async Task<bool> WaitsOnLockAsync(Task push)
-    {
-        using var stop = new CancellationTokenSource();
-        var probe = AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, stop.Token);
-        if (await Task.WhenAny(probe, push) == probe) return await probe;
-        stop.Cancel();
-        try
-        {
-            await probe;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
-        {
-            // Yoklama durduruldu; sonuç zaten belli.
-        }
-        return false;
-    }
+    private Task<bool> WaitsOnLockAsync(Task push) => AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, push, WaitLimit);
 }

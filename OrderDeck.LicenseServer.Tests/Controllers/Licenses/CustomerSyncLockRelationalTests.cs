@@ -480,31 +480,13 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
 
     /// <summary>İtişin bir uygulama kilidinde beklediğini SQL Server'dan okur. İtiş beklemeden biterse (kilit almadı ya da
     /// beklemedi) hemen false; sabit süre varsayılmaz.</summary>
-    private Task<bool> WaitsOnLockAsync(Task push) =>
-        WaitsWhileRunningAsync(push, ct => AppLockWaiterProbe.WaitForWaiterAsync(_cs, WaitLimit, ct));
+    private Task<bool> WaitsOnLockAsync(Task push) => AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, push, WaitLimit);
 
     /// <summary><see cref="WaitsOnLockAsync"/> gibi, ama yalnız <paramref name="holder"/>'ın tuttuğu bir kaynaktaki bekleme sayılır:
     /// bekleyen istek tutucunun verilmiş kilidiyle aynı kaynaktadır (<c>sys.dm_tran_locks.resource_description</c>; uygulama
     /// kilidinde adın başı ve tam adın özeti). Başka bir kaynaktaki bekleme sayılmaz.</summary>
     private Task<bool> WaitsOnHeldLockAsync(Task push, LockHolder holder) =>
-        WaitsWhileRunningAsync(push, ct => WaitForWaiterOnAsync(holder.Session, ct));
-
-    private static async Task<bool> WaitsWhileRunningAsync(Task push, Func<CancellationToken, Task<bool>> waitForWaiter)
-    {
-        using var stop = new CancellationTokenSource();
-        var probe = waitForWaiter(stop.Token);
-        if (await Task.WhenAny(probe, push) == probe) return await probe;
-        stop.Cancel();
-        try
-        {
-            await probe;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
-        {
-            // Yoklama durduruldu; sonuç zaten belli.
-        }
-        return false;
-    }
+        AppLockWaiterProbe.WaitsWhileRunningAsync(push, ct => WaitForWaiterOnAsync(holder.Session, ct));
 
     /// <summary>Bu veritabanında, <paramref name="holderSession"/> oturumunun tuttuğu bir uygulama kilidinde bekleyen istek
     /// görülene ya da <see cref="WaitLimit"/> dolana kadar yoklar (<see cref="AppLockWaiterProbe"/> deseni).</summary>

@@ -13,7 +13,9 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// görünmeyen uçuştaki karar (sıfırlama onun işlemi bitene dek bekler, sonra denetim kararı görür).
 /// <para>Yazım düzeltmesi ve geç yazım süpürmesi karar yazmaz ama aynı kaynağı paylaşımlı, işlemlerinin ilk kilidi olarak
 /// (müşteri kilidinden önce) alır: KVKK silmesinin özel kilidiyle serileşirler (bütün dal düzeltmesi W8A madde 1; sıra
-/// <see cref="SalesCommandLock.CustomerResource"/>'ta). Zaman aşımları kendi bütçeleriyle <see cref="SalesCommandRejection"/>'dır.</para>
+/// <see cref="SalesCommandLock.CustomerResource"/>'ta). Zaman aşımları kendi bütçeleriyle <see cref="SalesCommandRejection"/>'dır.
+/// Kabul edilen bedel: silme özel kilitte kuyruktayken düzeltmenin ya da süpürmenin paylaşımlı tutma süresi boyunca o lisansın
+/// banka karar yazarları da bekler (<c>sp_getapplock</c> istekleri sırayla verir); seyrek ve bütçeli olduğu için kabul.</para>
 /// <para>Seçilmeyenler: <c>ObifinConnections</c> satırını kilitlemek (çekim her turda yazar), <c>UPDLOCK, HOLDLOCK</c> aralığı
 /// (<c>Payments (LicenseId, Source)</c> indeksi yok) ve yalnız <c>READCOMMITTEDLOCK</c> (okumadan sonra doğan satırı görmez).</para>
 /// <para>Zaman aşımı, iptal ya da kilitlenme kurbanı <see cref="BankDecisionBusyException"/>'dır (içinde

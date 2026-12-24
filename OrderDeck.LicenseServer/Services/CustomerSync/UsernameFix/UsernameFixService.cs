@@ -69,9 +69,10 @@ public enum UsernameAliasRemoval
 ///   <item>Özne kilitsiz okunur (bilinmeyen satır 404, farklı lisans 409 <c>different-license</c>; ancak ondan sonra T başka
 ///   bir hedefe kopyaysa 409 <c>already-merged-elsewhere</c>). İşlem açılır; önce lisansın banka karar kilidi
 ///   (<see cref="BankDecisionAppLock.Resource"/>) paylaşımlı kipte, sonra kilit kümesi (<see cref="LockSetOf"/>) müşteri
-///   kilidinde özel kipte, tek bütçeyle (<see cref="CustomerLockTimeout"/>; karar kilidi de bu bütçeyle), sonra T ve R kargo
-///   kilidinde, en son T'nin yazımının anahtar kilidinde (<see cref="SalesCommandLock.UsernameKeyResource"/>, özel kipte, aynı
-///   bütçe) alınır. Karar kilidi KVKK silmesiyle (<c>ShopperPurgeService</c>, aynı kaynağı özel tutar) serileşir: düzeltme
+///   kilidinde özel kipte, tek bütçeyle (<see cref="CustomerLockTimeout"/>; karar kilidi de aynı uzunlukta ayrı bir
+///   bekleme), sonra T ve R kargo kilidinde, en son T'nin yazımının anahtar kilidinde
+///   (<see cref="SalesCommandLock.UsernameKeyResource"/>, özel kipte, aynı bütçe) alınır. Karar kilidi KVKK silmesiyle
+///   (<c>ShopperPurgeService</c>, aynı kaynağı özel tutar) serileşir: düzeltme
 ///   silmenin okuması ile kaydı arasına giremez; silme önce commit ettiyse düzeltme R'yi kilit altında silinmiş ve değişmiş
 ///   okur (409), düzeltme önce commit ettiyse silme R'ye yazılanları ve T'den taşınanları kilitten sonra okur (bütün dal
 ///   düzeltmesi W8A madde 1; sıra <see cref="SalesCommandLock.CustomerResource"/>'ta). Müşteri kilidi ödeme isteğinin

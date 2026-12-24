@@ -3,7 +3,6 @@ using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
 using FluentAssertions;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
@@ -412,17 +411,13 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
         Task<HttpResponseMessage> push;
         bool waited;
         int writesBeforeLock;
-        await using (var holder = new LicenseDbContext(
-                         new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(_cs).Options))
+        await using (var holder = await LockHolder.CustomersAsync(_cs, licenseId, [a], SalesCommandLock.ExclusiveMode))
         {
-            await using var held = await holder.Database.BeginTransactionAsync();
-            await SalesCommandLock.AcquireCustomersAsync(
-                holder, licenseId, [a], TimeSpan.FromSeconds(5), CancellationToken.None, SalesCommandLock.ExclusiveMode);
             push = Task.Run(() => client.PostAsJsonAsync(Url(licenseId), new { customers = new[] { Item(b, "Mehmet") } }));
             waited = await WaitsOnLockAsync(push);
             // Sayaç bekleme görüldüğü an örneklenir: kilit bırakılmadan önceki yazımlar yalnız kilitsiz referans evresinindir.
             writesBeforeLock = _referenceWrite.Writes;
-            await held.RollbackAsync();
+            await holder.ReleaseAsync();
         }
         var resp = await push.WaitAsync(TimeSpan.FromSeconds(30));
         _referenceWrite.Disarm();
@@ -472,22 +467,8 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
         && commandText.Contains("JOIN [WpfCustomerProjections]", StringComparison.Ordinal);
 
     /// <summary>İtişin bir uygulama kilidinde beklediğini SQL Server'dan okur; itiş beklemeden biterse hemen false.</summary>
-    private async Task<bool> WaitsOnLockAsync(Task push)
-    {
-        using var stop = new CancellationTokenSource();
-        var probe = AppLockWaiterProbe.WaitForWaiterAsync(_cs, TimeSpan.FromSeconds(30), stop.Token);
-        if (await Task.WhenAny(probe, push) == probe) return await probe;
-        stop.Cancel();
-        try
-        {
-            await probe;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or SqlException)
-        {
-            // Yoklama durduruldu; sonuç zaten belli.
-        }
-        return false;
-    }
+    private Task<bool> WaitsOnLockAsync(Task push) =>
+        AppLockWaiterProbe.WaitsWhileRunningAsync(_cs, push, TimeSpan.FromSeconds(30));
 
     /// <summary>Lisansta bekleyen (WpfCustomerId boş), ayrılmamış bir Shopper bağı; Shopper'ın telefonu üretilir.</summary>
     private async Task SeedPendingLinkAsync(Guid licenseId, string username)
