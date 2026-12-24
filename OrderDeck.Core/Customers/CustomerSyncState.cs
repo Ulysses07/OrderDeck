@@ -3,8 +3,9 @@ namespace OrderDeck.Core.Customers;
 /// <summary>
 /// Bir müşterinin senkronlanan alanları ve her BİRİMİN damgası (unix MS) —
 /// sunucudaki <c>CustomerSyncFields</c>'ın yerel aynası. Birim = tek alan ya da
-/// blok: adres (Address+City+District) ve kara liste (IsBlacklisted+BlacklistReason+
-/// BlacklistedAt). <see cref="BlacklistedAt"/> yerelde unix SANİYE (Customer
+/// blok: adres (Address+City+District), kara liste (IsBlacklisted+BlacklistReason+
+/// BlacklistedAt) ve fatura bloğu (sekiz Invoice* parçası, <see cref="InvoiceChangedAt"/>;
+/// vergi nosu boş blok boştur, spec 2026-12-23 §9). <see cref="BlacklistedAt"/> yerelde unix SANİYE (Customer
 /// tablosuyla aynı). <see cref="Username"/> yalnız takma ad kuralı içindir;
 /// <see cref="PurgedAt"/> (unix s) yerel silme kapısıdır — doluysa hiçbir birim yazılmaz.
 /// </summary>
@@ -49,11 +50,25 @@ public sealed class CustomerSyncState
     public string? Notes { get; set; }
     public long? NotesChangedAt { get; set; }
 
+    /// <summary>Fatura bloğu (göç 056): sekiz parça tek birim, tek damga (<see cref="InvoiceChangedAt"/>). Blok vergi nosu
+    /// doluysa vardır; damgalı boş blok bilinçli kaldırmadır ("Şirket faturasını kaldır").</summary>
+    public string? InvoiceTitle { get; set; }
+    /// <summary>DÜZ metin (<see cref="Tckn"/> gibi: sunucu şifreli tutar, akış çözüp gönderir).</summary>
+    public string? InvoiceTaxNumber { get; set; }
+    public string? InvoiceTaxOffice { get; set; }
+    public bool? InvoiceEInvoiceDeclared { get; set; }
+    public bool? InvoiceAddressSameAsShipping { get; set; }
+    public string? InvoiceCity { get; set; }
+    public string? InvoiceDistrict { get; set; }
+    public string? InvoiceAddress { get; set; }
+    public long? InvoiceChangedAt { get; set; }
+
     public CustomerSyncState Clone() => (CustomerSyncState)MemberwiseClone();
 
     /// <summary>Sunucudaki <c>StampedOnly()</c>'nin aynası: yalnız DAMGALI birimler
     /// (bir bilgisayarda bilerek yapılmış kararlar) kalır; damgasız birim boşalır,
-    /// damgasız bayrak false olur. Sunucunun devralmada geçici satırdan taşıdığı küme
+    /// damgasız bayrak false olur, damgasız fatura bloğu sekiz parçasıyla bütün boşalır.
+    /// Sunucunun devralmada geçici satırdan taşıdığı küme
     /// budur (S8). İstemcinin yeniden anahtarlamada kopyadan taşıdığı küme bundan geniştir
     /// (<see cref="WithoutShopperClaims"/>, U3a): beyan olamayan birimlerin damgasız
     /// değerleri de doldurma olarak taşınır — geçici kökenli kopyanın gönderimini sunucu
@@ -73,13 +88,15 @@ public sealed class CustomerSyncState
         s.SmsConsent = s.SmsConsentChangedAt is not null && s.SmsConsent;
         if (s.BlacklistChangedAt is null) { s.IsBlacklisted = false; s.BlacklistReason = null; s.BlacklistedAt = null; }
         if (s.NotesChangedAt is null) s.Notes = null;
+        if (s.InvoiceChangedAt is null) ClearInvoiceValues(s);
         return s;
     }
 
     /// <summary>Sunucudaki <c>WithoutScrubbedUnits()</c>'ın aynası: KVKK boşaltmasının
-    /// sildiği birimler (ad, takma ad, adres bloğu, telefon, e-posta, TCKN, izinler)
-    /// çıkarılır — silinmiş kaynaktaki "damgalı boş" bilinçli silme değildir, hedefin
-    /// verisini silmemeli. Kalan: GroupId, alıcı ödemeli, kara liste, notlar.</summary>
+    /// sildiği birimler (ad, takma ad, adres bloğu, telefon, e-posta, TCKN, izinler, fatura bloğu)
+    /// çıkarılır — silinmiş kaynaktaki "damgalı boş" bilinçli silme değildir (fatura bloğunda:
+    /// kaldırma değildir), hedefin verisini silmemeli; değer de damga da düşer. Kalan: GroupId,
+    /// alıcı ödemeli, kara liste, notlar. Liste <c>ScrubAssignments</c> ile çifttir.</summary>
     public CustomerSyncState WithoutScrubbedUnits()
     {
         var s = Clone();
@@ -91,7 +108,16 @@ public sealed class CustomerSyncState
         s.Tckn = null; s.TcknChangedAt = null;
         s.WhatsAppConsent = false; s.WhatsAppConsentChangedAt = null;
         s.SmsConsent = false; s.SmsConsentChangedAt = null;
+        ClearInvoiceValues(s); s.InvoiceChangedAt = null;
         return s;
+    }
+
+    /// <summary>Fatura bloğunun sekiz değeri (damga hariç) boşalır: blok her yolda bütün düşer.</summary>
+    private static void ClearInvoiceValues(CustomerSyncState s)
+    {
+        s.InvoiceTitle = null; s.InvoiceTaxNumber = null; s.InvoiceTaxOffice = null;
+        s.InvoiceEInvoiceDeclared = null; s.InvoiceAddressSameAsShipping = null;
+        s.InvoiceCity = null; s.InvoiceDistrict = null; s.InvoiceAddress = null;
     }
 
     /// <summary>
@@ -103,7 +129,8 @@ public sealed class CustomerSyncState
     /// silemez (kural 8 — kimliğe yayılmaz). Takma ad, adres bloğu, telefon — bu üç birimden
     /// DAMGASIZ olup değeri beyana eşit olan çıkar — beyandır; farklı olan kalır (göç öncesi
     /// yayıncı düzeltmesi olabilir). Damgalı birim ve beyan olamayan birimler (ad, GroupId,
-    /// alıcı ödemeli, e-posta, TCKN, izinler, kara liste, not) hiç değişmez.
+    /// alıcı ödemeli, e-posta, TCKN, izinler, kara liste, not, fatura bloğu — Shopper onu hiç
+    /// beyan etmez) hiç değişmez.
     /// <paramref name="claims"/> null = beyan bilinmiyor (silinmiş geçici satır; devralma sonrası
     /// kopya — S19): beyan olabilen damgasız birimlerin hepsi çıkar. Altı alanı da (FullName,
     /// DisplayName, Phone, Address, City, District) boş, NON-null bir nesne de AYNI sayılır

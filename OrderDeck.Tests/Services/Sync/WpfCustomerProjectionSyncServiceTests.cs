@@ -458,16 +458,16 @@ public sealed class WpfCustomerProjectionSyncServiceTests
     }
 
     /// <summary>
-    /// C5 incelemesi: <see cref="WpfCustomerSyncItem"/>'in 26 isteğe bağlı sondaki parametresi
+    /// C5 incelemesi: <see cref="WpfCustomerSyncItem"/>'in 35 isteğe bağlı sondaki parametresi
     /// yüzünden öğe kurulumunda unutulan bir adlandırılmış argüman DERLENİR ve biçim 2'de sessiz
     /// hata olur — değeri olmadan giden damga sunucuda değeri SİLER (adres bloğunda il/ilçe dahil),
     /// damgası olmadan giden değer yalnız boşu doldurur, hiçbir bilgisayara yayılmaz. Tam dolu
-    /// bir satırın gönderilen öğesinde 33 özelliğin HEPSİ dolu (null/varsayılan değil) ve doğru
-    /// eşlenmiş olmalı. Her birimin damgası ayrı: iki birimin damgası karışırsa da test düşer.
-    /// Öğe ağdan geçen gövdeden okunur — serileştirmede düşen alan da yakalanır.
+    /// bir satırın gönderilen öğesinde 42 özelliğin (fatura bloğunun dokuzu dahil, plan 2026-12-23 Görev 8)
+    /// HEPSİ dolu (null/varsayılan değil) ve doğru eşlenmiş olmalı. Her birimin damgası ayrı: iki birimin
+    /// damgası karışırsa da test düşer. Öğe ağdan geçen gövdeden okunur — serileştirmede düşen alan da yakalanır.
     /// </summary>
     [Fact]
-    public async Task SyncOnce_tam_dolu_satirin_33_ozelligi_eksiksiz_ve_dogru_eslenir()
+    public async Task SyncOnce_tam_dolu_satirin_42_ozelligi_eksiksiz_ve_dogru_eslenir()
     {
         string? body = null;
         var fx = Build(req =>
@@ -496,17 +496,24 @@ public sealed class WpfCustomerProjectionSyncServiceTests
             Notes = "kapıya bırak",
         };
         fx.Customers.Insert(c);
-        // Yalnız damga kolonları yazılır: hiçbir birim değeri değişmediği için damga tetikleyicileri
-        // çalışmaz, değerler aynen kalır (ms hassasiyetinde, birbirinden farklı).
+        // Yalnız damga kolonları ve fatura bloğu (Insert bloğu yazmaz) yazılır: öbür birimlerin değeri
+        // değişmediği için damga tetikleyicileri çalışmaz; blok damgası aynı ifadede açıkça yazıldığı için onun
+        // tetikleyicisi de ezmez. Değerler aynen kalır (ms hassasiyetinde, birbirinden farklı). Blok ayrı fatura
+        // adresli ve beyanlı: dokuz alanın hepsi dolu, iki bayrak birbirinin tersi.
         const long t = 1_759_312_800_000L;
+        var vkn = TestVkn.NewValid();
         using (var conn = fx.Db.Open())
             conn.Execute(@"
                 UPDATE Customer SET
                     FullNameChangedAt = @t + 1, DisplayNameChangedAt = @t + 2, GroupIdChangedAt = @t + 3,
                     AddressChangedAt = @t + 4, RecipientPaysChangedAt = @t + 5, PhoneChangedAt = @t + 6,
                     EmailChangedAt = @t + 7, TcknChangedAt = @t + 8, WhatsAppConsentChangedAt = @t + 9,
-                    SmsConsentChangedAt = @t + 10, BlacklistChangedAt = @t + 11, NotesChangedAt = @t + 12
-                WHERE Id = @id", new { t, id = c.Id });
+                    SmsConsentChangedAt = @t + 10, BlacklistChangedAt = @t + 11, NotesChangedAt = @t + 12,
+                    InvoiceTitle = 'Örnek Tekstil Ltd. Şti.', InvoiceTaxNumber = @vkn, InvoiceTaxOffice = 'Kadıköy',
+                    InvoiceEInvoiceDeclared = 1, InvoiceAddressSameAsShipping = 0,
+                    InvoiceCity = 'Ankara', InvoiceDistrict = 'Çankaya', InvoiceAddress = 'Fatura Cd. 2',
+                    InvoiceChangedAt = @t + 13
+                WHERE Id = @id", new { t, vkn, id = c.Id });
 
         await fx.Svc.SyncOnceAsync(CancellationToken.None);
 
@@ -516,7 +523,7 @@ public sealed class WpfCustomerProjectionSyncServiceTests
 
         // 1) Hiçbir özellik boş ya da varsayılan değerde değil: unutulan argüman burada düşer.
         var props = typeof(WpfCustomerSyncItem).GetProperties(BindingFlags.Public | BindingFlags.Instance);
-        props.Should().HaveCount(33, "sözleşme 33 alan (C5); alan eklenirse öğe kurulumu ve bu test birlikte güncellenir");
+        props.Should().HaveCount(42, "sözleşme 42 alan (C5 + fatura bloğunun dokuzu); alan eklenirse öğe kurulumu ve bu test birlikte güncellenir");
         foreach (var p in props)
         {
             var value = p.GetValue(item);
@@ -561,6 +568,15 @@ public sealed class WpfCustomerProjectionSyncServiceTests
         item.BlacklistChangedAt.Should().Be(Ms(t + 11));
         item.Notes.Should().Be("kapıya bırak");
         item.NotesChangedAt.Should().Be(Ms(t + 12));
+        item.InvoiceTitle.Should().Be("Örnek Tekstil Ltd. Şti.");
+        item.InvoiceTaxNumber.Should().Be(vkn, "vergi no düz gider, sunucu şifreler");
+        item.InvoiceTaxOffice.Should().Be("Kadıköy");
+        item.InvoiceEInvoiceDeclared.Should().BeTrue();
+        item.InvoiceAddressSameAsShipping.Should().BeFalse();
+        item.InvoiceCity.Should().Be("Ankara");
+        item.InvoiceDistrict.Should().Be("Çankaya");
+        item.InvoiceAddress.Should().Be("Fatura Cd. 2");
+        item.InvoiceChangedAt.Should().Be(Ms(t + 13));
     }
 
     /// <summary>

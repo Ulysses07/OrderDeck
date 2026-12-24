@@ -1031,6 +1031,130 @@ public sealed class CustomerSyncRepositoryTests : IDisposable
         GuardRows().Should().Be(0);
     }
 
+    // ── fatura bloğu (göç 056; plan 2026-12-23 Görev 8) ─────────────────
+
+    /// <summary>Satırın fatura bloğu kolonları (ham): sekiz parça ve damga.</summary>
+    private sealed record InvoiceColumnsRow
+    {
+        public string? InvoiceTitle { get; init; }
+        public string? InvoiceTaxNumber { get; init; }
+        public string? InvoiceTaxOffice { get; init; }
+        public long? InvoiceEInvoiceDeclared { get; init; }
+        public long? InvoiceAddressSameAsShipping { get; init; }
+        public string? InvoiceCity { get; init; }
+        public string? InvoiceDistrict { get; init; }
+        public string? InvoiceAddress { get; init; }
+        public long? InvoiceChangedAt { get; init; }
+    }
+
+    private InvoiceColumnsRow InvoiceColumns(string id)
+    {
+        using var c = _db.Open();
+        return c.QuerySingle<InvoiceColumnsRow>(
+            @"SELECT InvoiceTitle, InvoiceTaxNumber, InvoiceTaxOffice, InvoiceEInvoiceDeclared, InvoiceAddressSameAsShipping,
+                     InvoiceCity, InvoiceDistrict, InvoiceAddress, InvoiceChangedAt
+              FROM Customer WHERE Id = @id", new { id });
+    }
+
+    /// <summary>Ayrı fatura adresli, e-fatura beyanlı şirket bloğu.</summary>
+    private static InvoiceBlock SeparateAddressBlock(string title = "Örnek Tekstil Ltd. Şti.") => new(
+        title, TestVkn.NewValid(), "Kadıköy", EInvoiceDeclared: true, AddressSameAsShipping: false,
+        City: "İzmir", District: "Bornova", Address: "Fatura Cd. 1");
+
+    /// <summary>Bloğu açık damgasıyla yazar (yazar sözleşmesi: <see cref="InvoiceBlock.ColumnsOf"/>). Açık damgayı göç
+    /// 056'nın damga tetikleyicisi ezmez; satır gönderime girer.</summary>
+    private void WriteInvoice(string id, InvoiceBlock? block, long at)
+    {
+        var b = InvoiceBlock.ColumnsOf(block);
+        using var c = _db.Open();
+        c.Execute(@"UPDATE Customer SET InvoiceTitle = @Title, InvoiceTaxNumber = @TaxNumber, InvoiceTaxOffice = @TaxOffice,
+                        InvoiceEInvoiceDeclared = @declared, InvoiceAddressSameAsShipping = @same,
+                        InvoiceCity = @City, InvoiceDistrict = @District, InvoiceAddress = @Address, InvoiceChangedAt = @at
+                    WHERE Id = @id",
+            new
+            {
+                id, at, b.Title, b.TaxNumber, b.TaxOffice, b.City, b.District, b.Address,
+                declared = b.EInvoiceDeclared is { } d ? (d ? 1 : 0) : (int?)null,
+                same = b.AddressSameAsShipping is { } s ? (s ? 1 : 0) : (int?)null,
+            });
+    }
+
+    [Fact]
+    public void Akistan_inen_blok_yazilir_ve_gonderime_yankilanmaz()
+    {
+        var id = Local("ayse");
+        var seq = Seq(id);
+        var vkn = TestVkn.NewValid();
+        var server = Server(id, "ayse", new CustomerSyncState
+        {
+            InvoiceTitle = "Örnek Tekstil Ltd. Şti.", InvoiceTaxNumber = vkn, InvoiceTaxOffice = "Kadıköy",
+            InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
+            InvoiceCity = "İzmir", InvoiceDistrict = "Bornova", InvoiceAddress = "Fatura Cd. 1", InvoiceChangedAt = T2,
+        });
+
+        _sync.ApplyServerCustomer(server, Pushed, Now).Should().Be(FeedApplyResult.Updated);
+
+        InvoiceColumns(id).Should().Be(new InvoiceColumnsRow
+        {
+            InvoiceTitle = "Örnek Tekstil Ltd. Şti.", InvoiceTaxNumber = vkn, InvoiceTaxOffice = "Kadıköy",
+            InvoiceEInvoiceDeclared = 1, InvoiceAddressSameAsShipping = 0,
+            InvoiceCity = "İzmir", InvoiceDistrict = "Bornova", InvoiceAddress = "Fatura Cd. 1", InvoiceChangedAt = T2,
+        }, "blok dokuz kolonuyla, sunucunun damgasıyla yazılır");
+        Seq(id).Should().Be(seq, "sunucudan inen blok yankı olarak geri gönderilmez (U2)");
+        _sync.GetForPush(seq, 10).Should().NotContain(r => r.Id == id);
+        GuardRows().Should().Be(0);
+
+        // Gönderimin okuması bloğu dokuz alanıyla görür (satır sonradan başka bir düzenlemeyle gönderilince blok da gider).
+        var pushed = _sync.GetForPush(0, 10).Single(r => r.Id == id).Fields;
+        (pushed.InvoiceTitle, pushed.InvoiceTaxNumber, pushed.InvoiceTaxOffice).Should().Be(("Örnek Tekstil Ltd. Şti.", vkn, "Kadıköy"));
+        pushed.InvoiceEInvoiceDeclared.Should().BeTrue();
+        pushed.InvoiceAddressSameAsShipping.Should().BeFalse();
+        (pushed.InvoiceCity, pushed.InvoiceDistrict, pushed.InvoiceAddress).Should().Be(("İzmir", "Bornova", "Fatura Cd. 1"));
+        pushed.InvoiceChangedAt.Should().Be(T2);
+
+        _sync.ApplyServerCustomer(server, Pushed, Now).Should().Be(FeedApplyResult.Unchanged, "kendi yankısı bir şey yazmaz");
+    }
+
+    [Fact]
+    public void Yeniden_anahtarlama_kopyanin_blogunu_asil_satira_tasir()
+    {
+        var copy = Local("ayse");
+        var canonical = Local("Ayse");
+        var block = SeparateAddressBlock();
+        WriteInvoice(copy, block, T1);
+
+        _sync.RekeyToLocal(copy, canonical, Pushed, Now).Should().Be(RekeyResult.Rekeyed);
+
+        Exists(copy).Should().BeFalse();
+        var c = _customers.GetById(canonical)!;
+        c.Invoice.Should().Be(block, "blok sekiz parçasıyla asıl satıra taşınır");
+        c.InvoiceChangedAt.Should().Be(T1, "damgasıyla");
+    }
+
+    [Fact]
+    public void Silinmis_kopyanin_bos_blogu_asil_satiri_silmez()
+    {
+        var canonical = Local("Ayse");
+        var block = SeparateAddressBlock();
+        WriteInvoice(canonical, block, T1);
+        var copy = Local("ayse");
+        WriteInvoice(copy, SeparateAddressBlock("Deneme Ticaret A.Ş."), T2);
+        // Kopya KVKK ile silinmiş: blok değerleri boşaldı, damgası (T2, asılınkinden yeni) kaldı (akıştan inen silme
+        // kilit altında yazar; damga tetikleyicisi susar).
+        Guarded(@"UPDATE Customer SET InvoiceTitle = NULL, InvoiceTaxNumber = NULL, InvoiceTaxOffice = NULL,
+                      InvoiceEInvoiceDeclared = NULL, InvoiceAddressSameAsShipping = NULL,
+                      InvoiceCity = NULL, InvoiceDistrict = NULL, InvoiceAddress = NULL,
+                      DisplayName = '[Silindi]', PurgedAt = 5000
+                  WHERE Id = @copy", new { copy });
+        InvoiceColumns(copy).Should().Be(new InvoiceColumnsRow { InvoiceChangedAt = T2 }, "ön koşul: damgalı boş blok");
+
+        _sync.RekeyToLocal(copy, canonical, Pushed, Now).Should().Be(RekeyResult.Rekeyed);
+
+        var c = _customers.GetById(canonical)!;
+        c.Invoice.Should().Be(block, "silinmiş kaynaktaki damgalı boş blok bilinçli kaldırma değildir (S15)");
+        c.InvoiceChangedAt.Should().Be(T1);
+    }
+
     // ── bakım: kimlik anahtarı, zehirli akış öğesi, miras ödeme işi ────
 
     [Fact]

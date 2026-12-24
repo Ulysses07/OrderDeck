@@ -742,6 +742,12 @@ public sealed class CustomerChangesPullService
             // Yerelde unix SANİYE (Customer tablosuyla aynı) — damgalar gibi ms değil.
             BlacklistedAt = i.BlacklistedAt?.ToUnixTimeSeconds(), BlacklistChangedAt = Ms(i.BlacklistChangedAt),
             Notes = i.Notes, NotesChangedAt = Ms(i.NotesChangedAt),
+            // Fatura bloğu (göç 056), vergi no düz. Sunucu çözemediği bloğu hiç göndermez (dokuz alan null, damga
+            // dahil): damgasız boş blok birim kuralında hiçbir şey yazmaz.
+            InvoiceTitle = i.InvoiceTitle, InvoiceTaxNumber = i.InvoiceTaxNumber, InvoiceTaxOffice = i.InvoiceTaxOffice,
+            InvoiceEInvoiceDeclared = i.InvoiceEInvoiceDeclared, InvoiceAddressSameAsShipping = i.InvoiceAddressSameAsShipping,
+            InvoiceCity = i.InvoiceCity, InvoiceDistrict = i.InvoiceDistrict, InvoiceAddress = i.InvoiceAddress,
+            InvoiceChangedAt = Ms(i.InvoiceChangedAt),
         });
 
     private static long? Ms(DateTimeOffset? d) => d?.ToUnixTimeMilliseconds();

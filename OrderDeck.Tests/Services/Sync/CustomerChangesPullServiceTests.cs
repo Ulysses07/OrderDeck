@@ -271,6 +271,67 @@ public sealed class CustomerChangesPullServiceTests
             .Should().Be(T1.AddMinutes(1).ToUnixTimeMilliseconds());
     }
 
+    /// <summary>Satırın fatura bloğu kolonları (ham): sekiz parça ve damga.</summary>
+    private sealed record InvoiceColumnsRow
+    {
+        public string? InvoiceTitle { get; init; }
+        public string? InvoiceTaxNumber { get; init; }
+        public string? InvoiceTaxOffice { get; init; }
+        public long? InvoiceEInvoiceDeclared { get; init; }
+        public long? InvoiceAddressSameAsShipping { get; init; }
+        public string? InvoiceCity { get; init; }
+        public string? InvoiceDistrict { get; init; }
+        public string? InvoiceAddress { get; init; }
+        public long? InvoiceChangedAt { get; init; }
+    }
+
+    /// <summary>
+    /// Çekiş yönünün aynası (plan 2026-12-23 Görev 8): akış öğesini yerel duruma çeviren eşleme (<c>ToServerCustomer</c>)
+    /// ve satırı yazan üç yolun ayrı kolon listeleri (ekleme <c>InsertFromServer</c>, güncelleme <c>WriteFields</c>, kimlik
+    /// sahibi taşıması: ekleme + okuma + birleştirme + güncelleme) derleyiciden kaçar; birinde unutulan fatura alanı bloğu
+    /// sessizce düşürür. Sunucu satırında dokuz parça dolu (ayrı fatura adresi, beyan işaretli): dokuz kolon birebir okunur.
+    /// </summary>
+    [Theory]
+    [InlineData("yerelde yok")]
+    [InlineData("yerelde var")]
+    [InlineData("kimlik sahibi")]
+    public async Task Akistaki_tam_fatura_blogu_her_yolda_dokuz_kolonuyla_iner(string path)
+    {
+        var id = Guid.NewGuid();
+        var vkn = TestVkn.NewValid();
+        var at = T1.AddMinutes(2);
+        using var fx = Build(after => after == 0
+            ? Page(7, Item(id, "ornek", 7) with
+            {
+                InvoiceTitle = "Örnek Tekstil Ltd. Şti.", InvoiceTaxNumber = vkn, InvoiceTaxOffice = "Kadıköy",
+                InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
+                InvoiceCity = "İzmir", InvoiceDistrict = "Bornova", InvoiceAddress = "Fatura Cd. 1", InvoiceChangedAt = at,
+            })
+            : Page(after));
+        string? holder = null;
+        switch (path)
+        {
+            case "yerelde var": LocalRow(fx, "ornek", id); break;
+            case "kimlik sahibi": holder = LocalRow(fx, "Ornek"); break;   // aynı kimlik, başka Id: turun gönderimi götürür
+        }
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        if (holder is not null) Exists(fx, holder).Should().BeFalse("ön koşul: kimlik sahibi asıl kayda taşındı");
+        using var conn = fx.Db.Open();
+        conn.QuerySingle<InvoiceColumnsRow>(
+                @"SELECT InvoiceTitle, InvoiceTaxNumber, InvoiceTaxOffice, InvoiceEInvoiceDeclared, InvoiceAddressSameAsShipping,
+                         InvoiceCity, InvoiceDistrict, InvoiceAddress, InvoiceChangedAt
+                  FROM Customer WHERE Id = @id", new { id = id.ToString("N") })
+            .Should().Be(new InvoiceColumnsRow
+            {
+                InvoiceTitle = "Örnek Tekstil Ltd. Şti.", InvoiceTaxNumber = vkn, InvoiceTaxOffice = "Kadıköy",
+                InvoiceEInvoiceDeclared = 1, InvoiceAddressSameAsShipping = 0,
+                InvoiceCity = "İzmir", InvoiceDistrict = "Bornova", InvoiceAddress = "Fatura Cd. 1",
+                InvoiceChangedAt = at.ToUnixTimeMilliseconds(),
+            }, $"{path}: blok dokuz kolonuyla, sunucunun damgasıyla iner");
+    }
+
     [Fact]
     public async Task Eklenen_satir_turun_sonunda_hemen_gonderilir()
     {
