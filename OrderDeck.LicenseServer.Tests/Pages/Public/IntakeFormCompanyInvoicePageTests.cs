@@ -325,10 +325,11 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
     /// syncInvoice sayfanın sonundaki betikte, taslak geri yüklendikten sonra koşar. Arada (yavaş telefonda) bölüm iki
     /// tarafıyla görünüp kapanmasın: bölümün hemen ardındaki küçük betik yalnız işaretli Kurumsal radyosuna ve "aynı"
     /// kutusuna bakıp üç kabın hidden'ını atar, disabled'a dokunmaz (onu syncInvoice kurar). JS motoru yok: atamaların
-    /// mantığı metinden tam ifadesiyle bağlı (F2S incelemesi S2/K1). Betiğin yüklemede gerçekten koştuğu (hemen çağrılan
-    /// fonksiyon, erken dönüş koruması, ilk çizim çağrısının yeri)
-    /// <see cref="Ilk_cizim_betigi_tur_ve_ayni_kutusu_degisince_uc_kabi_yeniden_atar"/>'ta bağlı. Sayfanın betikleri
-    /// nonce taşımıyor (CSP <c>script-src 'unsafe-inline'</c>, deploy/Caddyfile): bu betik ana betikle aynı biçimde,
+    /// mantığı metinden tam ifadesiyle bağlı (F2S incelemesi S2/K1). Yüklemede ilk çizimin koştuğu (hemen çağrılan
+    /// fonksiyon, tek erken dönüş olan koruma, son ve koşulsuz deyim olan ilk çizim çağrısı)
+    /// <see cref="Ilk_cizim_betigi_tur_ve_ayni_kutusu_degisince_uc_kabi_yeniden_atar"/>'ta metinden bağlı; bu üç atamanın
+    /// dışındaki hidden yazımları (bileşik atama, köşeli ya da öznitelik biçimi) da orada aranır. Sayfanın betikleri nonce
+    /// taşımıyor (CSP <c>script-src 'unsafe-inline'</c>, deploy/Caddyfile): bu betik ana betikle aynı biçimde,
     /// öznitelikleri aynı. Anahtar kapalıyken çizilmez.</summary>
     [Fact]
     public async Task Ilk_cizim_betigi_bolumun_ardinda_uc_kabin_gorunurlugunu_atar()
@@ -346,7 +347,9 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
         //   Kurumsal + ayrı adres (c doğru, s yanlış): #personalPart gizli, #companyPart görünür, #invAddrPart görünür
         // Yani personalPart.hidden = c, companyPart.hidden = !c, invAddrPart.hidden = !(c && !s) (syncInvoice'ın kuralı).
         // Sağ taraflar boşluğu tekleştirilmiş metinden birebir; ters çevrilmiş bir atama düşer. Atama ifadesi boşluktan
-        // bağımsız ve karşılaştırmayı (==) dışarıda tutar: boşluksuz yazılmış dördüncü bir atama da sayılır.
+        // bağımsız ve karşılaştırmayı (==) dışarıda tutar: boşluksuz yazılmış dördüncü bir atama da sayılır. Yalnız düz
+        // atamayı okur: düz atamanın yerine yazılmış bileşik atama (||= gibi) eksik atama olarak düşer. Eklenmiş bileşik
+        // atamayı ve köşeli ya da öznitelik yazımını ikinci test bağlar.
         var c = VarOf(text, "kindCompany");
         var s = VarOf(text, "Input_InvoiceAddressSameAsShipping");
         Regex.Matches(text, "(\\w+)\\.hidden\\s*=(?!=)\\s*([^;]+);")
@@ -371,11 +374,16 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
     /// <summary>İlk çizim betiği iki radyonun ve "aynı" kutusunun change'ine de bağlanır (F2S incelemesi K2): asıl betik
     /// oraya varmadan düşerse de Kurumsal'a dokunmak Kurumsal alanlarını açar. Dinleyici üç hidden atamasını taşıyan tek
     /// fonksiyondur (mantığı <see cref="Ilk_cizim_betigi_bolumun_ardinda_uc_kabin_gorunurlugunu_atar"/>'ta), yüklemede de bir
-    /// kez koşar. Betikte iki dinleyici kaydı var, ikisi de change: iki radyoya ortak (seçilen radyo change alır, bırakılan
-    /// almaz) ve "aynı" kutusuna. disabled'a dokunmaz; asıl syncInvoice aynı change'lerde her şeyi kurar. Betiğin yüklemede
-    /// gerçekten koştuğu da bağlı (F4S incelemesi K1): metin hemen çağrılan bir fonksiyondur (<c>(function () {</c> …
-    /// <c>})();</c>), erken dönüş yalnız altı öğeden biri eksikse olur, ilk çizim çağrısı korumadan ve iki dinleyici
-    /// kaydından sonra gelir.</summary>
+    /// kez koşar. O fonksiyonun dışında hidden'a yazılmadığı şu biçimlerle bağlı (F5S incelemesi K2): sayım düz ve bileşik
+    /// atamayı (<c>||=</c>, <c>&amp;&amp;=</c>, <c>??=</c>) sayar, karşılaştırmayı (<c>==</c>, <c>===</c>) saymaz; köşeli
+    /// atamaya ve öznitelik yazımına (<c>setAttribute</c>, <c>toggleAttribute</c>) karşı betikte <c>'hidden'</c> ya da
+    /// <c>"hidden"</c> dizesi yok. Betikte iki dinleyici kaydı var, ikisi de change: iki radyoya ortak (seçilen radyo change
+    /// alır, bırakılan almaz) ve "aynı" kutusuna. disabled'a dokunmaz; asıl syncInvoice aynı change'lerde her şeyi kurar.
+    /// Yüklemede ilk çizimin koştuğu metinden üç özellikle bağlı (JS motoru yok; F4S ve F5S incelemeleri K1): metin hemen
+    /// çağrılan bir fonksiyondur (<c>(function () {</c> … <c>})();</c>); betikteki tek <c>return</c> korumanınkidir, yani
+    /// erken dönüş yalnız altı öğeden biri eksikse olur; ilk çizim çağrısı fonksiyonun son ve koşulsuz deyimidir, yani
+    /// korumadan ve iki dinleyici kaydından sonra gelir: metin "aynı" kutusunun kaydı, çağrı ve <c>})();</c> ile biter
+    /// (yoruma alınmış ya da koşula bağlanmış çağrı düşer).</summary>
     [Fact]
     public async Task Ilk_cizim_betigi_tur_ve_ayni_kutusu_degisince_uc_kabi_yeniden_atar()
     {
@@ -391,12 +399,19 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
                     + $"!{VarOf(text, "companyPart")} || !{VarOf(text, "invAddrPart")}) return;";
         text.Should().Contain(guard,
             "erken dönüş yalnız altı öğeden biri eksikse; olumlu ya da ters bir koruma betiği bölüm çizilmişken de durdururdu");
+        Regex.Matches(text, "\\breturn\\b").Should().ContainSingle(
+            "tek erken dönüş korumadır: korumanın ardında ya da ilk çizimden önce ikinci bir return çizimi atlatırdı:\n" + text);
 
+        // hidden yazımı: düz ve bileşik atama (||=, &&=, ??=); karşılaştırma (==, ===) sayılmaz.
+        const string hiddenWrite = "\\.hidden\\s*(?:\\|\\||&&|\\?\\?)?=(?!=)";
         var paint = Regex.Matches(text, "function (\\w+) ?\\(\\) ?\\{([^{}]*)\\}")
-            .Where(m => Regex.Matches(m.Groups[2].Value, "\\.hidden\\s*=(?!=)").Count == 3)
+            .Where(m => Regex.Matches(m.Groups[2].Value, hiddenWrite).Count == 3)
             .Should().ContainSingle("üç hidden ataması tek fonksiyonda; ilk çizim de dinleyiciler de onu çağırır:\n" + text)
             .Subject.Groups[1].Value;
-        Regex.Matches(text, "\\.hidden\\s*=(?!=)").Should().HaveCount(3, "o fonksiyonun dışında hidden ataması yok");
+        Regex.Matches(text, hiddenWrite).Should().HaveCount(3, "o fonksiyonun dışında hidden ataması yok (bileşik atama dahil)");
+        text.Should().NotContain("'hidden'",
+                "hidden köşeli atamayla ya da öznitelik olarak (setAttribute, toggleAttribute) da yazılmaz")
+            .And.NotContain("\"hidden\"", "çift tırnaklı dizeyle de");
         Regex.Matches(text, "addEventListener\\(").Should().HaveCount(2, "iki dinleyici kaydı: radyolar ve \"aynı\" kutusu");
         var radios = Regex.Match(text,
             "\\[ ?" + personal + ", ?" + company + " ?\\]\\.forEach\\(function ?\\((?<r>\\w+)\\) ?\\{ ?\\k<r>\\.addEventListener\\("
@@ -406,6 +421,9 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
         text.Should().Contain(sameListener, "\"aynı\" kutusunun change'i de");
         var call = $"{paint}();";
         text.Should().Contain(call, "yüklemede bir kez koşar: ilk çizim");
+        text.Should().EndWith($"{sameListener} {call} }})();",
+            "ilk çizim, hemen çağrılan fonksiyonun son ve koşulsuz deyimi: yoruma alınmış ya da koşula bağlanmış çağrı koşmaz:\n"
+            + text);
         var callAt = text.IndexOf(call, StringComparison.Ordinal);
         callAt.Should().BeGreaterThan(text.IndexOf(guard, StringComparison.Ordinal),
             "ilk çizim korumadan sonra: öğeler varken koşar");
