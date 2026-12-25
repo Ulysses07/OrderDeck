@@ -1,8 +1,8 @@
 # Toplu SMS'te zorunlu içerik (m.8/3, m.8/5, m.8/6) — tasarım
 
-Tarih: 2026-12-25. Durum: **TASLAK, Burak'ın onayını bekliyor.** Dal
-`docs/sms-kampanya-m8-icerik` (origin/master `69dad8f2` üstünden). Onaydan önce
-kod yok. Bağlantılı iş: kampanya SMS'inde ret bağlantısı, uygulandı, DRAFT
+Tarih: 2026-12-25. Durum: **ONAYLANDI (Burak, 25.12.2026).** Dal
+`docs/sms-kampanya-m8-icerik` (origin/master `69dad8f2` üstünden). Uygulama
+planı ayrı yazılacak. Bağlantılı iş: kampanya SMS'inde ret bağlantısı, uygulandı, DRAFT
 PR #618 (`feat/iys-sms-ret-baglantisi`). Bu tasarım onun üstüne kurulur.
 
 ## 1. Neden
@@ -230,7 +230,7 @@ karakterlik Türkçe metin 2'den 3'e, 120 karakterlik Türkçe metin 3'ten 4'e
 çıkar. En büyük çarpan yine gövdedeki Türkçe harf; eklenen satırlar kodlamayı
 değiştirmez.
 
-## 8. Burak'ın kararları ve önerilen varsayılanlar
+## 8. Kararlar (önerilen varsayılanlar; Burak 25.12'de onayladı)
 
 | Karar | Önerim | Neden |
 |---|---|---|
