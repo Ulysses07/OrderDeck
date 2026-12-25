@@ -679,8 +679,8 @@ public sealed class IntakeFormKvkkTests : IClassFixture<ApiFactory>
     {
         const string ExpectedVersion = "kvkk-2026-12-25";
         const string ExpectedFormSha256 = "C6B8EDEF580C9B591B7730597E4560685D14A28C29155AD9BC544F81FB42AE9E";
-        const string ExpectedPolicyBoxSha256 = "24B337CEDA08D6DAB9015CEFB065CA72F93AD69531A42351D690BBA9B0ADECEA";
-        const string ExpectedPolicySourceSha256 = "878E8A7B4FA620AE7E1BE4C3231A2370722D1BE7FEDBCC1FF0C31684D8E4CD0E";
+        const string ExpectedPolicyBoxSha256 = "1FA3737E4640CBC9BA069FE83EBE315792D3643292CA98EBFD05C73EA93D4A67";
+        const string ExpectedPolicySourceSha256 = "75E2E804B5A0690E3E17BABF2AF4153CEAFFBCFE291077F4B66D6B912F8ADF28";
 
         var (slug, _) = await SeedConfigAsync();
         var html = await (await NewClient().GetAsync($"/musteri-kayit/{slug}")).Content.ReadAsStringAsync();

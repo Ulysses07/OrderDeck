@@ -68,7 +68,8 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// 1.3 elle yazılan YouTube kullanıcı adında bulunan kanal kimliğini; 1.6 İYS
 /// sorgusunun hesap doğrulanınca ve sonra her gün yapıldığını; yeni 1.7 ile
 /// 1.5 WhatsApp hattının verilerini (yalnız hat bağlanırsa); Bölüm 5 dekont
-/// gönderim kaydında kalan alanları ve WhatsApp mesajlarını yazıyor.
+/// gönderim kaydında kalan alanları ve WhatsApp mesajlarını yazıyor; 1.1'den
+/// "güncelleme paketi durumu" veri türü çıktı (böyle bir paket yok).
 /// Tarih yer tutucu: birleşme günü gerçek tarihe çekilir (yürürlük
 /// tarihleriyle birlikte) ve bu cümle silinir.</para>
 /// </summary>

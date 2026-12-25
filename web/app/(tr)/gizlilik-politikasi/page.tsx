@@ -33,7 +33,7 @@ export default function PrivacyTr() {
         yayıncılardaki mesajlar Bölüm 1.7'de anlatılır.
       </p>
       <p>
-        <strong>Veri sorumlusu:</strong> {LEGAL_NAME}. Posta adresi: Gazi Mah. Yeşilırmak Cad. No:172/A
+        <strong>Veri sorumlusu:</strong> {LEGAL_NAME}. Posta adresi: Gazi Mah. Yeşilırmak Cad. No:172
         Kepez/ANTALYA. KEP adresi: emarglobal@hs01.kep.tr. İletişim:{' '}
         <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>
       </p>
@@ -50,7 +50,7 @@ export default function PrivacyTr() {
       <ul>
         <li>E-posta adresi (kayıt ve lisans yönetimi için)</li>
         <li>Lisans anahtarı, makine kimliği (parmak izi)</li>
-        <li>Ödeme tutarı, lisans ve güncelleme paketi durumu</li>
+        <li>Ödeme tutarı ve lisans durumu</li>
         <li>
           Giriş, oturum yenileme ve çıkış kayıtları (zaman, e-posta adresi ve IP adresi; güvenlik ve denetim için). IP
           adresi 90 gün sonra silinir. Denetim kaydı 24 ay, oturum kaydı hesap silinene kadar saklanır (Bölüm 5)
@@ -752,7 +752,7 @@ export default function PrivacyTr() {
         <li>Verilerin kanuna aykırı işlenmesi yüzünden zarara uğrarsanız zararın giderilmesini isteme</li>
       </ul>
       <p>
-        Başvurunuzu yazılı olarak Gazi Mah. Yeşilırmak Cad. No:172/A Kepez/ANTALYA adresine iletebilirsiniz. Başvurunuzu
+        Başvurunuzu yazılı olarak Gazi Mah. Yeşilırmak Cad. No:172 Kepez/ANTALYA adresine iletebilirsiniz. Başvurunuzu
         emarglobal@hs01.kep.tr kayıtlı elektronik posta (KEP) adresimize ya da güvenli elektronik imza veya mobil imza
         ile de iletebilirsiniz. Bize daha önce bildirdiğiniz ve sistemimizde kayıtlı e-posta
         adresinizden <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> adresine de yazabilirsiniz. Başvurunuzu en

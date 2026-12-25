@@ -40,7 +40,7 @@ export default function PrivacyEn() {
       </p>
       <p>
         <strong>Data controller:</strong> {LEGAL_NAME}, a limited liability company registered in Türkiye. Postal
-        address: Gazi Mah. Yeşilırmak Cad. No:172/A Kepez/ANTALYA, Türkiye. Registered electronic mail (KEP):
+        address: Gazi Mah. Yeşilırmak Cad. No:172 Kepez/ANTALYA, Türkiye. Registered electronic mail (KEP):
         emarglobal@hs01.kep.tr. Contact:{' '}
         <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>
       </p>
@@ -55,7 +55,7 @@ export default function PrivacyEn() {
       <ul>
         <li>Email address (for sign-up and license management)</li>
         <li>License key, machine fingerprint</li>
-        <li>Payment amount, license and update-pack status</li>
+        <li>Payment amount and license status</li>
         <li>
           Records of sign-ins, session renewals and sign-outs (time, email address and IP address; for security and
           audit). The IP address is deleted after 90 days. The audit record is kept for 24 months and the session record
@@ -828,7 +828,7 @@ export default function PrivacyEn() {
         <li>to claim compensation if you suffer damage because your data was processed unlawfully</li>
       </ul>
       <p>
-        You may submit your request in writing to our postal address, Gazi Mah. Yeşilırmak Cad. No:172/A Kepez/ANTALYA,
+        You may submit your request in writing to our postal address, Gazi Mah. Yeşilırmak Cad. No:172 Kepez/ANTALYA,
         Türkiye. You may also submit it to our registered electronic mail (KEP) address, emarglobal@hs01.kep.tr, or with
         a secure electronic signature or mobile signature. Alternatively, you may write
         to <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> from an email address that you have previously given
