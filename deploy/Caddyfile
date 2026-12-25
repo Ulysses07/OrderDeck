@@ -91,7 +91,8 @@
 
 # ─── CSP ve Permissions-Policy hakkında (denetim O-15) ───────────────────────
 # Bu iki başlık BİLEREK snippet'e konmadı: dört yüzeyin dördü de farklı şey
-# yüklüyor (jsdelivr, Meta SDK, R2 presigned URL, YouTube avatarı) ve ortak bir
+# yüklüyor (Meta SDK, R2 presigned URL, YouTube avatarı; lisans sitesinde deploy
+# arası için jsdelivr izni) ve ortak bir
 # politika ya hepsini kıracak kadar dar ya da hiçbir şeyi engellemeyecek kadar
 # geniş olurdu. Her site kendi satırını taşıyor; hangi kaynağın neden orada
 # olduğu ilgili site bloğunun yorumunda yazılı.
@@ -158,6 +159,10 @@ license.orderdeckapp.com {
     # /password-reset?token=…       → GET token'ı TÜKETMEZ (tüketim POST'ta);
     #                                 log'daki kopya canlı bir sırdır. En kritik yol.
     # /api/v1/auth/confirm-email/…  → token path içinde; query filtresi çözmez.
+    # /unsubscribe?token=…          → HMAC token'ı süresiz: GET adresi gösterir,
+    #                                 POST aboneliği kapatır. E-postalar ana
+    #                                 domaini kullanır, ama eski bağlantılar ve
+    #                                 elle girilen adres bu host'a da düşer.
     # /musteri-kayit/baglanti-donusu → OAuth code+state query'de. Bu host'a
     #                                 doğrudan da erişilebilir (ana domain
     #                                 proxy'sinin aynası aşağıda ayrıca atlanır).
@@ -165,7 +170,7 @@ license.orderdeckapp.com {
     #                                 URL'de sır taşımaz ve kanıt değeri var,
     #                                 o yüzden yalnız GET atlanır.
     # Bu satırları log'u yeniden düzenlerken SİLME.
-    @secret_urls path /password-reset* /api/v1/auth/confirm-email/* /musteri-kayit/baglanti-donusu*
+    @secret_urls path /password-reset* /unsubscribe* /api/v1/auth/confirm-email/* /musteri-kayit/baglanti-donusu*
     log_skip @secret_urls
     @webhook_verify {
         path /api/v1/whatsapp/webhook* /api/v1/instagram/webhook*
@@ -173,8 +178,11 @@ license.orderdeckapp.com {
     }
     log_skip @webhook_verify
 
-    # Razor yüzeyi. jsdelivr = Bootstrap 5.3.3 (CSS her sayfada, JS bundle'ı
-    # yalnız _AdminLayout'ta). yt3.* = YouTube kanal avatarı; IntakeForm
+    # Razor yüzeyi. Sayfalar Bootstrap 5.3.3'ü artık sunucunun kendi kopyasından
+    # (/lib/bootstrap, 'self') yükler; jsdelivr izni yalnız deploy arası için
+    # kalır: bu dosya yeni imajdan ÖNCE yüklenir ve eski imaj ya da otomatik
+    # geri alma hâlâ jsdelivr'dan yükler. Yeni imaj oturduktan sonra ayrı bir
+    # değişiklikle kaldırılır. yt3.* = YouTube kanal avatarı; IntakeForm
     # `/api/public/verify/youtube` cevabındaki `thumbnail`ı <img> olarak
     # basıyor ve o URL `yt3.ggpht.com`'dan geliyor (canlı API'de doğrulandı).
     # `yt3.googleusercontent.com` de listede çünkü Google aynı avatarı zaman
@@ -274,15 +282,31 @@ orderdeckapp.com {
     @intake_oauth_return path /musteri-kayit/baglanti-donusu*
     log_skip @intake_oauth_return
 
+    # E-posta bağlantılarının sırrı da URL'de (license.* bloğundaki
+    # @secret_urls'in ana domain karşılığı, R9-OPS01). Bağlantılar
+    # App:PublicBaseUrl'den, yani bu alan adından üretiliyor:
+    # /password-reset?token=…            → GET token'ı tüketmez; log'daki kopya
+    #                                      1 saat canlı bir sırdır.
+    # /unsubscribe?token=…               → süresiz HMAC; GET müşterinin e-posta
+    #                                      adresini gösterir, POST aboneliği kapatır.
+    # /api/v1/auth/confirm-email/{token} → token path içinde.
+    # Önek eğik çizgisiz: son eğik çizgi gibi ekler de dışarıda kalır.
+    # log_skip'i SİLME.
+    @secret_urls path /password-reset* /unsubscribe* /api/v1/auth/confirm-email/*
+    log_skip @secret_urls
+
     # Politika site geneli: statik Next çıktısı ile aşağıda proxy'lenen Razor
-    # IntakeForm'un BİRLEŞİMİ. Ayrı `handle` blokları içine ayrı `header`
+    # sayfalarının (kayıt formu, parola sıfırlama, abonelikten çıkma)
+    # BİRLEŞİMİ. Ayrı `handle` blokları içine ayrı `header`
     # koymak yerine tek satır, çünkü aradaki tek fark img-src'deki YouTube
     # avatarı; onu statik sayfalara da açmanın maliyeti yok, iki ayrı başlığın
     # Caddy direktif sırasıyla nasıl birleştiğini kestirmeye çalışmanın ise var.
     #
     # jsdelivr BURADA YOK ve olmamalı: IntakeForm.cshtml `Layout = null`
     # kullanıyor, yani Bootstrap'ı çeken _Layout'a hiç uğramıyor — kendi
-    # satır içi <style>'ı ve `data:` SVG'siyle geliyor.
+    # satır içi <style>'ı ve `data:` SVG'siyle geliyor. Parola sıfırlama ve
+    # abonelikten çıkma sayfaları Bootstrap'ı sunucunun kendi kopyasından
+    # (`/lib/bootstrap/`, aşağıda proxy'leniyor) alıyor: 'self'.
     #
     # Fontlar `/_next/static/media/*.woff2`, yani 'self'.
     # `connect-src 'self'`: formun tek fetch'i `/api/public/verify/youtube`
@@ -308,6 +332,30 @@ orderdeckapp.com {
         reverse_proxy license-server:8080
     }
     handle /api/public/verify/* {
+        reverse_proxy license-server:8080
+    }
+
+    # ─── E-posta bağlantıları ──────────────────────────────────────────────
+    # App:PublicBaseUrl (deploy/docker-compose.yml) kayıt formu için bu alan
+    # adına taşındığında (bfcec6f3) parola sıfırlama, abonelikten çıkma ve
+    # e-posta doğrulama bağlantıları da buraya geçti, ama yolları iletilmedi:
+    # üçü de statik siteye düşüp 404 veriyordu. Taban adres bilerek
+    # değiştirilmedi; gönderilmiş e-postalardaki bağlantılar da açılsın.
+    # İki sayfanın formu kendi adresine POST eder (form-action 'self'); tek
+    # yükledikleri dosya /lib/bootstrap/ altındaki stil (sunucunun kopyası).
+    # O isteğin Referer'ı token'lı adresi taşır, log biçimi Referer'ı siliyor.
+    # Gerçek e-postaların bağlantılarıyla, gerçek Caddy imajında
+    # OrderDeck.LicenseServer.Tests/Integration/EmailLinkRoutingTests.cs sınar.
+    handle /password-reset {
+        reverse_proxy license-server:8080
+    }
+    handle /unsubscribe {
+        reverse_proxy license-server:8080
+    }
+    handle /api/v1/auth/confirm-email/* {
+        reverse_proxy license-server:8080
+    }
+    handle /lib/bootstrap/* {
         reverse_proxy license-server:8080
     }
 
