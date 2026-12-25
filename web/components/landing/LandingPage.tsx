@@ -315,12 +315,10 @@ export default function LandingPage({ locale }: { locale: LandingLocale }) {
                   <span>{t.pricing.ctaNote}</span>
                 </div>
               </div>
-              <div className="plan__side">
-                <div className="plan plan--ctx reveal">
-                  <span className="kicker kicker--amber">{t.pricing.ctxKicker}</span>
-                  <p>{t.pricing.ctxP}</p>
-                  <div className="plan__trial">{t.pricing.trial}</div>
-                </div>
+              <div className="plan plan--ctx reveal">
+                <span className="kicker kicker--amber">{t.pricing.ctxKicker}</span>
+                <p>{t.pricing.ctxP}</p>
+                <div className="plan__trial">{t.pricing.trial}</div>
               </div>
             </div>
           </div>
