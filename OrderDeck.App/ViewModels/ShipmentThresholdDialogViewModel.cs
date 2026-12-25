@@ -1,4 +1,5 @@
 using System.Globalization;
+using OrderDeck.App.Formatting;
 using OrderDeck.Core.Sales;
 using OrderDeck.Licensing.Api.Models;
 
@@ -22,6 +23,8 @@ public sealed class ShipmentThresholdDialogViewModel
         FreeShippingThreshold = freeShippingThreshold;
         CumulativeAmountText = FormatAmount(context.PooledAmount);
         ThresholdText = FormatAmount(freeShippingThreshold);
+        AccountBreakdown = AccountBreakdownText.Of(context.Accounts);
+        AddressWarning = AccountBreakdown is null ? null : AddressWarningText.Of(context.Accounts);
     }
 
     internal ShipmentThresholdDialogViewModel(ShippingStepItemDto step, decimal? threshold, decimal? fee)
@@ -48,6 +51,14 @@ public sealed class ShipmentThresholdDialogViewModel
     public string Description => IsBankDecision
         ? " için bekleyen kargo dosyasının kararını seçin."
         : " toplam alımı ile ücretsiz kargo eşiğini aştı. Bekleyen tüm etiketleri tek koliyle kargolansın mı?";
+
+    /// <summary>Havuzun hesap dökümü (spec 2026-12-21 §9.2): "Bu kolide {n} hesabın etiketi var: …" — açıklama
+    /// satırının altında. Havuzdaki etiketler tek hesaptan geliyorsa ve banka kararı kurucusunda null.</summary>
+    public string? AccountBreakdown { get; }
+
+    /// <summary>Kırmızı adres satırı (spec 2026-12-21 §9.2, A5; <see cref="AddressWarningText"/>): dökümün hemen altında,
+    /// yalnız döküm görünürken ve havuza katkı veren hesapların adresleri farklıyken; banka kararı kurucusunda null.</summary>
+    public string? AddressWarning { get; }
 
     /// <summary>Plan yeniden gösteriliyorsa (spec 2026-10-13 §5.3: önceki karar <c>stale</c> aldı, dosya başka
     /// bilgisayarda değişti) çekmecenin başındaki satır içi not; ilk gösterimde null.</summary>

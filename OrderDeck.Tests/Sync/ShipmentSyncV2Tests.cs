@@ -227,7 +227,7 @@ public sealed class ShipmentSyncV2Tests : IDisposable
         var shipping = new ShippingSettingsProvider(new SalesSyncStateRepository(_db), settings);
         var vm = new OrderDeck.App.ViewModels.DekontEkleViewModel(customers, sessions,
             new PaymentMatcherService(labels, shipping),
-            new ShipmentService(_shipments, labels, shipping, () => 1_760_002_000L), shipping,
+            new ShipmentService(_shipments, labels, new CustomerRepository(_db), shipping, () => 1_760_002_000L), shipping,
             NullLogger<OrderDeck.App.ViewModels.DekontEkleViewModel>.Instance)
         {
             AmountText = "120", CustomerPlatform = "instagram", CustomerUsername = "@alici_ornek",

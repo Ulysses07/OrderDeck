@@ -293,12 +293,20 @@ public sealed class LicensesSalesController : ControllerBase
     /// <summary>Seçilebilir siparişin jetonu ve ödeme isteğinin kapanış kanıtı. İstek geçmişi yoksa false, geçmişin kalanı bilinmiyorsa boş.</summary>
     public sealed record ManualShipmentCandidateDto(Guid OrderId, int Version, Guid SessionId, bool? PaidRequest);
 
-    /// <summary>Elle gir seçicisinin salt okunur aday kanıtı. Kalp atışı yazmaz; müşteri anahtarı bağlama komutuyla aynı kuralla çözülür.</summary>
+    /// <summary>
+    /// Elle gir seçicisinin salt okunur aday kanıtı. Kalp atışı yazmaz; müşteri anahtarı bağlama komutuyla aynı kuralla,
+    /// kişi kapsamında çözülür (birleşik müşteri spec'i 2026-12-21 §6, §8): adaylar <c>attach-shipment</c>'ınkilerle aynı
+    /// kümedir, kişi kapsamı yalnız istemci sürümü <c>CustomerPersonScope:DesktopMinClientVersion</c>'ı karşılıyorsa (aksi
+    /// satır kapsamı). Ödeme kanıtı kişinin sipariş anahtarlarından, ön işaret eylem sipariş anahtarlarından okunur; ön
+    /// işaretin kapısı "kişide canlı bir üye var". Satır kapsamında ikisi de bugünkü ödeme kişisinden (grubun bütün üyeleri
+    /// ve kopyaları) okunur; yalnız adaylar tek satırdır.
+    /// </summary>
     [HttpPost("manual-shipment-candidates")]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     public async Task<IActionResult> ManualShipmentCandidates(
         Guid licenseId, [FromBody] ManualShipmentCandidatesRequest req,
-        [FromServices] PaymentExpectationReader expectations, [FromServices] PaymentPersonResolver people, CancellationToken ct)
+        [FromServices] PaymentExpectationReader expectations, [FromServices] PersonScopeReader people,
+        [FromServices] PaymentPersonResolver payers, CancellationToken ct)
     {
         var tenant = User.GetTenantCustomerId();
         var mode = await _db.Licenses.AsNoTracking()
@@ -316,10 +324,11 @@ public sealed class LicensesSalesController : ControllerBase
         if (mode != SalesSyncMode.On)
             return Problem(title: "mode-off", detail: "Satış senkronu bu lisansta kapalı.", statusCode: 409);
 
-        var canonical = (await _customerIds.CanonicalHexOfAsync(licenseId, [customerId], ct))[customerId];
-        var canReadPayment = Guid.TryParseExact(canonical, "N", out var customer) && customer != Guid.Empty;
-        // Ham anahtarın eşitliği ve tavanın uygulandığı küme bağlama komutuyla aynı kalmalı.
-        var orders = await SalesCommandScope.AttachCandidates(_db, licenseId, replica, canonical)
+        var person = await people.ReadAsync(
+            licenseId, customerId, ct, desktopUserAgent: Request.Headers.UserAgent.ToString());
+        var canReadPayment = Guid.TryParseExact(person.CanonicalKey, "N", out var customer) && customer != Guid.Empty;
+        // Anahtar kümesi ve tavanın uygulandığı küme bağlama komutuyla aynı kalmalı.
+        var orders = await SalesCommandScope.AttachCandidates(_db, licenseId, replica, person)
             .AsNoTracking()
             .OrderBy(o => o.Id)
             .Select(o => new ManualShipmentCandidateDto(o.Id, o.SyncVersion, o.SessionId!.Value,
@@ -331,17 +340,25 @@ public sealed class LicensesSalesController : ControllerBase
             return Problem(title: "too-many-candidates", detail: "Aday sayısı tek komutun sınırını aşıyor.", statusCode: 409);
         if (!canReadPayment) return Ok(new ManualShipmentCandidatesDto(orders, false));
 
-        var hasCustomer = await _db.WpfCustomerProjections.AsNoTracking()
-            .AnyAsync(p => p.LicenseId == licenseId && p.Id == customer && p.PurgedAt == null, ct);
+        // Kişide canlı bir üye var (spec §5): projeksiyonu olmayan (sunucunun tanımadığı) anahtar canlı sayılmaz.
+        var hasCustomer = person.RepresentativeHasProjection && person.Members.Any(m => !m.Purged);
         var requested = orders.Where(o => o.PaidRequest is null).Select(o => o.OrderId).ToHashSet();
         if (!hasCustomer && requested.Count == 0) return Ok(new ManualShipmentCandidatesDto(orders, false));
 
-        var person = await expectations.PersonOfAsync(licenseId, customer, ct);
-        var lookup = await people.WithCopiesAsync(licenseId, person.Members.Select(m => m.ToString("N")).ToList(), ct);
-        var canSuggest = hasCustomer && await CanSuggestManualShipmentAsync(licenseId, lookup, orders, ct);
+        // Satır kapsamında (0.9.15, sürümü bilinmeyen istemci, kapalı anahtar; spec §12) ödeme kişisi bugünkü gibi bütün
+        // gruptur (silinmişler dahil) artı kopyaları: PersonScope o zaman yalnız asıl kaydı ve kopyalarını taşır.
+        IReadOnlyList<string> actionLookup = person.ActionOrderKeys, proofLookup = person.OrderKeys;
+        if (person.IsRowScope)
+        {
+            var payer = await expectations.PersonOfAsync(licenseId, customer, ct);
+            actionLookup = proofLookup = await payers.WithCopiesAsync(
+                licenseId, payer.Members.Select(m => m.ToString("N")).ToList(), ct);
+        }
+
+        var canSuggest = hasCustomer && await CanSuggestManualShipmentAsync(licenseId, actionLookup, orders, ct);
         if (requested.Count == 0) return Ok(new ManualShipmentCandidatesDto(orders, canSuggest));
 
-        var paid = await expectations.ReadOrderProofAsync(licenseId, lookup, requested, DateTimeOffset.UtcNow, ct);
+        var paid = await expectations.ReadOrderProofAsync(licenseId, proofLookup, requested, DateTimeOffset.UtcNow, ct);
         return Ok(new ManualShipmentCandidatesDto(orders.Select(o => o with
         {
             PaidRequest = paid.GetValueOrDefault(o.OrderId, o.PaidRequest),

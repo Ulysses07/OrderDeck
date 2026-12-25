@@ -47,13 +47,15 @@ public sealed class ReturnQueries
 
     private readonly LicenseDbContext _db;
     private readonly CustomerIdResolver _resolver;
+    private readonly PersonScopeReader _people;
     private readonly IBroadcastMediaStorage _storage;
 
     public ReturnQueries(
-        LicenseDbContext db, CustomerIdResolver resolver, IBroadcastMediaStorage storage)
+        LicenseDbContext db, CustomerIdResolver resolver, PersonScopeReader people, IBroadcastMediaStorage storage)
     {
         _db = db;
         _resolver = resolver;
+        _people = people;
         _storage = storage;
     }
 
@@ -67,11 +69,14 @@ public sealed class ReturnQueries
             || o.CustomerId.Contains(term);
 
     /// <summary>
-    /// Verilen lisansta adı, kullanıcı adı veya telefonu aranan metne uyan asıl müşteriler. Genel aramanın müşteri
-    /// koşulu (<see cref="MatchCustomer"/>) siparişlere uygulanır ve müşteri kaydının ad soyadı ile normalize telefonu
-    /// (<see cref="PhoneNormalizer"/>, tam eşleşme) eklenir. Siparişteki kopya kimliği asıl kayda çözülür
-    /// (<see cref="CustomerIdResolver"/>); her asıl müşteri bir kez döner. Silinmiş (KVKK) kayıt ve kaydı bu lisansta
-    /// olmayan kimlik dönmez. En az <see cref="MinQueryLength"/> karakter, en çok <see cref="MaxCustomers"/> sonuç.
+    /// Verilen lisansta adı, kullanıcı adı veya telefonu aranan metne uyan kişiler (birleşik müşteri spec'i 2026-12-21
+    /// §6). Genel aramanın müşteri koşulu (<see cref="MatchCustomer"/>) siparişlere uygulanır ve müşteri kaydının ad soyadı
+    /// ile normalize telefonu (<see cref="PhoneNormalizer"/>, tam eşleşme) eklenir. Siparişteki kopya kimliği asıl kayda
+    /// çözülür (<see cref="CustomerIdResolver"/>). Silinmiş (KVKK) aday ve kaydı bu lisansta olmayan kimlik <b>önce</b>
+    /// elenir, kalan asıl kayıtlar sonra kişinin temsil satırına indirgenir (<see cref="PersonScopeReader.RepresentativesAsync"/>):
+    /// sunucu silmede kullanıcı adını tutar, önce indirgemek silinmiş hesabın kullanıcı adıyla canlı kişiyi döndürürdü.
+    /// Her kişi bir kez döner; kimlik ve ad temsil satırından, birden çok hesaplı kişide hesap sayısıyla. Canlı adayı olan
+    /// kişinin temsil satırı canlıdır. En az <see cref="MinQueryLength"/> karakter, en çok <see cref="MaxCustomers"/> sonuç.
     /// </summary>
     public async Task<IReadOnlyList<ReturnCustomerDto>> SearchCustomersAsync(
         Guid licenseId, string? query, CancellationToken ct)
@@ -110,25 +115,45 @@ public sealed class ReturnQueries
         if (candidates.Count == 0) return [];
 
         var canonical = (await _resolver.CanonicalOfAsync(licenseId, candidates, ct)).Values.Distinct().ToList();
-        var rows = await _db.WpfCustomerProjections.AsNoTracking()
+        // Önce silinmiş süzgeci (aday asıl kayıtlara), sonra kişiye indirgeme: sıra KVKK gereği.
+        var live = await _db.WpfCustomerProjections.AsNoTracking()
             .Where(p => p.LicenseId == licenseId && canonical.Contains(p.Id) && p.PurgedAt == null)
+            .Select(p => p.Id)
+            .ToListAsync(ct);
+        if (live.Count == 0) return [];
+
+        var representatives = (await _people.RepresentativesAsync(licenseId, live, ct)).Values.Distinct().ToList();
+        var rows = await _db.WpfCustomerProjections.AsNoTracking()
+            .Where(p => p.LicenseId == licenseId && representatives.Contains(p.Id) && p.PurgedAt == null)
             .Select(p => new { p.Id, p.Platform, p.FullName, p.DisplayName, p.Username })
             .ToListAsync(ct);
 
-        return rows
+        var found = rows
             .Select(r => Customer(r.Id, r.Platform, r.Username, r.DisplayName, r.FullName))
             .OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
             .ThenBy(c => c.CustomerId)
             .Take(MaxCustomers)
             .ToList();
+
+        // Hesap sayısı yalnız dönen (en çok on) kişi için; birden çok hesaplı kişide dolu.
+        for (var i = 0; i < found.Count; i++)
+        {
+            var person = await _people.ReadAsync(licenseId, found[i].CustomerId.ToString("N"), ct);
+            if (person.Members.Count > 1) found[i] = found[i] with { MemberCount = person.Members.Count };
+        }
+        return found;
     }
 
     /// <summary>
-    /// Müşterinin iade edilebilir satırları ve lisansın dönüş ücreti (iade planı G23). Müşteri kimliği asıl kayda çözülür
-    /// (birleşmiş kopyanın kimliği de gelebilir); asıl kaydın ve gerçek kopyalarının bu lisanstaki siparişleri taranır,
-    /// aynı kişi grubundaki (<c>GroupId</c>) ayrı müşteriler taranmaz. Her satıra kayıtla aynı kural uygulanır
-    /// (<see cref="ReturnEligibility.Allows"/>); aslı doğrulanmamış kesin yedek (<see cref="ReturnEligibility.RequiresBackupProduct"/>)
-    /// listelenmez, doğrulanan yedek asılın ürünüyle gösterilir. Matrahı <see cref="ReturnPricing.EligibleAmount"/> belirler.
+    /// Kişinin iade edilebilir satırları ve lisansın dönüş ücreti (iade planı G23; birleşik müşteri spec'i 2026-12-21 §6).
+    /// Müşteri kimliğinin kişisi okunur (<see cref="PersonScopeReader"/>; birleşmiş kopyanın kimliği de gelebilir). Kişide
+    /// canlı üye yoksa liste boştur (iade çapası canlı olamaz). Değilse kişinin eylem sipariş anahtarlarının
+    /// (<see cref="PersonScope.ActionOrderKeys"/>: bütün üyeler, gruplu kişide silinmişler dahil, A3, ve kopyaları) bu
+    /// lisanstaki siparişleri taranır; yanıtın müşterisi temsil satırıdır (kayıtta çapa da odur). Kişinin birden çok hesabı
+    /// varsa her satır sahibi hesabın tanıtıcısını taşır (silinmiş hesapta <see cref="CustomerIdentity.PurgedText"/>). Her
+    /// satıra kayıtla aynı kural uygulanır (<see cref="ReturnEligibility.Allows"/>); aslı doğrulanmamış kesin yedek
+    /// (<see cref="ReturnEligibility.RequiresBackupProduct"/>) listelenmez, doğrulanan yedek asılın ürünüyle gösterilir.
+    /// Matrahı <see cref="ReturnPricing.EligibleAmount"/> belirler.
     ///
     /// <para>Salt okuma: siparişe, sürüme, deftere ve yedek bağına yazmaz. Kayıt (G28) aynı koşulları S10 kilidi altında
     /// yeniden doğrular.</para>
@@ -137,21 +162,19 @@ public sealed class ReturnQueries
     {
         var settings = await LicenseShippingSettingsStore.ReadAsync(_db, licenseId, ct);
 
-        var canonical = await _resolver.CanonicalOfAsync(licenseId, customerId, ct);
-        if (!await _db.WpfCustomerProjections.AsNoTracking()
-                .AnyAsync(p => p.LicenseId == licenseId && p.Id == canonical && p.PurgedAt == null, ct))
+        var person = await _people.ReadAsync(licenseId, customerId.ToString("N"), ct);
+        if (!person.RepresentativeHasProjection || person.Members.All(m => m.Purged))
             return new ReturnOptionsDto(settings.Fee, settings.Version, []);
-
-        var person = (await _resolver.CopiesOfAsync(licenseId, [canonical], ct))
-            .Prepend(canonical)
-            .Select(id => id.ToString("N"))
-            .ToList();
+        var representative = Guid.ParseExact(person.Representative, "N");
 
         // Ön süzgeç yalnız hacmi daraltır; karar her satırda ReturnEligibility.Allows'tadır.
-        var rows = await _db.Orders.AsNoTracking()
-            .Where(o => o.LicenseId == licenseId && person.Contains(o.CustomerId)
-                        && o.ShipmentId != null && o.ReturnBatchId == null)
-            .ToListAsync(ct);
+        var rows = new List<Order>();
+        foreach (var chunk in person.ActionOrderKeys.Chunk(LoadChunk).Select(c => c.ToList()))
+            rows.AddRange(await _db.Orders.AsNoTracking()
+                .Where(o => o.LicenseId == licenseId && chunk.Contains(o.CustomerId)
+                            && o.ShipmentId != null && o.ReturnBatchId == null)
+                .ToListAsync(ct));
+        rows = rows.DistinctBy(o => o.Id).ToList();
 
         var shipments = new Dictionary<Guid, Shipment>();
         foreach (var chunk in rows.Select(o => o.ShipmentId!.Value).Distinct().Chunk(LoadChunk))
@@ -168,7 +191,7 @@ public sealed class ReturnQueries
         var listed = allowed
             .Where(o => !ReturnEligibility.RequiresBackupProduct(o) || backupParents.ContainsKey(o.Id))
             .ToList();
-        if (listed.Count == 0) return new ReturnOptionsDto(settings.Fee, settings.Version, [], canonical);
+        if (listed.Count == 0) return new ReturnOptionsDto(settings.Fee, settings.Version, [], representative);
 
         // Doğrulanan yedeğin ürünü asılınkidir; liste bu bağı siparişe yazmaz.
         var links = listed.ToDictionary(o => o.Id, o => backupParents.TryGetValue(o.Id, out var parent)
@@ -176,22 +199,52 @@ public sealed class ReturnQueries
             : new CatalogLink(o.ProductId, o.ProductVariantId));
         var catalog = await CatalogAsync(
             licenseId, links.Values.Select(l => l.ProductId).OfType<Guid>().Distinct().ToList(), ct);
+        // Birden çok hesaplı kişide satırın hesabı; tek hesapta tel biçimi bugünkü gibi (alan yok).
+        var handles = person.ActionMembers.Count > 1 ? await HandlesAsync(licenseId, person, ct) : null;
 
         var orders = listed
             .Select(o => (Order: o, Shipment: shipments[o.ShipmentId!.Value]))
             .OrderByDescending(x => x.Shipment.ShippedAt)
             .ThenByDescending(x => x.Order.AddedAt)
             .ThenBy(x => x.Order.Id)
-            .Select(x => ToDto(x.Order, x.Shipment, links[x.Order.Id], catalog))
+            .Select(x => ToDto(x.Order, x.Shipment, links[x.Order.Id], catalog) with
+            {
+                Handle = handles is not null && person.MemberOf(x.Order.CustomerId) is { } owner
+                    ? handles.GetValueOrDefault(owner)
+                    : null,
+            })
             .ToArray();
-        return new ReturnOptionsDto(settings.Fee, settings.Version, orders, canonical);
+        return new ReturnOptionsDto(settings.Fee, settings.Version, orders, representative);
+    }
+
+    /// <summary>
+    /// Kişinin eylem üyelerinin tanıtıcıları, üyenin "N" hex'iyle (<see cref="PersonScope.MemberOf"/>'un değeri).
+    /// Silinmiş üyede <see cref="CustomerIdentity.PurgedText"/>: kimlik alanları okunsa da taşınmaz.
+    /// </summary>
+    private async Task<IReadOnlyDictionary<string, string?>> HandlesAsync(
+        Guid licenseId, PersonScope person, CancellationToken ct)
+    {
+        var ids = person.ActionMembers
+            .Select(k => Guid.TryParseExact(k, "N", out var id) ? id : (Guid?)null)
+            .OfType<Guid>()
+            .ToList();
+        var result = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var chunk in ids.Chunk(LoadChunk).Select(c => c.ToList()))
+            foreach (var p in await _db.WpfCustomerProjections.AsNoTracking()
+                         .Where(p => p.LicenseId == licenseId && chunk.Contains(p.Id))
+                         .Select(p => new { p.Id, p.Platform, p.Username, p.DisplayName, p.FullName, p.PurgedAt })
+                         .ToListAsync(ct))
+                result[p.Id.ToString("N")] = CustomerIdentity.HandleOrPurged(
+                    p.PurgedAt is not null, p.Platform, p.Username, null, p.DisplayName, p.FullName);
+        return result;
     }
 
     /// <summary>
     /// Lisansın açık değişim notları (iade planı G27): <c>(CreatedAt, Id)</c> artan sırada, imleçten sonraki en çok
     /// <paramref name="take"/> not. Lisans, açık durum ve varsa müşteri süzgeci sayfalamadan önce uygulanır. Müşteri
-    /// verilirse kimlik asıl kayda çözülür (kopyanınki de gelebilir); asıl kaydın ve birleşmiş kopyalarının notları
-    /// taranır: not açıldığı andaki asıl kaydın kimliğini taşır, o kayıt sonradan başkasına birleşmiş olabilir.
+    /// verilirse kimliğin kişisi okunur (kopyanınki de gelebilir; birleşik müşteri spec'i 2026-12-21 §6); kişinin bütün
+    /// hesaplarının ve birleşmiş kopyalarının notları taranır (<see cref="PersonScope.OrderKeys"/>): not açıldığı andaki
+    /// çapanın kimliğini taşır, o kayıt sonradan başkasına birleşmiş olabilir.
     ///
     /// <para>İmleç son dönen notun iki değeridir, notun kendisi değil: arada kapanan not sonrakini atlatmaz. Devamı
     /// varsa yalnız o zaman dolar (bir fazla satır okunur). Satırın müşterisi ve adı asıl kayıttandır, ad yoksa kaynak
@@ -216,8 +269,12 @@ public sealed class ReturnQueries
             .Where(p => p.LicenseId == licenseId && p.Status == PendingExchangeStatus.Open);
         if (customerId is { } selected)
         {
-            var canonical = await _resolver.CanonicalOfAsync(licenseId, selected, ct);
-            var person = (await _resolver.CopiesOfAsync(licenseId, [canonical], ct)).Prepend(canonical).ToList();
+            // Kişinin bütün hesapları ve kopyaları: not açıldığı andaki çapayı (temsil satırı ya da eski asıl kayıt) taşır.
+            var scope = await _people.ReadAsync(licenseId, selected.ToString("N"), ct);
+            var person = scope.OrderKeys
+                .Select(k => Guid.TryParseExact(k, "N", out var id) ? id : (Guid?)null)
+                .OfType<Guid>()
+                .ToList();
             notes = notes.Where(p => person.Contains(p.WpfCustomerId));
         }
         if (afterAt is { } at && afterId is { } after)

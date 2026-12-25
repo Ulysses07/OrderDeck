@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.Shared.Sales;
 
 namespace OrderDeck.LicenseServer.Services.Sync.Commands;
@@ -35,7 +36,8 @@ public sealed class SalesCommandScope
         Guid licenseId,
         Guid replicaId,
         DateTimeOffset now,
-        IReadOnlyList<SalesCommandExpected> expected)
+        IReadOnlyList<SalesCommandExpected> expected,
+        string? clientUserAgent = null)
     {
         _db = db;
         BackupProducts = new BackupProductLink(db);
@@ -45,12 +47,20 @@ public sealed class SalesCommandScope
         ReplicaId = replicaId;
         Now = now;
         _expected = expected.ToDictionary(e => e.OrderId, e => e.Version);
+        ClientUserAgent = clientUserAgent;
     }
 
     public Guid LicenseId { get; }
 
     /// <summary>Komutu gönderen kopya.</summary>
     public Guid ReplicaId { get; }
+
+    /// <summary>
+    /// Masaüstü komutunun <c>User-Agent</c>'ı: kişi kapsamının masaüstü sürüm kapısı (birleşik müşteri spec'i 2026-12-21
+    /// §8, <c>PersonScopeReader.ReadAsync</c>'in <c>desktopUserAgent</c>'ı). Panel girişinde, banka yollarında ve
+    /// yeniden oynatmada null; masaüstü yolları onu boş metin sayar (sürüm bilinmiyor, satır kapsamı).
+    /// </summary>
+    public string? ClientUserAgent { get; }
 
     internal BackupProductLink BackupProducts { get; }
 
@@ -346,17 +356,40 @@ public sealed class SalesCommandScope
     /// (<c>CustomerIdentityMerger</c>), <paramref name="alsoCustomerId"/> taşınmamış bir kopya yazımı içindir.
     /// Dosyalar bağlı siparişlerden ÖNCE yüklenmeli (<see cref="LoadShipmentsAsync"/>'in sıra gerekçesi).
     /// </summary>
-    public async Task<IReadOnlyList<Shipment>> LoadOpenShipmentsAsync(
-        string customerId, string? alsoCustomerId, CancellationToken ct)
+    public Task<IReadOnlyList<Shipment>> LoadOpenShipmentsAsync(
+        string customerId, string? alsoCustomerId, CancellationToken ct) =>
+        LoadOpenOfAsync(new[] { customerId, alsoCustomerId ?? customerId }.Distinct().ToList(), ct);
+
+    /// <summary>
+    /// Kargo kararının havuzu (<see cref="ShipmentDecisionCore"/>): <paramref name="pool"/>'un müşterilerinin ve hedefin müşterisinin
+    /// açık (Pending ya da Held) dosyaları, İZLEYEREK ve en yenisi başta (birleşik müşteri spec'i 2026-12-21 §7.1: masaüstü kararında
+    /// kişinin, banka adımında satırın havuzu). Dosyalar bağlı siparişlerden ÖNCE yüklenmeli.
+    /// </summary>
+    internal Task<IReadOnlyList<Shipment>> LoadOpenShipmentsAsync(PoolScope pool, Shipment target, CancellationToken ct) =>
+        LoadOpenOfAsync(pool.CustomersWith(target).ToList(), ct);
+
+    /// <summary>Müşterilerin açık dosyaları, izleyerek; 1000'i aşan anahtar listesi parçalanır (SQL Server'ın 2100 parametre
+    /// sınırı, <see cref="PersonScopeReader.LoadChunk"/>).</summary>
+    private async Task<IReadOnlyList<Shipment>> LoadOpenOfAsync(IReadOnlyList<string> customers, CancellationToken ct)
     {
-        var customers = new[] { customerId, alsoCustomerId ?? customerId }.Distinct().ToList();
-        var open = await _db.Shipments
-            .Where(s => s.LicenseId == LicenseId && customers.Contains(s.CustomerId)
-                        && (s.Status == ShipmentStatus.Pending || s.Status == ShipmentStatus.Held))
-            .ToListAsync(ct);
+        var open = new List<Shipment>();
+        foreach (var chunk in customers.Chunk(PersonScopeReader.LoadChunk).Select(c => c.ToList()))
+            open.AddRange(await _db.Shipments
+                .Where(s => s.LicenseId == LicenseId && chunk.Contains(s.CustomerId)
+                            && (s.Status == ShipmentStatus.Pending || s.Status == ShipmentStatus.Held))
+                .ToListAsync(ct));
         foreach (var shipment in open) _shipments.TryAdd(shipment.Id, shipment);
-        return NewestFirst(open);
+        return NewestFirst(open.DistinctBy(s => s.Id));
     }
+
+    /// <summary>
+    /// Bir kişinin açık (Pending ya da Held) dosyaları, İZLEYEREK ve en yenisi başta (birleşik müşteri spec'i 2026-12-21
+    /// §7.1): dosya satırda kalır, havuz kişinindir — eylem üyelerinin (<see cref="PersonScope.ActionMembers"/>; gruplu
+    /// kişide silinmişler dahil, A3) bütün açık dosyaları. Kapsam kilit altında okunmuş olmalı. Dosyalar bağlı
+    /// siparişlerden ÖNCE yüklenmeli (<see cref="LoadShipmentsAsync"/>'in sıra gerekçesi).
+    /// </summary>
+    public Task<IReadOnlyList<Shipment>> LoadOpenShipmentsAsync(PersonScope person, CancellationToken ct) =>
+        LoadOpenOfAsync(person.ActionMembers, ct);
 
     /// <summary>Dosyalar en yenisi başta: <c>CreatedAt</c> azalan, sonra "N" biçimli Id azalan (ordinal) — masaüstündeki
     /// açık dosya sırası; sunucu GUID sıralaması (SQL Server'ın bayt sırası) yerel aynayla ayrışırdı.</summary>
@@ -367,23 +400,42 @@ public sealed class SalesCommandScope
             .ToList();
 
     /// <summary>
-    /// <c>attach-shipment</c>'ın adayları (§4.6, M22), İZLEYEREK: müşterinin bu lisanstaki, kargo bağı olmayan, iptal
-    /// edilmemiş, geçici yedek olmayan ve kargo bağı bilinen (<c>OriginReplicaId</c> dolu) siparişleri; yayını
-    /// devredilmiş ya da çağıranın kendi yayını (sahibi çağıran kopya; canlı olsa da) olanlar. Başka kopyanın canlı ya
-    /// da devrediliyor yayını görünmez (Y1, Y8) ve yayınsız sipariş aday değildir. Kargo ücreti satırı adaydır
-    /// (yerel <c>AttachLabels</c> gibi). Sipariş Id'sine göre sıralı.
+    /// <c>attach-shipment</c>'ın adayları (§4.6, M22), İZLEYEREK: kişinin (<see cref="AttachCandidates"/>) bu lisanstaki,
+    /// kargo bağı olmayan, iptal edilmemiş, geçici yedek olmayan ve kargo bağı bilinen (<c>OriginReplicaId</c> dolu)
+    /// siparişleri; yayını devredilmiş ya da çağıranın kendi yayını (sahibi çağıran kopya; canlı olsa da) olanlar. Başka
+    /// kopyanın canlı ya da devrediliyor yayını görünmez (Y1, Y8) ve yayınsız sipariş aday değildir. Kargo ücreti satırı
+    /// adaydır (yerel <c>AttachLabels</c> gibi). Sipariş Id'sine göre sıralı. Kapsam kilit altında okunmuş olmalı.
     /// </summary>
-    public async Task<IReadOnlyList<Order>> LoadAttachCandidatesAsync(string customerId, CancellationToken ct)
+    public async Task<IReadOnlyList<Order>> LoadAttachCandidatesAsync(PersonScope person, CancellationToken ct)
     {
-        var candidates = await AttachCandidates(_db, LicenseId, ReplicaId, customerId).ToListAsync(ct);
+        var candidates = await AttachCandidates(_db, LicenseId, ReplicaId, person).ToListAsync(ct);
         foreach (var order in candidates) Track(order);
         return candidates.OrderBy(o => o.Id).ToList();
     }
 
-    /// <summary>Bağlama ve salt okunur Elle gir aday ucu için ortak süzgeç.</summary>
-    internal static IQueryable<Order> AttachCandidates(LicenseDbContext db, Guid licenseId, Guid replicaId, string customerId) =>
-        UnattachedOrders(db, licenseId).Where(o => o.CustomerId == customerId
-            && o.OriginReplicaId != null && o.SessionId != null
+    /// <summary>
+    /// Bağlama ve salt okunur Elle gir aday ucu için ortak süzgeç; müşteri kümesi kişinin eylem sipariş anahtarları
+    /// (<see cref="PersonScope.ActionOrderKeys"/>: eylem üyeleri ve kopyaları, birleşik müşteri spec'i 2026-12-21 §8).
+    /// Sürüm kapısında ya da kapalı anahtarda (<see cref="PersonScope.IsRowScope"/>) bugünkü tek anahtarlı süzgeç kalır:
+    /// yalnız açılan kaydın asıl kaydı, kopyasız (eski masaüstünün beklediği küme). GUID'siz ya da sunucunun tanımadığı
+    /// anahtar yalnız kendisidir.
+    /// </summary>
+    internal static IQueryable<Order> AttachCandidates(
+        LicenseDbContext db, Guid licenseId, Guid replicaId, PersonScope person)
+    {
+        if (person.IsRowScope) return AttachCandidates(db, licenseId, replicaId, person.CanonicalKey);
+
+        var customers = person.ActionOrderKeys.ToList();
+        return Attachable(db, licenseId, replicaId, UnattachedOrders(db, licenseId).Where(o => customers.Contains(o.CustomerId)));
+    }
+
+    /// <summary>Bugünkü tek anahtarlı süzgeç: yalnız satır kapsamı için, <see cref="PersonScope"/> üzerinden çağrılır.</summary>
+    private static IQueryable<Order> AttachCandidates(LicenseDbContext db, Guid licenseId, Guid replicaId, string customerId) =>
+        Attachable(db, licenseId, replicaId, UnattachedOrders(db, licenseId).Where(o => o.CustomerId == customerId));
+
+    private static IQueryable<Order> Attachable(
+        LicenseDbContext db, Guid licenseId, Guid replicaId, IQueryable<Order> orders) =>
+        orders.Where(o => o.OriginReplicaId != null && o.SessionId != null
             && db.StreamSessions.Any(s => s.LicenseId == licenseId && s.Id == o.SessionId
                                           && (s.ReleasedAt != null || s.OwnerReplicaId == replicaId)));
 

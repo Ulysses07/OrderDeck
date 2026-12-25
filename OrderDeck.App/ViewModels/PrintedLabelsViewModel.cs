@@ -121,17 +121,27 @@ public sealed partial class PrintedLabelsViewModel : ObservableObject
 
     private readonly LabelRepository _labels;
     private readonly Func<string, IReadOnlyCollection<Label>, PaymentBadges>? _paymentBadges;
+    private readonly Func<IReadOnlyCollection<string>, IReadOnlyDictionary<string, PersonSearchTerms>>? _personTerms;
     private bool _suppressSelectionCount;
+
+    /// <summary>Etiket müşterisi → kişinin arama terimleri; <see cref="Load"/> her kurulumda toplu okur.</summary>
+    private IReadOnlyDictionary<string, PersonSearchTerms> _terms =
+        new Dictionary<string, PersonSearchTerms>(StringComparer.Ordinal);
 
     /// <param name="paymentBadges">(yayın, etiketler) → ödeme rozetleri ("ödeme istendi", bakiyeden
     /// "ödendi" — <see cref="CorrectedPaymentRequests.Badges"/>, fiyat düzeltmesinin ödeme listesiyle aynı
     /// tanım). Null = ödeme rozeti hesaplanmaz.</param>
+    /// <param name="personTerms">Etiket müşterileri → kişilerinin arama terimleri
+    /// (<see cref="CustomerRepository.GetPersonSearchTerms"/>; spec 2026-12-21 §6): arama etiketin kişisindeki canlı
+    /// üyelerin adlarında ve telefonlarında da eşleşir. Null = arama yalnız etiketin kendi alanlarında.</param>
     public PrintedLabelsViewModel(
         LabelRepository labels,
-        Func<string, IReadOnlyCollection<Label>, PaymentBadges>? paymentBadges = null)
+        Func<string, IReadOnlyCollection<Label>, PaymentBadges>? paymentBadges = null,
+        Func<IReadOnlyCollection<string>, IReadOnlyDictionary<string, PersonSearchTerms>>? personTerms = null)
     {
         _labels = labels;
         _paymentBadges = paymentBadges;
+        _personTerms = personTerms;
     }
 
     public ObservableCollection<PrintedLabelRowViewModel> Rows { get; } = new();
@@ -248,7 +258,12 @@ public sealed partial class PrintedLabelsViewModel : ObservableObject
         if (item is not PrintedLabelRowViewModel r) return false;
         var q = SearchText?.Trim();
         if (string.IsNullOrEmpty(q)) return true;
-        return Contains(r.Label.Code, q) || Contains(r.Display, q) || Contains(r.Label.Username, q);
+        if (Contains(r.Label.Code, q) || Contains(r.Display, q) || Contains(r.Label.Username, q)) return true;
+        // Kişi kapsamı (spec 2026-12-21 §6): etiketin kişisindeki canlı üyelerin adları ve telefonları.
+        if (!_terms.TryGetValue(r.CustomerId, out var terms)) return false;
+        if (terms.Texts.Any(t => Contains(t, q))) return true;
+        var phone = PhoneNormalizer.NormalizeTr(q);
+        return phone is not null && terms.Phones.Contains(phone, StringComparer.Ordinal);
     }
 
     private static bool Contains(string? haystack, string needle)
@@ -278,6 +293,8 @@ public sealed partial class PrintedLabelsViewModel : ObservableObject
         if (sessionId is not null)
         {
             var rows = _labels.GetPrintedBySession(sessionId);
+            _terms = _personTerms?.Invoke(rows.Select(r => r.Label.CustomerId).Distinct(StringComparer.Ordinal).ToList())
+                     ?? _terms;
             var badges = (withPaymentStatus ? _paymentBadges : null)?.Invoke(sessionId,
                     rows.Select(r => r.Label).ToList())
                 ?? PaymentBadges.None;

@@ -278,7 +278,8 @@ public sealed class SalesCommandService
                 && await OffBroadcastRefusalAsync(licenseId, replicaId, commandId, userAgent, ct) is { } notReady)
                 return notReady;
 
-            return await ApplyAsync(licenseId, commandId, replicaId, handler.Kind, hash, expected, command, transaction, ct);
+            return await ApplyAsync(
+                licenseId, commandId, replicaId, handler.Kind, hash, expected, command, transaction, userAgent, ct);
         }
         finally
         {
@@ -366,6 +367,8 @@ public sealed class SalesCommandService
     }
 
     /// <param name="transaction">Girişin açtığı işlem (<see cref="RunAsync"/>); komut ikinci işlem açmaz.</param>
+    /// <param name="userAgent">Masaüstünün <c>User-Agent</c>'ı; panelde null. Kapsama geçer
+    /// (<see cref="SalesCommandScope.ClientUserAgent"/>): kişi kapsamının masaüstü sürüm kapısı.</param>
     private async Task<SalesCommandReply> ApplyAsync(
         Guid licenseId,
         Guid commandId,
@@ -375,6 +378,7 @@ public sealed class SalesCommandService
         IReadOnlyList<SalesCommandExpected> expected,
         ISalesCommand command,
         IDbContextTransaction? transaction,
+        string? userAgent,
         CancellationToken ct)
     {
         var now = _clock.GetUtcNow();
@@ -382,7 +386,8 @@ public sealed class SalesCommandService
         string resultJson;
         SalesCommandResult result;
         IReadOnlyList<string> statusChangedCustomers;
-        var scope = new SalesCommandScope(_db, _shipmentAmounts, _releaser, licenseId, replicaId, now, expected);
+        var scope = new SalesCommandScope(
+            _db, _shipmentAmounts, _releaser, licenseId, replicaId, now, expected, clientUserAgent: userAgent);
         try
         {
             var outcome = await command.ExecuteAsync(scope, ct);

@@ -11,6 +11,7 @@ using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Services.Sync;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Services.WhatsApp;
 using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
@@ -1363,6 +1364,93 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
         (await LabelCountAsync(kit, conversation)).Should().Be(1, "Pending → Held: durum değişti, etiket commit'ten sonra");
     }
 
+    // ── Birleşik müşteri (spec 2026-12-21 §7.1; plan Görev 3): eşik sorusu kişi havuzundan, karar satırda ─────────────────────
+
+    /// <summary>
+    /// Banka adımının eşik sorusu kişi havuzundan okunur: adımın satırı A'nın yeni dosyası (100) eşiğin (300) altında, aynı kişinin B
+    /// üyesinin açık dosyasıyla (250) üstünde ⇒ <c>BoundNeedsDecision(Threshold)</c>. B'nin dosyası satırda kalır, dokunulmaz.
+    /// </summary>
+    [Fact]
+    public async Task Banka_esik_sorusu_kisi_havuzundan()
+    {
+        var (kit, stepId, fileB) = await PersonThresholdCaseAsync(_factory, purgedB: false);
+
+        (await RunAsync(stepId)).Should().Be(StepRunOutcome.NeedsDecision);
+
+        var step = await RunnerSeed.LoadStepAsync(kit, stepId);
+        (step.State, step.Reason).Should().Be(
+            (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Threshold),
+            "A'nın satırı 100, kişi havuzu 350: eşik kişinindir");
+        (await kit.ShipmentAsync(fileB)).Status.Should().Be(ShipmentStatus.Pending, "eşik sorusu salt okumadır");
+    }
+
+    /// <summary>A3: gruplu kişide silinmiş üyenin açık dosyası da eşik havuzuna girer (masaüstüyle aynı küme).</summary>
+    [Fact]
+    public async Task Banka_esik_sorusu_silinmis_uyenin_dosyasini_sayar()
+    {
+        var (kit, stepId, _) = await PersonThresholdCaseAsync(_factory, purgedB: true);
+
+        (await RunAsync(stepId)).Should().Be(StepRunOutcome.NeedsDecision);
+
+        var step = await RunnerSeed.LoadStepAsync(kit, stepId);
+        (step.State, step.Reason).Should().Be(
+            (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Threshold));
+    }
+
+    /// <summary>Kişi kapsamı kapalıyken (<c>CustomerPersonScope:Enabled=false</c>) eşik bugünkü gibi satır havuzundan: 100 &lt; 300.</summary>
+    [Fact]
+    public async Task Anahtar_kapaliyken_banka_esigi_satir_havuzundan()
+    {
+        using var off = new ScopeOffApiFactory();
+        var (kit, stepId, _) = await PersonThresholdCaseAsync(off, purgedB: false);
+
+        (await RunAsync(off, stepId)).Should().Be(StepRunOutcome.Bound);
+
+        var step = await RunnerSeed.LoadStepAsync(kit, stepId);
+        (step.State, step.Reason).Should().Be((PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null));
+    }
+
+    /// <summary>
+    /// Banka adımının kararı satır kapsamında kalır (spec 2026-12-21 §7.1; <see cref="PoolScope.Rows"/>): gruplu kişide saklı
+    /// <c>hold</c> yalnız adımın satırının dosyasına uygulanır, B üyesinin açık dosyası <c>Pending</c> kalır (B'nin kardeş adımı kendi
+    /// kararını verir).
+    /// </summary>
+    [Fact]
+    public async Task Banka_adimi_karari_satir_kapsaminda_kalir()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var released = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var group = $"g-{Guid.NewGuid():N}";
+        var a = await RunnerSeed.MemberAsync(kit, group, TestPhone.NewE164());
+        var b = await RunnerSeed.MemberAsync(kit, group);
+        var fileB = await RunnerSeed.FileWithOrdersAsync(kit, released, b, 250m);
+        var order = await RunnerSeed.OrderAsync(kit, released, a, 100m);
+        var stepId = await RunnerSeed.StepAsync(kit, await RunnerSeed.PaymentAsync(kit, 100m), a, [new(order.Id, 100m)],
+            s => s.Decision = PaymentShipmentStepDecision.Hold);
+
+        (await RunAsync(stepId)).Should().Be(StepRunOutcome.Bound);
+
+        var fileA = (await kit.OrderAsync(order.Id)).ShipmentId!.Value;
+        (await kit.ShipmentAsync(fileA)).Status.Should().Be(ShipmentStatus.Held, "saklı karar adımın dosyasına uygulandı");
+        (await kit.ShipmentAsync(fileB)).Status.Should().Be(ShipmentStatus.Pending, "banka kararı satırda kalır");
+    }
+
+    /// <summary>Eşik vakası: eşik 300; A (telefonlu) ve B aynı grupta; B'nin açık dosyası 250; A'nın 100'lük siparişini bağlayacak
+    /// kararsız adım.</summary>
+    private static async Task<(Kit Kit, Guid StepId, Guid FileB)> PersonThresholdCaseAsync(ApiFactory factory, bool purgedB)
+    {
+        var kit = await Kit.CreateAsync(factory);
+        await RunnerSeed.ShippingAsync(kit, threshold: 300m, fee: 50m);
+        var released = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var group = $"g-{Guid.NewGuid():N}";
+        var a = await RunnerSeed.MemberAsync(kit, group, TestPhone.NewE164());
+        var b = await RunnerSeed.MemberAsync(kit, group, purged: purgedB);
+        var fileB = await RunnerSeed.FileWithOrdersAsync(kit, released, b, 250m);
+        var order = await RunnerSeed.OrderAsync(kit, released, a, 100m);
+        var stepId = await RunnerSeed.StepAsync(kit, await RunnerSeed.PaymentAsync(kit, 100m), a, [new(order.Id, 100m)]);
+        return (kit, stepId, fileB);
+    }
+
     private Task<StepRunOutcome> RunAsync(Guid stepId) => RunAsync(_factory, stepId);
 
     /// <summary>Koşucuyu DI'ın yeni bir kapsamından çözüp adımı koşturur (işin yaptığı gibi).</summary>
@@ -1389,6 +1477,16 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
         };
 
         protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook);
+    }
+
+    /// <summary>Kişi kapsamı kapalı (<c>CustomerPersonScope:Enabled=false</c>) satış senkronu ayarlı fabrika.</summary>
+    private sealed class ScopeOffApiFactory : ApiFactory
+    {
+        protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
+        {
+            ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
+            ["CustomerPersonScope:Enabled"] = "false",
+        };
     }
 
     /// <summary>Banka anahtarı olmayan sunucu: banka modülü kapalı açılır (<see cref="BankHasher"/> çözülmez).</summary>
@@ -1429,6 +1527,23 @@ internal static class RunnerSeed
 
     /// <summary>GUID'li müşteri Id'si, "N" biçimi (masaüstünün gönderdiği küçük harf).</summary>
     public static string NewCustomer() => Guid.NewGuid().ToString("N");
+
+    /// <summary>Müşteri projeksiyonu (grup üyesi; kişisel alanlar üretilir); anahtarı "N" hex.</summary>
+    public static async Task<string> MemberAsync(Kit kit, string? group, string? phone = null, bool purged = false)
+    {
+        var id = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        await kit.WithDbAsync(db =>
+        {
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = id, LicenseId = kit.LicenseId, Platform = "instagram", Username = $"p{Guid.NewGuid():N}", GroupId = group,
+                Phone = phone, UpdatedAt = now, PurgedAt = purged ? now.AddMinutes(-30) : null,
+            });
+            return Task.CompletedTask;
+        });
+        return id.ToString("N");
+    }
 
     /// <summary>Basılmış sipariş (kitin varsayılanlarıyla; kaynağı yayının sahibi PC-A), verilen müşteri ve fiyatla.</summary>
     public static Task<Order> OrderAsync(Kit kit, Guid? session, string customer, decimal price, Action<Order>? shape = null) =>

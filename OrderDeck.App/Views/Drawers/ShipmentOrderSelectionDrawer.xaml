@@ -49,6 +49,9 @@
                                    Text="{Binding Order.Price, StringFormat='{}{0:N2} ₺'}" VerticalAlignment="Center"
                                    IsHitTestVisible="False"/>
                     </Grid>
+                    <TextBlock Text="{Binding AccountText}" Style="{StaticResource OD.Text.Hint}"
+                               Margin="28,2,0,0" TextWrapping="Wrap" IsHitTestVisible="False"
+                               Visibility="{Binding AccountText, Converter={StaticResource NullToCollapsedConverter}}"/>
                     <StackPanel Orientation="Horizontal" Margin="28,0,0,0">
                         <TextBlock Text="{Binding RequestLabel}" Style="{StaticResource OD.Text.Hint}"
                                    Margin="0,2,8,0"
@@ -76,6 +79,18 @@
                       Focusable="False" IsTabStop="False">
             <StackPanel Margin="{StaticResource OD.Pad.4}">
                 <TextBlock Text="Hangi siparişlerin ödendiğini seçin" Style="{StaticResource OD.Text.Section}"/>
+                <TextBlock Text="{Binding AccountBreakdown}" Style="{StaticResource OD.Text.Hint}"
+                           TextWrapping="Wrap"
+                           Visibility="{Binding AccountBreakdown, Converter={StaticResource NullToCollapsedConverter}}"/>
+                <!-- Kırmızı adres satırı (spec 2026-12-21 §9.2, A5): dökümün hemen altında, hesapların adresleri
+                     farklıyken. Danger = Accent (Colors.xaml), birleştirme onayının uyarısıyla aynı. -->
+                <TextBlock Text="{Binding AddressWarning}"
+                           TextWrapping="Wrap"
+                           FontFamily="{StaticResource OD.Font.Sans}"
+                           FontSize="{StaticResource OD.Font.F1}"
+                           FontWeight="SemiBold"
+                           Foreground="{StaticResource OD.Brush.Accent}"
+                           Visibility="{Binding AddressWarning, Converter={StaticResource NullToCollapsedConverter}}"/>
                 <TextBlock Text="Bilgi değişti, yenilendi" AutomationProperties.LiveSetting="Polite"
                            Style="{StaticResource SelectionWarning}"
                            Visibility="{Binding IsStale, Converter={StaticResource BoolToVisibleConverter}}"/>

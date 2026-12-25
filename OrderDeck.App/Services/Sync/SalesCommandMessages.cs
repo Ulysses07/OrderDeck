@@ -25,6 +25,11 @@ public static class SalesCommandMessages
     internal static string LocalThresholdUnavailable(bool labelsAttached) =>
         labelsAttached ? DecideFromShipment : "Kargo durumunu dosyadan kontrol edin.";
 
+    /// <summary>Dekont kargo adımının tek yeniden denemesi kişinin canlı bir hesabının etiketlerini bağlamadı: sunucu o
+    /// hesabı henüz tanımıyor ya da kişiye bağlamadı (spec 2026-12-21 §8, §11).</summary>
+    public const string PersonNotSynced =
+        "Kişinin bazı hesapları sunucuda henüz eşitlenmedi. Etiketlerin bir kısmı bağlanmadı; eşitleme bitince yeniden dene.";
+
     internal const string BankConnectionPending = "Bağlantı doğrulanıyor. Biraz sonra yeniden deneyin.";
     internal const string RecipientPaysFlagMissing = "Alıcı ödemeli işareti yazılamadı. Masaüstünden kontrol edin.";
     internal const string CheckShipmentDecision =

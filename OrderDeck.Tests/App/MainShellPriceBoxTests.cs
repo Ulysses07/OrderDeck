@@ -961,7 +961,7 @@ public class MainShellPriceBoxTests
     /// uygulaması/panel akışı, başka bir ekran).</summary>
     private static void ShipNow(MainShellTestHarness.Harness h, OrderDeck.App.ViewModels.LabelViewModel row)
     {
-        var shipments = new OrderDeck.Core.Sales.ShipmentService(new ShipmentRepository(h.Db), new LabelRepository(h.Db),
+        var shipments = new OrderDeck.Core.Sales.ShipmentService(new ShipmentRepository(h.Db), new LabelRepository(h.Db), new CustomerRepository(h.Db),
             OrderDeck.Tests.TestHelpers.LocalShipping.Off());
         var file = shipments.GetOrCreateOpenShipment(row.Label.CustomerId);
         shipments.AttachLabels(file.Id, new[] { row.Id });

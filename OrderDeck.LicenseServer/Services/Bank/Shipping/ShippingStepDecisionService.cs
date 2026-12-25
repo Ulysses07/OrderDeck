@@ -26,8 +26,11 @@ public sealed record ShippingOrderToken(Guid Id, int Version);
 /// <param name="ShipmentVersion">Seçimsiz nedende adımın dosyası varsa zorunlu; seçimli nedende okunmaz.</param>
 /// <param name="RequestId">İstek kimliği (boş olamaz).</param>
 /// <param name="Orders">Seçimli nedende zorunlu (boş liste geçerli), seçimsiz nedende boş olmalı (yok).</param>
+/// <param name="UserAgent">İstemcinin <c>User-Agent</c>'ı: yalnız yanıtın <c>Pool</c>'unun kapsamı
+/// (<see cref="PersonThresholdPool.ShowsPerson"/>); kararı değiştirmez. Null: satır kapsamı.</param>
 public sealed record ShippingDecideInput(
-    PaymentShipmentStepDecision Decision, int StepVersion, int? ShipmentVersion, Guid RequestId, IReadOnlyList<ShippingOrderToken>? Orders);
+    PaymentShipmentStepDecision Decision, int StepVersion, int? ShipmentVersion, Guid RequestId, IReadOnlyList<ShippingOrderToken>? Orders,
+    string? UserAgent = null);
 
 /// <summary>Kararın sonucunun türü (<see cref="ShippingStepDecisionService.DecideAsync"/>): uç onu HTTP yanıtına çevirir.</summary>
 public enum ShippingDecideKind
@@ -230,6 +233,7 @@ public sealed class ShippingStepDecisionService(
     ShortageTracker shortages,
     LabelRuleApplier labels,
     ShippingStepTrigger trigger,
+    PersonThresholdPool thresholdPool,
     ILogger<ShippingStepDecisionService> log)
 {
     /// <summary>Çakışmada deneme sayısı: bir kez baştan.</summary>
@@ -383,8 +387,14 @@ public sealed class ShippingStepDecisionService(
         step.Version++;
 
         var wire = PaymentShipmentStepRules.Wire(input.Decision);
+        // Gösterilen havuz (listenin pool'uyla tek kural): kişi kapsamındaki istemcide eşik sorusunun kişi havuzu, karardan sonra;
+        // satır kapsamında bugünkü satır havuzu. Karar yine yalnız satırdadır.
+        // Kapsam yalnız ayar ve UA'dan çıkar: satır kapsamında kişi okuması yapılmaz.
+        var pool = thresholdPool.ShowsPerson(input.UserAgent)
+            ? await thresholdPool.SumAsync(licenseId, customer, write.File is null ? write.Open : write.Open.Append(write.File), ct)
+            : PoolOf(write.Open, write.File);
         var response = new DecidedResponse(Lower(step.State), step.Reason is { } reason ? Lower(reason) : null, step.Version,
-            write.Stored, write.Shipped, write.File?.Id, write.File?.Version, PoolOf(write.Open, write.File),
+            write.Stored, write.Shipped, write.File?.Id, write.File?.Version, pool,
             write.Shipped ? null : wire, amounts.Difference, shippedPool);
         var flagBefore = input.Decision == PaymentShipmentStepDecision.RecipientPays && !write.Shipped
             ? shipping.RecipientPays
@@ -641,19 +651,24 @@ public sealed class ShippingStepDecisionService(
     }
 
     /// <summary>
-    /// Kararı dosyaya uygular ve eşiği sorar (sınıf özeti, "Karar ve eşik"): <c>normal</c> dışında çekirdek; eşik yalnız <c>normal</c>'de,
-    /// havuz (müşteri satırının açık dosyaları ve dosya) ve lisansın bugünkü ayarı kilitsiz okunur. Yeni hâl, neden ve bir dosyanın
-    /// durumu değişti mi.
+    /// Kararı dosyaya uygular ve eşiği sorar (sınıf özeti, "Karar ve eşik"): <c>normal</c> dışında çekirdek, satır havuzunda
+    /// (<see cref="PoolScope.Rows"/>; birleşik müşteri spec'i 2026-12-21 §7.1); eşik yalnız <c>normal</c>'de, havuz kişinin
+    /// (<see cref="PersonThresholdPool"/>: müşteri satırının açık dosyaları ve dosya ∪ kişinin eylem üyelerinin açık dosyaları) ve
+    /// lisansın bugünkü ayarı kilitsiz okunur. Yeni hâl, neden ve bir dosyanın durumu değişti mi.
     /// </summary>
     private async Task<(PaymentShipmentStepState State, PaymentShipmentStepReason? Reason, bool StatusChanged)> DecideOnAsync(
         SalesCommandScope scope, PaymentShipmentStep step, string customer, PaymentShipmentStepDecision decision, Shipment file,
         IReadOnlyList<Shipment> open, CancellationToken ct)
     {
         var statusChanged = decision != PaymentShipmentStepDecision.Normal
-                            && (await ShipmentDecisionCore.ApplyAsync(scope, customer, file, PaymentShipmentStepRules.Wire(decision), ct))
+                            && (await ShipmentDecisionCore.ApplyAsync(scope, PoolScope.Rows(customer, file.CustomerId), file,
+                                PaymentShipmentStepRules.Wire(decision), ct))
                             .StatusChanged;
         var settings = await LicenseShippingSettingsStore.ReadAsync(db, step.LicenseId, ct);
-        return PaymentShipmentStepRules.AsksThreshold(decision, IsOpen(file), PoolOf(open, file), settings)
+        var pool = decision == PaymentShipmentStepDecision.Normal && IsOpen(file)
+            ? await thresholdPool.SumAsync(step.LicenseId, customer, open.Append(file), ct)
+            : PoolOf(open, file);
+        return PaymentShipmentStepRules.AsksThreshold(decision, IsOpen(file), pool, settings)
             ? (PaymentShipmentStepState.BoundNeedsDecision, PaymentShipmentStepReason.Threshold, statusChanged)
             : (PaymentShipmentStepState.Bound, null, statusChanged);
     }

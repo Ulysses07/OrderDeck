@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using OrderDeck.App.Formatting;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Pages;
 using OrderDeck.App.Services.Sales;
@@ -480,6 +481,9 @@ public sealed partial class DekontEkleViewModel
     {
         var streams = new List<ShipmentSelectionStream>();
         var orders = new List<ShipmentSelectionOrder>();
+        // Adaylar kişinin bütün gönderilebilir hesaplarından gelir (spec 2026-12-21 §6): her satır hesabını taşır (§9.2).
+        var accounts = selection.Candidates.Select(c => c.Label.CustomerId).Distinct(StringComparer.Ordinal)
+            .ToDictionary(id => id, id => CustomerIdentityText.AccountText(_customers, id), StringComparer.Ordinal);
         foreach (var group in selection.Candidates.GroupBy(c => c.Label.SessionId))
         {
             Guid.TryParse(group.Key, out var streamId);
@@ -498,16 +502,16 @@ public sealed partial class DekontEkleViewModel
                     InRequest: badges?.RequestedLabels.Contains(label.Id) == true,
                     PaidRequest: candidate.PaidRequest ?? (badges?.BalancePaidLabels.Contains(label.Id) == true),
                     Blocked: candidate.Expected is null, Live: live, WaitsForRelease: false,
-                    BlockedReason: candidate.IneligibleReason));
+                    BlockedReason: candidate.IneligibleReason,
+                    Account: accounts[label.CustomerId], CustomerId: label.CustomerId));
             }
         }
 
-        var anotherMemberHasOrders = person.MemberIds.Where(id => id != person.LeasedId)
-            .Any(id => _labelRepository?.GetUnattachedByCustomer(id).Count != 0);
+        // Öbür üyelerin siparişleri artık adaylarda (kişi kapsamı); ön işaret yalnız sunucunun kanıtına bağlıdır.
         var stale = _staleSelection is { } previous && previous.CustomerId == person.LeasedId
             && previous.InputRevision == Volatile.Read(ref _inputRevision);
         var streamIds = streams.Select(stream => stream.Id).ToHashSet();
-        var canPreMark = selection.CanSuggestSelection && !anotherMemberHasOrders
+        var canPreMark = selection.CanSuggestSelection
             && orders.All(row => row.PaidRequest || (row.StreamId != Guid.Empty && !row.Blocked
                 && streamIds.Contains(row.StreamId)));
         var (ids, shortBy) = canPreMark
@@ -518,6 +522,7 @@ public sealed partial class DekontEkleViewModel
             : !stale && ids is not null ? new ShipmentSelectionPreMark("single-stream", ids) : null;
         return new ShipmentOrderSelectionViewModel(new ShipmentSelectionInput(null, payment, shipping, streams, orders, mark, shortBy),
             [new ShipmentSelectionDecision("attach", "Seçilenleri bağla")],
-            new ShipmentSelectionDecision("close", "Bağlamadan kapat"), stale: retained is null && stale) { ObservationStale = _observationStale };
+            new ShipmentSelectionDecision("close", "Bağlamadan kapat"), stale: retained is null && stale,
+            localAddressKey: id => AddressWarningText.LocalAddressKey(_customers, id)) { ObservationStale = _observationStale };
     }
 }

@@ -6,7 +6,8 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 // planı Görev 10, 11, Karar 22). Alan adları camelCase; hâl ve neden küçük harf (ToString().ToLowerInvariant()), karar ve ön işaretin
 // türü kebab (S3a'nın tel kuralı: normal, hold, ship-now, recipient-pays; request, single-stream). Müşteri ve sipariş satırının Id'si
 // projeksiyon Id'sinin hex'idir ("N"; GUID'siz yerel müşteri ham). Ad (FullName), görünen ad ve mesaj metni ayrı alan olarak hiçbir
-// uçta dönmez; müşterinin tanıtıcısı (telde username) yalnız listenin müşterisinde, aday ucunda ve kararda hiç dönmez. Tanıtıcı
+// uçta dönmez; müşterinin tanıtıcısı (telde username) listenin müşterisinde, aday ucunda yalnız adaylar kişinin birden çok müşteri
+// satırından geliyorsa siparişin handle'ında (birleşik müşteri spec'i 2026-12-21 §9.2), kararda hiç dönmez. Tanıtıcı
 // gösterim içindir (CustomerHandle.For; ortak sözleşme 2026-12-19): YouTube kanal kimliğiyle kayıtlı müşteride kanal kimliği yerine
 // görünen adı (@handle), o boşsa ad soyadı taşır; öbür müşterilerde kullanıcı adının kendisidir. Yani görünen ad ve ad soyad yalnız
 // bu yoldan, yalnız kanal kimlikli müşteride tele çıkar (bilinçli: sahip kanal kimliğinden kimin ödediğini anlayamıyordu).
@@ -47,8 +48,10 @@ public sealed record ShippingStepListDto(IReadOnlyList<ShippingStepItemDto> Item
 /// tahsisi düşülmüş; 500 + 80'e 500 ⇒ 80). Seçimli nedende, boş seçimde, GUID'siz yerel müşteride (kişi yok), hiçbir birime
 /// bağlanamayan seçili kayıtta (okunmayan birim), <c>session:</c> olmayan birimde (<c>cumulative</c>/<c>legacy</c>) ve kalanı
 /// bilinmeyen birimde boş: borç bilinmiyor (kural <c>ShippingStepReader</c> özetinin "Kartın girdileri"nde).</param>
-/// <param name="Pool">Müşteri satırının havuzu (koşucunun eşik kuralının girdisi): açık (<c>Pending</c>/<c>Held</c>) dosyalarının
-/// tutarı, adımın açık dosyası dahil.</param>
+/// <param name="Pool">Gösterilen havuz: açık (<c>Pending</c>/<c>Held</c>) dosyaların tutarı, adımın açık dosyası dahil. Kişi
+/// kapsamındaki istemcide (anahtar açık, masaüstü 0.9.16+) koşucunun eşik kuralının girdisidir: müşteri satırının ve kişinin eylem
+/// üyelerinin açık dosyaları (birleşik müşteri spec'i 2026-12-21 §7.1, <c>PersonThresholdPool</c>). Satır kapsamında (eski ya da
+/// sürümsüz istemci, panel, kapalı anahtar) yalnız müşteri satırının açık dosyaları; eşik orada da kişi havuzundan sorulur.</param>
 /// <param name="StateChangedAt">Hâlin son değiştiği an (sıra anahtarı).</param>
 public sealed record ShippingStepItemDto(
     Guid Id,
@@ -122,6 +125,9 @@ public sealed record ShippingStreamDto(Guid Id, DateTimeOffset StartedAt, bool L
 /// işaretsiz ve toplamsız.</param>
 /// <param name="Blocked">Kişinin başka müşteri satırının bu ödemeye ait açık adımı var: seçilemez.</param>
 /// <param name="Live">Yayını devredilmemiş: sürümü istenmez, bağ devirde.</param>
+/// <param name="Handle">Siparişin müşteri satırının tanıtıcısı (birleşik müşteri spec'i 2026-12-21 §9.2;
+/// <see cref="OrderDeck.LicenseServer.Services.CustomerSync.CustomerIdentity.HandleOrPurged"/>): yalnız adaylar birden çok müşteri
+/// satırından geliyorsa dolu, silinmiş üyede "(silinmiş hesap)". Boşsa telde yok; masaüstü hesabı yerel müşteriden kurar.</param>
 public sealed record ShippingCandidateDto(
     Guid Id,
     int Version,
@@ -135,7 +141,8 @@ public sealed record ShippingCandidateDto(
     bool UnallocatedRequest,
     bool PaidRequest,
     bool Blocked,
-    bool Live);
+    bool Live,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Handle = null);
 
 /// <summary>Ön işaret (§4.6.2): tür, kebab (<c>request</c>: onayda seçilen isteğin kümesi; <c>single-stream</c>: bağsızların hepsi tek
 /// yayında), ve işaretli siparişler, önek sırasıyla.</summary>
@@ -185,7 +192,9 @@ public sealed record ShippingOrderTokenDto(Guid? Id, int? Version);
 /// varsa karar bağla birlikte kalanın dosyasına iner, alan false.</param>
 /// <param name="ShipmentId">Kararın uygulandığı (ya da kargolanmış bulunan) dosya; saklanan kararda ve boş seçimde boş.</param>
 /// <param name="ShipmentVersion">O dosyanın karardan sonraki sürümü.</param>
-/// <param name="Pool">Müşteri satırının havuzu: açık (<c>Pending</c>/<c>Held</c>) dosyalarının karardan sonraki tutarı.</param>
+/// <param name="Pool">Gösterilen havuzun karardan sonraki tutarı, listenin <see cref="ShippingStepItemDto.Pool"/>'uyla aynı kapsamla:
+/// kişi kapsamındaki istemcide kişinin (satırın ve eylem üyelerinin) açık (<c>Pending</c>/<c>Held</c>) dosyaları, satır kapsamında
+/// müşteri satırının açık dosyaları. Karar yalnız satıra uygulanır.</param>
 /// <param name="CustomerKey">Adımın müşteri satırı (asıl kaydı, adım anahtarı biçiminde).</param>
 /// <param name="Decision">Uygulanan (ya da saklanan) karar, kebab; dosya kargolanmışsa boş (masaüstü bayrağı kurmaz).</param>
 /// <param name="Difference">Kart kararının ham farkı (ödeme − seçilen kümenin borcu: ürün toplamı + istenecek ücret); seçimsiz

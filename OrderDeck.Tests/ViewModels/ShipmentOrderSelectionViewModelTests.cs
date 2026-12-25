@@ -201,6 +201,111 @@ public class ShipmentOrderSelectionViewModelTests
         Assert.Empty(result.Orders);
     }
 
+    [Fact]
+    public void Secim_listesi_iki_hesapta_dokum_gosterir()
+    {
+        var stream = Stream();
+        var a = Guid.NewGuid().ToString("N");
+        var b = Guid.NewGuid().ToString("N");
+        ShipmentSelectionOrder Of(string customer, string account) =>
+            Order(stream, 100m) with { Account = account, CustomerId = customer };
+        var orders = new[]
+        {
+            Of(a, "Instagram @a"), Of(b, "Instagram @b"), Of(b, "Instagram @b"), Of(b, "Instagram @b"),
+            Of(b, "Instagram @b") with { IsShippingFee = true },
+        };
+
+        var vm = new ShipmentOrderSelectionViewModel(new(null, 400m, new(null, null, false), [stream], orders), [Normal]);
+
+        Assert.Equal("Bu kolide 2 hesabın etiketi var: Instagram @b 3 · Instagram @a 1.", vm.AccountBreakdown);
+        var group = Assert.Single(vm.Groups);
+        Assert.Equal(["Instagram @a", "Instagram @b", "Instagram @b", "Instagram @b"],
+            group.Products.Select(row => row.AccountText).Order(StringComparer.Ordinal));
+        Assert.Equal(b, Assert.Single(group.ShippingFees).Order.CustomerId);
+    }
+
+    [Fact]
+    public void Secim_listesi_tek_hesapta_ya_da_hesapsiz_dokum_gostermez()
+    {
+        var stream = Stream();
+        var a = Guid.NewGuid().ToString("N");
+        var single = new ShipmentOrderSelectionViewModel(new(null, 200m, new(null, null, false), [stream],
+            [Order(stream, 100m) with { Account = "TikTok @a", CustomerId = a },
+             Order(stream, 100m) with { Account = "TikTok @a", CustomerId = a }]), [Normal]);
+        var none = new ShipmentOrderSelectionViewModel(new(null, 200m, new(null, null, false), [stream],
+            [Order(stream, 100m), Order(stream, 100m)]), [Normal]);
+
+        Assert.Null(single.AccountBreakdown);
+        Assert.All(single.Groups.Single().Products, row => Assert.Equal("TikTok @a", row.AccountText));
+        Assert.Null(none.AccountBreakdown);
+        Assert.All(none.Groups.Single().Products, row => Assert.Null(row.AccountText));
+    }
+
+    // ── Kırmızı adres satırı (spec 2026-12-21 §9.2, A5; plan Görev 20) ─────────────────────────────────────────
+
+    private const string AddressWarning = "Dikkat: hesapların adresleri farklı. Göndermeden önce adresi kontrol et.";
+
+    [Fact]
+    public void Secim_listesinde_farkli_adreste_kirmizi_satir()
+    {
+        var stream = Stream();
+        var a = Guid.NewGuid().ToString("N");
+        var b = Guid.NewGuid().ToString("N");
+        var keys = new Dictionary<string, string?>
+        {
+            [a] = OrderDeck.Core.Customers.AddressKey.Of("Atatürk Cad.", "Kadıköy", "İstanbul"),
+            [b] = OrderDeck.Core.Customers.AddressKey.Of("İnönü Sok.", "Çankaya", "Ankara"),
+        };
+        ShipmentSelectionOrder Of(string customer, string account) =>
+            Order(stream, 100m) with { Account = account, CustomerId = customer };
+
+        var vm = new ShipmentOrderSelectionViewModel(new(null, 300m, new(null, null, false), [stream],
+                [Of(a, "Instagram @a"), Of(b, "Instagram @b"), Of(b, "Instagram @b")]), [Normal],
+            localAddressKey: id => keys.GetValueOrDefault(id));
+
+        Assert.NotNull(vm.AccountBreakdown);
+        Assert.Equal(AddressWarning, vm.AddressWarning);
+
+        var single = new ShipmentOrderSelectionViewModel(new(null, 300m, new(null, null, false), [stream],
+                [Of(a, "Instagram @a"), Of(b, "Instagram @b") with { IsShippingFee = true }]), [Normal],
+            localAddressKey: id => keys.GetValueOrDefault(id));
+        Assert.Null(single.AccountBreakdown);
+        Assert.Null(single.AddressWarning);
+        var noLookup = new ShipmentOrderSelectionViewModel(new(null, 300m, new(null, null, false), [stream],
+            [Of(a, "Instagram @a"), Of(b, "Instagram @b")]), [Normal]);
+        Assert.Null(noLookup.AddressWarning);
+    }
+
+    [Fact]
+    public void Secim_listesinde_silinmis_musteri_karsilastirmaya_girmez()
+    {
+        using var db = new OrderDeck.Tests.TestHelpers.InMemorySqlite();
+        new OrderDeck.Core.Storage.MigrationRunner(db).Run();
+        var customers = new OrderDeck.Core.Storage.Repositories.CustomerRepository(db);
+        string Add(string address, string district, string city)
+        {
+            var id = Guid.NewGuid().ToString("N");
+            customers.Insert(new OrderDeck.Core.Customers.Customer(id, "instagram", $"u{Guid.NewGuid():N}"[..12], null,
+                null, 100, 100, false, null, null, 0, 0m, BlacklistedAt: null, Address: address, Phone: null,
+                City: city, District: district));
+            return id;
+        }
+        var a = Add("Atatürk Cad.", "Kadıköy", "İstanbul");
+        var b = Add("İnönü Sok.", "Çankaya", "Ankara");
+        var stream = Stream();
+        ShipmentOrderSelectionViewModel Vm() => new(new(null, 200m, new(null, null, false), [stream],
+                [Order(stream, 100m) with { Account = "Instagram @a", CustomerId = a },
+                 Order(stream, 100m) with { Account = "Instagram @b", CustomerId = b }]), [Normal],
+            localAddressKey: id => OrderDeck.App.Formatting.AddressWarningText.LocalAddressKey(customers, id));
+
+        Assert.Equal(AddressWarning, Vm().AddressWarning);
+
+        using (var conn = db.Open())
+            Dapper.SqlMapper.Execute(conn, "UPDATE Customer SET PurgedAt = 1 WHERE Id = @b", new { b });
+
+        Assert.Null(Vm().AddressWarning);
+    }
+
     private static ShipmentSelectionStream Stream() => new(Guid.NewGuid(), DateTimeOffset.UnixEpoch, false);
 
     private static ShipmentSelectionOrder Order(ShipmentSelectionStream stream, decimal price) =>

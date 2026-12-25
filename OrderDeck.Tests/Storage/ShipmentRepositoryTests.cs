@@ -75,7 +75,7 @@ public class ShipmentRepositoryTests
 
         repo.Insert(NewShipment("sh1", status: ShipmentStatus.Pending));
 
-        var open = repo.GetOpenByCustomer("c1");
+        var open = repo.GetOpenByCustomerForRow("c1");
         open.Should().NotBeNull();
         open!.Id.Should().Be("sh1");
     }
@@ -88,7 +88,7 @@ public class ShipmentRepositoryTests
 
         repo.Insert(NewShipment("sh1", status: ShipmentStatus.Held));
 
-        var open = repo.GetOpenByCustomer("c1");
+        var open = repo.GetOpenByCustomerForRow("c1");
         open.Should().NotBeNull();
         open!.Status.Should().Be(ShipmentStatus.Held);
     }
@@ -101,7 +101,7 @@ public class ShipmentRepositoryTests
 
         repo.Insert(NewShipment("sh1", status: ShipmentStatus.Shipped) with { ShippedAt = 2000L });
 
-        var open = repo.GetOpenByCustomer("c1");
+        var open = repo.GetOpenByCustomerForRow("c1");
         open.Should().BeNull();
     }
 
@@ -114,7 +114,7 @@ public class ShipmentRepositoryTests
 
         repo.Insert(NewShipment("sh1", status: ShipmentStatus.RecipientPays));
 
-        var open = repo.GetOpenByCustomer("c1");
+        var open = repo.GetOpenByCustomerForRow("c1");
         open.Should().BeNull();
     }
 
@@ -309,9 +309,72 @@ public class ShipmentRepositoryTests
 
         repo.GetById("sh1")!.ServerVersion.Should().Be(5);
         repo.GetById("sh2")!.ServerVersion.Should().BeNull("yerelde açılmış, sunucu sürümü bilinmiyor");
-        repo.GetOpenByCustomer("c1")!.ServerVersion.Should().Be(5);
-        repo.GetAllOpenByCustomer("c1").Single(s => s.Id == "sh1").ServerVersion.Should().Be(5);
+        repo.GetOpenByCustomerForRow("c1")!.ServerVersion.Should().Be(5);
+        repo.GetAllOpenByPerson(new CustomerRepository(db).GetPerson("c1")).Single(s => s.Id == "sh1").ServerVersion.Should().Be(5);
         repo.GetByStatus(ShipmentStatus.Pending).Single(s => s.Id == "sh1").ServerVersion.Should().Be(5);
         repo.GetUnsynced().Single(s => s.Id == "sh1").ServerVersion.Should().Be(5);
+    }
+
+    // --- Kişi metotları (spec 2026-12-21 §7.1, §8; plan Görev 10) ---
+
+    private static (string A, string B) GroupedPerson(InMemorySqlite db)
+    {
+        var customers = new CustomerRepository(db);
+        var a = System.Guid.NewGuid().ToString("N");
+        var b = System.Guid.NewGuid().ToString("N");
+        foreach (var id in new[] { a, b })
+            customers.Insert(new Customer(id, "instagram", $"u{id[..10]}", null, null, 100, 100,
+                false, null, null, 0, 0m, BlacklistedAt: null, Address: null, Phone: null));
+        var groupId = System.Guid.NewGuid().ToString("N");
+        customers.SetGroupId(a, groupId);
+        customers.SetGroupId(b, groupId);
+        return (a, b);
+    }
+
+    private static void AddLabel(LabelRepository labels, string id, string customerId, bool shippingFee = false)
+        => labels.Insert(new Label(id, "s1", customerId, "instagram", "@a", "Mavi XL aldım", "MAVI", 100m,
+            AddedAt: 100, PrintedAt: null) with { IsShippingFee = shippingFee });
+
+    [Fact]
+    public void GetAllOpenByPerson_iki_uyenin_acik_dosyalarini_en_yenisi_basta_doner()
+    {
+        var (db, repo, _, _, _) = Fx();
+        using var _d = db;
+        var (a, b) = GroupedPerson(db);
+        repo.Insert(NewShipment("sh-a", customerId: a, createdAt: 1000L));
+        repo.Insert(NewShipment("sh-b", customerId: b, createdAt: 2000L, status: ShipmentStatus.Held));
+        repo.Insert(NewShipment("sh-b-kapali", customerId: b, createdAt: 3000L, status: ShipmentStatus.Shipped));
+        repo.Insert(NewShipment("sh-baska", customerId: "c1", createdAt: 4000L));
+        var customers = new CustomerRepository(db);
+
+        foreach (var opened in new[] { a, b })
+        {
+            var open = repo.GetAllOpenByPerson(customers.GetPerson(opened));
+            open.Select(s => s.Id).Should().Equal(new[] { "sh-b", "sh-a" }, "kişinin açık dosyaları, en yenisi başta");
+        }
+    }
+
+    [Fact]
+    public void CountOpenByPerson_bos_dosyayi_saymaz()
+    {
+        var (db, repo, labels, _, _) = Fx();
+        using var _d = db;
+        var (a, b) = GroupedPerson(db);
+        repo.Insert(NewShipment("sh-a-bos", customerId: a, createdAt: 1000L));
+        repo.Insert(NewShipment("sh-b", customerId: b, createdAt: 2000L));
+        repo.Insert(NewShipment("sh-a-ucret", customerId: a, createdAt: 3000L, status: ShipmentStatus.Held));
+        AddLabel(labels, "b-1", b);
+        AddLabel(labels, "a-ucret", a, shippingFee: true);
+        AddLabel(labels, "a-iptal", a);
+        repo.AttachLabel("sh-b", "b-1");
+        repo.AttachLabel("sh-a-ucret", "a-ucret");
+        repo.AttachLabel("sh-a-ucret", "a-iptal");
+        labels.MarkCancelled(new[] { "a-iptal" }, cancelledAt: 600, reason: "iptal");
+
+        var person = new CustomerRepository(db).GetPerson(a);
+
+        repo.CountOpenByPerson(person).Should().Be(1,
+            "olay: A'nın boş dosyası ve yalnız kargo ücreti/iptal taşıyan dosya sayılmaz; B'nin dosyası sayılır");
+        repo.GetAllOpenByPerson(person).Should().HaveCount(3, "havuz okuması dosyaları süzmez");
     }
 }

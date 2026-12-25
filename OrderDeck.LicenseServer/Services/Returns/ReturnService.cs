@@ -16,7 +16,8 @@ namespace OrderDeck.LicenseServer.Services.Returns;
 /// siparişi iptal etmez, not hedef bedeni stoktan düşmez. Dış çağrı yapılmaz: mesajı G30'un işi gönderir.
 ///
 /// <para><b>Kilit sırası</b> (G17, S02, S10): işlem açılır açılmaz lisansın iade kaynağı paylaşımlı; damga ve aktör onun
-/// altında okunur. Sonra asıl müşterinin ve dosyaların kargo kilitleri, gerekiyorsa yayın başına sıralı
+/// altında okunur. Sonra kişinin (eylem üyeleri; birleşik müşteri spec'i 2026-12-21 §7.3) ve dosyaların kargo kilitleri
+/// tek çağrıda, gerekiyorsa yayın başına sıralı
 /// <c>backup-link</c> kilitleri, en son paketin güncel, geçmiş ve doğrulanan asıllardan gelen bütün ürünleri için GUID
 /// sıralı paylaşımlı yapı kilitleri (tek hazırlık). Katalog ve değişim hedefi ilk kez bu kilitler altında okunur. Ürün
 /// yapısı meşgulse bekleme yoktur: paket geri alınır, 409 <c>stale</c>.</para>
@@ -70,20 +71,20 @@ public sealed class ReturnService
     private const string ExchangeSourceIndex = "IX_PendingExchanges_LicenseId_SourceOrderId";
 
     private readonly LicenseDbContext _db;
-    private readonly CustomerIdResolver _customers;
+    private readonly PersonScopeReader _people;
     private readonly ReturnBalanceWriter _balance;
     private readonly PendingExchangeService _exchanges;
     private readonly StockLedgerWriter _ledger;
 
     public ReturnService(
         LicenseDbContext db,
-        CustomerIdResolver customers,
+        PersonScopeReader people,
         ReturnBalanceWriter balance,
         PendingExchangeService exchanges,
         StockLedgerWriter ledger)
     {
         _db = db;
-        _customers = customers;
+        _people = people;
         _balance = balance;
         _exchanges = exchanges;
         _ledger = ledger;
@@ -204,34 +205,52 @@ public sealed class ReturnService
         if (await _db.ReturnBatches.AsNoTracking().AnyAsync(b => b.LicenseId == licenseId && b.Id == request.BatchId, ct))
             throw new ReturnConflictException(CodeBatchExists, "Bu paket zaten kaydedildi.");
 
-        // 2. Asıl müşteri ve dosyalar (G17 sırası): kargo kilitleri ön okumayla belirlenir, alınır, kilit altında
-        //    müşteri ve siparişler yeniden okunur.
+        // 2. Kişi ve dosyalar (G17 sırası; birleşik müşteri spec'i 2026-12-21 §7.1, §7.3): kargo kilitleri ön okumayla
+        //    belirlenir ve TEK çağrıda alınır — ön okumanın müşterileri ∪ kişinin eylem üyeleri ∪ açılan anahtarın asıl
+        //    kaydı (temsil satırı eylem üyelerinin içindedir). İkinci bir kilit çağrısı aynı kilitleri kargo bağlamanın
+        //    ters sırasıyla alırdı. Kilit altında kişi ve siparişler yeniden okunur.
         var ids = lines.Select(l => l.OrderId).ToList();
         var preview = await _db.Orders.AsNoTracking()
             .Where(o => o.LicenseId == licenseId && ids.Contains(o.Id))
             .Select(o => new { o.CustomerId, o.ShipmentId })
             .ToListAsync(ct);
-        var canonicalBefore = await _customers.CanonicalOfAsync(licenseId, request.CustomerId, ct);
+        var opened = request.CustomerId.ToString("N");
+        var seen = await _people.ReadAsync(licenseId, opened, ct);
         await StockCancellationPolicy.LockCustomersAsync(_db, licenseId,
-            preview.Select(o => o.CustomerId).Append(canonicalBefore.ToString("N")),
+            preview.Select(o => o.CustomerId).Concat(seen.ActionMembers).Append(seen.CanonicalKey),
             preview.Select(o => o.ShipmentId).OfType<Guid>().Distinct().ToList(), ct);
 
-        var canonical = await _customers.CanonicalOfAsync(licenseId, request.CustomerId, ct);
-        if (canonical != canonicalBefore)
+        // Kilit altında: üyelik, sipariş anahtarları (arada açılan kopya) ya da temsil satırı değiştiyse bayat. Asıl
+        // kaydın arada kopyaya dönmesi (birleşme, çözümle kilitli okuma arasında) projeksiyonu görünmez kılar: o da bayat.
+        // Bundan sonra yalnız bu okuma kullanılır.
+        var person = await _people.ReadAsync(licenseId, opened, ct, hold: true);
+        if (!string.Equals(person.CanonicalKey, seen.CanonicalKey, StringComparison.Ordinal)
+            || !string.Equals(person.MemberKey, seen.MemberKey, StringComparison.Ordinal)
+            || !string.Equals(person.ScopeKey, seen.ScopeKey, StringComparison.Ordinal)
+            || !string.Equals(person.Representative, seen.Representative, StringComparison.Ordinal)
+            || person.RepresentativeHasProjection != seen.RepresentativeHasProjection)
             throw new ReturnConflictException(CodeStale, "Müşteri kaydı bu arada değişti; yeniden deneyin.");
-        // Alacak ve notlar asıl kayda yazılır: arama gibi yalnız bu lisansta silinmemiş müşteri kaydı kabul edilir.
+
+        // Çapa = temsil satırı (A4): alacak, değişim notları ve paket buraya yazılır. Arama gibi yalnız bu lisansta
+        // silinmemiş kayıt kabul edilir; temsil satırı canlı üye varken canlıdır, silinmişse kişide canlı üye yoktur.
+        var anchor = Guid.TryParseExact(person.Representative, "N", out var representative)
+            ? representative
+            : throw new KeyNotFoundException("Müşteri bu lisansta bulunamadı.");
         if (!await _db.WpfCustomerProjections.AsNoTracking()
-                .AnyAsync(p => p.LicenseId == licenseId && p.Id == canonical && p.PurgedAt == null, ct))
+                .AnyAsync(p => p.LicenseId == licenseId && p.Id == anchor && p.PurgedAt == null, ct))
             throw new KeyNotFoundException("Müşteri bu lisansta bulunamadı.");
-        var person = (await _customers.CopiesOfAsync(licenseId, [canonical], ct)).Prepend(canonical).ToHashSet();
+        var members = person.ActionMembers.ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         var orders = await _db.Orders.AsTracking()
             .Where(o => o.LicenseId == licenseId && ids.Contains(o.Id))
             .ToDictionaryAsync(o => o.Id, ct);
         foreach (var line in lines)
         {
+            // Satırın sahibi kişinin bir eylem üyesi (asıl kayıt ya da kopyası; gruplu kişide silinmiş üye dahil, A3).
+            // Satırlar farklı üyelerin olabilir: karışık hesaplı paket tek kayıttır (A4).
             if (!orders.TryGetValue(line.OrderId, out var order)
-                || !Guid.TryParseExact(order.CustomerId, "N", out var owner) || !person.Contains(owner))
+                || !Guid.TryParseExact(order.CustomerId, "N", out _)
+                || person.MemberOf(order.CustomerId) is not { } owner || !members.Contains(owner))
                 throw new KeyNotFoundException("Sipariş bu müşterinin değil.");
             if (order.ReturnBatchId is not null)
                 throw new ReturnConflictException(CodeAlreadyReturned, "Satır daha önce iade alındı.");
@@ -288,7 +307,7 @@ public sealed class ReturnService
         {
             LicenseId = licenseId,
             Id = request.BatchId,
-            WpfCustomerId = canonical,
+            WpfCustomerId = anchor,
             OperatorId = operatorId,
             CreatedAt = now,
             OurFault = request.OurFault.Value,

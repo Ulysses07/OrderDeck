@@ -50,17 +50,25 @@ public sealed partial class OffBroadcastSaleViewModel : ViewModelBase
     /// (<see cref="SalesCommandMessages.OffBroadcastSalePending"/>).</summary>
     private (SalesCommandIntent Intent, bool OwnLines)? _unresolved;
 
-    /// <param name="customerId">Kartın yerel müşteri kimliği; sunucu asıl kayda uygulama anında çözer.</param>
+    /// <param name="customerId">Satışın yazılacağı yerel müşteri kimliği (kişinin satış hesabı, spec 2026-12-21 §7.2);
+    /// sunucu asıl kayda uygulama anında çözer.</param>
+    /// <param name="saleAccount">Satış hesabının hesap metni ("Instagram @kullanici"); verilirse çekmece hesabı yazar
+    /// (<see cref="SaleAccountText"/>).</param>
     public OffBroadcastSaleViewModel(string customerId, CatalogReplicaRepository catalog, ILabelEditor editor,
-        ILogger? log = null)
+        ILogger? log = null, string? saleAccount = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(customerId);
         _customerId = customerId;
         _catalog = catalog;
         _editor = editor;
         _log = log;
+        SaleAccountText = saleAccount is null ? null : $"Satış {saleAccount} hesabına yazılır.";
         Lines.CollectionChanged += OnLinesChanged;
     }
+
+    /// <summary>"Satış {Platform @hesap} hesabına yazılır." (spec 2026-12-21 §7.2): seçici yok, kural belirlenimli; metin
+    /// hesabı gösterir. Hesap verilmediyse null.</summary>
+    public string? SaleAccountText { get; }
 
     /// <summary>Arama kutusu: SK kodu, ürün adı ya da barkod. Her değişiklikte yerel kopyada aranır.</summary>
     [ObservableProperty] private string _searchText = "";

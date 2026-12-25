@@ -1364,7 +1364,8 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         _paymentFollowUp = paymentFollowUp;
         _printedNavigator = printedNavigator;
         PrintedLabels = new PrintedLabelsViewModel(labelRepo,
-            paymentFollowUp is null ? null : paymentFollowUp.Badges);
+            paymentFollowUp is null ? null : paymentFollowUp.Badges,
+            customerRepo.GetPersonSearchTerms);
         if (_printedNavigator is not null) _printedNavigator.Requested += OnPrintedLabelsRequested;
         _dialogs = dialogs;
         _drawers = drawers;

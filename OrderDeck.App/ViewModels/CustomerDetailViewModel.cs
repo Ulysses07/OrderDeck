@@ -59,6 +59,14 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     /// testlerin çoğu vermez — uyarı o zaman hiç gösterilmez.</summary>
     private readonly ShipmentRepository? _shipments;
 
+    /// <summary>Açık kargo uyarısının hesap dökümü (<see cref="ShipmentService.PoolAccounts"/>, spec 2026-12-21 §6). DI
+    /// verir; verilmezse uyarı dökümsüz yazılır.</summary>
+    private readonly ShipmentService? _shipmentService;
+
+    /// <summary>Son açılışın üye satırları (<see cref="CustomerRepository.GetPaymentPersonForCard"/>): öbür üyelerin
+    /// bakiye satırının hesap metni bunlardan kurulur.</summary>
+    private IReadOnlyList<Customer> _cardMembers = [];
+
     /// <summary>İptal, iptali geri alma ve yedek onayının tek karar noktası (spec 2026-10-13 §5.3 "Müşteri kartı"):
     /// mod Off'ta bugünkü <see cref="LabelService"/> çağrısı, mod On'da devredilmiş yayının etiketi komutla. DI
     /// yönlendiriciyi verir; verilmezse (testlerin çoğu) yalnız yerel düzenleyici.</summary>
@@ -135,6 +143,20 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))] private string? _address;
     [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))] private string? _tckn;
 
+    // Alan kaynağı (spec 2026-12-21 §6): değer açılan satırda boş olup kişinin başka (canlı) hesabından geldiyse
+    // "(@hesap kaydından)", açılan satırdansa null. TCKN'nin kaynağı yok: başka hesaptan hiç gösterilmez (KVKK).
+    [ObservableProperty] private string? _fullNameSource;
+    [ObservableProperty] private string? _phoneSource;
+    [ObservableProperty] private string? _emailSource;
+    [ObservableProperty] private string? _addressSource;
+
+    /// <summary>Kişinin birden çok hesabı var: etiket satırında hesap metni görünür (spec 2026-12-21 §6).</summary>
+    [ObservableProperty] private bool _showLabelAccounts;
+
+    /// <summary>Satır kipinde bakiyesi gösterilen satır (temsil satırı) dışındaki üyelerin sıfır olmayan bakiyeleri:
+    /// "Diğer hesaplardaki bakiye: Instagram @b 50,00 TL" (spec 2026-12-21 §6). Havuz kipinde ve yokken null.</summary>
+    [ObservableProperty] private string? _otherMemberBalances;
+
     /// <summary>Form üzerinden en az bir iletişim alanı toplandıysa true —
     /// detay dialog'unda "İletişim" bölümünü göstermek için.</summary>
     public bool HasContactInfo =>
@@ -175,7 +197,8 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         ILabelEditor? editor = null,
         ILogger<CustomerDetailViewModel>? log = null,
         CatalogReplicaRepository? catalog = null,
-        SalesChangesPullService? salesPull = null)
+        SalesChangesPullService? salesPull = null,
+        ShipmentService? shipmentService = null)
     {
         _salesPull = salesPull;
         _customers = customers;
@@ -186,6 +209,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         _api = api;
         _drawers = drawers;
         _shipments = shipments;
+        _shipmentService = shipmentService;
         _editor = editor ?? new LocalLabelEditor(labelService);
         _log = log;
         _catalog = catalog;
@@ -231,20 +255,24 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         DisplayName = c.DisplayName;
         FirstSeenLabel = TrFormats.DateTime(c.FirstSeenAt);
         LastSeenLabel  = TrFormats.DateTime(c.LastSeenAt);
-        TotalLabelsPrinted = c.TotalLabelsPrinted;
-        TotalAmount = c.TotalAmount;
+        // Başlık toplamları kişinin (spec 2026-12-21 §6): arama kartıyla aynı (Members.Sum).
+        TotalLabelsPrinted = card.Members.Sum(m => m.TotalLabelsPrinted);
+        TotalAmount = card.Members.Sum(m => m.TotalAmount);
         IsBlacklisted = c.IsBlacklisted;
         BlacklistReason = c.BlacklistReason;
         BlacklistedAtLabel = c.BlacklistedAt is long t ? TrFormats.DateTime(t) : "";
         NotesEdit = c.Notes ?? "";
 
-        // Form / iletişim alanları. FullName = kayıt formundaki gerçek Ad Soyad
-        // (ayrı kolon); yoksa platform takma adına (DisplayName) düşer.
-        FullName = c.FullName ?? c.DisplayName;
-        Phone = c.Phone;
-        Email = c.Email;
-        Address = c.Address;
-        Tckn = c.Tckn;
+        // Form / iletişim alanları kişi kapsamında (spec 2026-12-21 §6, PersonFieldRule): açılan satırda boşsa kişinin
+        // canlı bir hesabından gelir, kaynağı yazılır; silinmiş üyeden hiçbir alan alınmaz. FullName = kayıt formundaki
+        // gerçek Ad Soyad (ayrı kolon); kişide hiç yoksa açılan satırın platform takma adına (DisplayName) düşer.
+        _cardMembers = card.Members;
+        (FullName, FullNameSource) = ContactField(card, m => m.FullName);
+        if (FullName is null) FullName = c.DisplayName;
+        (Phone, PhoneSource) = ContactField(card, m => m.Phone);
+        (Email, EmailSource) = ContactField(card, m => m.Email);
+        (Address, AddressSource) = ContactField(card, m => m.Address);
+        Tckn = c.Tckn;   // KVKK hassas alan: başka hesaptan taşınmaz
 
         RecipientPaysMessage = null;
         ShowPerson(card);
@@ -255,16 +283,12 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         if (!CheckBankScope()) return false;
 
         Giveaways.Clear();
-        foreach (var g in _giveaways.GetParticipationsByCustomer(customerId)) Giveaways.Add(g);
+        foreach (var g in _giveaways.GetParticipationsByPerson(card.Person)) Giveaways.Add(g);
 
-        // Yerel taşıma iki açık kargo dosyası bırakabilir. Yeni etiketler en yenisine gider,
-        // eşik ve kargo kararı hepsini tek havuz sayar; fazla dosya bir sonraki kararda kapanır
-        // (ShipmentService) — operatörün yapacağı bir şey yok, yalnız bilgilendirilir.
-        var open = _shipments?.CountOpenByCustomer(c.Id) ?? 0;
-        OpenShipmentWarning = open > 1
-            ? $"Bu kişinin {open} açık kargo dosyası var (bilgisayarlar arası birleştirme sonrası). "
-              + $"Bir sonraki kargo kararı {(open == 2 ? "ikisine" : "hepsine")} birden uygulanır."
-            : null;
+        // Kişinin birden çok açık kargo dosyası olabilir (her hesap kendi dosyasında, yerel taşıma da iki dosya
+        // bırakabilir). Eşik ve kargo kararı hepsini tek havuz sayar (ShipmentService) — operatörün yapacağı bir şey
+        // yok, yalnız bilgilendirilir. Etiketi 0 olan dosya sayılmaz (spec 2026-12-21 §7.1).
+        OpenShipmentWarning = OpenShipmentWarningOf(card.Person);
 
         if (!CheckBankScope()) return false;
 
@@ -285,6 +309,33 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
         Identities.Clear();
         foreach (var identity in identities) Identities.Add(identity);
+    }
+
+    /// <summary>İletişim alanı ve kaynağı (<see cref="PersonFieldRule"/>): başka hesaptan geldiyse "(@hesap kaydından)".</summary>
+    private static (string? Value, string? Source) ContactField(
+        (PaymentPerson Person, IReadOnlyList<Customer> Members) card, Func<Customer, string?> field)
+    {
+        var (value, from) = PersonFieldRule.Pick(card.Person, card.Members, field);
+        if (from is null) return (value, null);
+        var member = card.Members.First(m => string.Equals(m.Id, from, StringComparison.Ordinal));
+        return (value, $"({CustomerIdentityText.AtHandle(member)} kaydından)");
+    }
+
+    /// <summary>Kişinin etiketli açık kargo dosyası birden çoksa uyarı (spec 2026-12-21 §6): "Bu kişinin {n} açık kargo
+    /// dosyası var ({Platform @a}: {adet} etiket, …). Bir sonraki kargo kararı hepsine birden uygulanır."; yoksa null.</summary>
+    private string? OpenShipmentWarningOf(PaymentPerson person)
+    {
+        if (_shipments is null) return null;
+        var open = _shipments.CountOpenByPerson(person);
+        if (open <= 1) return null;
+
+        var accounts = _shipmentService?.PoolAccounts(
+            _shipments.GetAllOpenByPerson(person).Select(s => s.Id).ToList()) ?? [];
+        var breakdown = accounts.Count == 0
+            ? ""
+            : " (" + string.Join(", ",
+                accounts.Select(a => $"{CustomerIdentityText.AccountText(a)}: {a.LabelCount} etiket")) + ")";
+        return $"Bu kişinin {open} açık kargo dosyası var{breakdown}. Bir sonraki kargo kararı hepsine birden uygulanır.";
     }
 
     internal void RefreshRecipientPays()
@@ -372,19 +423,20 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         }
     }
 
-    /// <summary>Kartın bakiye kimliği (server WpfCustomerProjection.Id). Açılan satır GUID ("N") ise o satır — bugünkü gibi.
-    /// Değilse (eski/yerel satır) kişinin sahip satırı (spec 2026-10-11 §6.1-f; GetPaymentPerson(id).OwnerId, sahip kuralı:
-    /// GUID'li ve sunucunun kabul edeceği satır). Böylece arama, sohbet ve kara listeden açılan kartlar aynı kişinin bakiyesini
-    /// okur; havuz kipinde panel GET bütün üyeler için aynı toplamı döner. Sahip yoksa (GUID'li ya da gönderilebilir üye yok)
-    /// false: "server eşlemesi yok" metni — o satırlar sunucuya hiç ulaşmaz. Bakiye okuması ve "Bakiye Ekle" bu Id'yi kullanır.
-    /// internal: testler sahip yedeğini doğrudan sınar.</summary>
+    /// <summary>Kartın bakiye kimliği (server WpfCustomerProjection.Id): her zaman kişinin temsil satırı (spec 2026-12-21 §5,
+    /// §6, A2b) — <c>GetPaymentPerson(id).OwnerId</c>, sahip kuralı: GUID'li ve sunucunun kabul edeceği satır, canlı ve
+    /// telefonlu önce. Kart hangi satırdan açılırsa açılsın (A ya da B, arama, sohbet, kara liste) aynı bakiyeyi okur ve
+    /// "Bakiye Ekle" aynı satıra yazar. Kişinin canlı ve gönderilebilir üyesi yoksa temsil satırı silinmiş bir üyedir ve
+    /// Bakiye Ekle oraya yazar (bugünkü davranış, spec §5 istisnası). Sahip yoksa bugünkü gibi açılan GUID satırı; o da
+    /// yoksa false: "server eşlemesi yok" metni — o satırlar sunucuya hiç ulaşmaz. Bakiye okuması ve "Bakiye Ekle" bu Id'yi
+    /// kullanır. internal: testler temsil satırını doğrudan sınar.</summary>
     internal bool TryGetProjectionId(out Guid id)
     {
         id = Guid.Empty;
         if (_customerId is null) return false;
-        if (Guid.TryParseExact(_customerId, "N", out id)) return true;
         var owner = _customers.GetPaymentPerson(_customerId).OwnerId;
-        return owner is not null && Guid.TryParseExact(owner, "N", out id);
+        if (owner is not null && Guid.TryParseExact(owner, "N", out id)) return true;
+        return Guid.TryParseExact(_customerId, "N", out id);
     }
 
     public async Task ReloadBalanceAsync()
@@ -409,6 +461,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
             BalanceLoaded = false;
             BalanceError = "Bu müşteri server eşlemesi olmadığı için bakiye gösterilemiyor.";
             BalanceTransactions.Clear();
+            OtherMemberBalances = null;
             return;
         }
         try
@@ -422,13 +475,48 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
             BalanceTransactions.Clear();
             foreach (var t in resp.Transactions)
                 BalanceTransactions.Add(BalanceTransactionRow.FromDto(t));
+            OtherMemberBalances = OtherMemberBalancesOf(resp, projectionId);
             BalanceLoaded = true;
         }
         catch (Exception ex)
         {
             BalanceError = $"Bakiye yüklenemedi: {ex.Message}";
             BalanceLoaded = false;
+            OtherMemberBalances = null;
         }
+    }
+
+    /// <summary>
+    /// "Diğer hesaplardaki bakiye" (spec 2026-12-21 §6, A2b): yalnız satır kipinde (<c>PoolMode == false</c>) bakiyesi
+    /// gösterilen satır (<paramref name="shown"/>, temsil satırı) dışındaki sıfır olmayan üye bakiyeleri, sunucunun
+    /// sırasıyla. Silinmiş üye "(silinmiş hesap)", yerelde bulunmayan "(bilinmeyen hesap)". Havuz kipinde, alan yoksa
+    /// (eski sunucu <c>Members</c>'ı iki kipte de döner ve kipi söylemez; havuz kipinde üye bakiyeleri gösterilen toplamın
+    /// içindedir, satır onları toplamın üstüne eklenmiş gibi gösterirdi) ya da listelenecek üye yoksa null: bugünkü kart.
+    /// </summary>
+    private string? OtherMemberBalancesOf(
+        OrderDeck.Licensing.Api.Models.CustomerBalanceDetailsResponse resp, Guid shown)
+    {
+        if (resp.PoolMode != false || resp.Members is not { Length: > 0 } members) return null;
+        var tr = CultureInfo.GetCultureInfo("tr-TR");
+        var parts = members
+            .Where(m => m.WpfCustomerId != shown && m.Balance != 0m)
+            .Select(m => $"{MemberAccountText(m.WpfCustomerId.ToString("N"), m.Purged)} {m.Balance.ToString("N2", tr)} TL")
+            .ToList();
+        return parts.Count == 0 ? null : "Diğer hesaplardaki bakiye: " + string.Join(" · ", parts);
+    }
+
+    /// <summary>Üyenin hesap metni, kartın son açılışındaki satırlardan (<see cref="CustomerIdentityText.AccountText(PoolAccount)"/>
+    /// kuralı). Sunucunun "N" hex Id'si yerel Id'yle harf duyarsız eşlenir.</summary>
+    private string MemberAccountText(string id, bool purged)
+    {
+        var person = _paymentPerson;
+        if (purged || person?.Members.Any(m => m.Purged && string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase)) == true)
+            return CustomerIdentityText.PurgedAccountText;
+        var c = _cardMembers.FirstOrDefault(m => string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase));
+        return c is null
+            ? CustomerIdentityText.UnknownAccountText
+            : CustomerIdentityText.AccountText(new PoolAccount(c.Id, c.Platform, c.Username, c.DisplayName, c.FullName,
+                Purged: false, 0));
     }
 
     [RelayCommand]
@@ -466,6 +554,11 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         Labels.Clear();
         SelectedLabels.Clear();
 
+        // Kişi kapsamı (spec 2026-12-21 §6): kişinin bütün hesaplarının etiketleri (History; gruplu kişide silinmiş
+        // üyeninkiler de, "(silinmiş hesap)" diye). Birden çok hesapta satır hesabı gösterir.
+        var person = _customers.GetPerson(_customerId);
+        ShowLabelAccounts = person.IsGrouped;
+
         // Scope: when an auction stream is currently active, show only the labels
         // this customer added during THIS stream — the auctioneer's most common
         // mid-stream task is correcting orders just placed, not auditing history.
@@ -475,12 +568,12 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         IReadOnlyList<CustomerLabelRow> rows;
         if (active is not null)
         {
-            rows = _labels.GetByCustomerAndSession(_customerId, active.Id);
+            rows = _labels.GetByPersonAndSession(person, active.Id);
             LabelsSectionTitle = "Bu yayındaki etiketler";
         }
         else
         {
-            rows = _labels.GetByCustomer(_customerId);
+            rows = _labels.GetByPerson(person);
             LabelsSectionTitle = "Tüm etiketler";
         }
 
@@ -703,7 +796,14 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         if (!CanAddOffBroadcastSale() || _catalog is null || _drawers is null || _customerId is null) return;
 
         _customerId = _customers.ResolveId(_customerId);
-        var sale = new OffBroadcastSaleViewModel(_customerId, _catalog, _editor, _log);
+        // Satış kişinin satış hesabına yazılır (spec 2026-12-21 §7.2): bir üyede sonucu bilinmeyen satış varsa o üye
+        // (yönlendiricinin tek bekleyen satış koruması kişi genelinde çalışsın), değilse son etiketi en yeni canlı ve
+        // gönderilebilir üye. Çekmece hesabı yazar.
+        var person = _customers.GetPerson(_customerId);
+        var saleCustomerId = SaleAccountRule.Pick(person, _labels.GetLastAddedAtByCustomer(person),
+            _editor.UnresolvedSaleCustomerOf(person));
+        var sale = new OffBroadcastSaleViewModel(saleCustomerId, _catalog, _editor, _log,
+            CustomerIdentityText.AccountText(_customers, saleCustomerId));
         sale.LabelsAdded += (_, _) =>
         {
             ReloadLabels();

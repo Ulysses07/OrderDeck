@@ -1,4 +1,6 @@
 using System.Windows;
+using Microsoft.Extensions.Logging;
+using OrderDeck.App.Formatting;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.App.Views.Drawers;
@@ -94,9 +96,7 @@ public sealed partial class MainShellViewModel
                     new ShipmentSelectionShipping(candidates.Shipping.Threshold, candidates.Shipping.Fee,
                         candidates.Shipping.RecipientPays),
                     candidates.Streams.Select(s => new ShipmentSelectionStream(s.Id, s.StartedAt, s.Live)).ToArray(),
-                    candidates.Orders.Select(o => new ShipmentSelectionOrder(o.Id, o.Version, o.StreamId,
-                        o.Platform, o.Code, o.Price, o.IsShippingFee, o.InRequest, o.UnallocatedRequest,
-                        o.PaidRequest, o.Blocked, o.Live)).ToArray(),
+                    BankSelectionOrders(candidates.Orders, LocalAccountText),
                     candidates.PreMarked is { } pre ? new ShipmentSelectionPreMark(pre.Kind, pre.OrderIds) : null,
                     candidates.ShortBy,
                     candidates.OldestPrefix is { } prefix
@@ -111,7 +111,7 @@ public sealed partial class MainShellViewModel
                 }.Where(choice => row.AllowedDecisions.Contains(choice.Value)).ToArray();
                 var vm = new ShipmentOrderSelectionViewModel(input, choices,
                     row.AllowedDecisions.Contains("normal") ? new("normal", "Normal (bağlamadan kapat)") : null,
-                    stale: shipping.NeedsFreshSelection(row.Id));
+                    stale: shipping.NeedsFreshSelection(row.Id), localAddressKey: LocalAddressKey);
                 // Zorunlu kapanış onaydan hemen sonra yetişirse alınmış cevabı
                 // akışa ilet. Geçersiz kartta gönderim yapılmadığını o bildirir.
                 var choice = await selector.ChooseAsync(vm) ?? vm.Result;
@@ -141,6 +141,50 @@ public sealed partial class MainShellViewModel
                 ShipmentDirective.Normal => new("normal"),
                 _ => null
             };
+        }
+    }
+
+    /// <summary>
+    /// Banka kargo adımının seçim satırları (spec 2026-12-21 §9.2): her satır hesabını taşır. Sunucunun tanıtıcısı
+    /// (<see cref="ShippingCandidateDto.Handle"/>) varsa o, yoksa (eski sunucu ya da tek satırlı kişi) satırın müşterisinin
+    /// yerel kaydından (<paramref name="localAccount"/>, müşteri başına bir kez okunur).
+    /// </summary>
+    internal static ShipmentSelectionOrder[] BankSelectionOrders(
+        IReadOnlyList<ShippingCandidateDto> orders, Func<string, string?> localAccount)
+    {
+        var local = new Dictionary<string, string?>(StringComparer.Ordinal);
+        string? Account(ShippingCandidateDto o)
+        {
+            if (o.Handle is { } handle) return CustomerIdentityText.ServerAccountText(o.Platform, handle);
+            if (!local.TryGetValue(o.CustomerId, out var text)) local[o.CustomerId] = text = localAccount(o.CustomerId);
+            return text;
+        }
+
+        return orders.Select(o => new ShipmentSelectionOrder(o.Id, o.Version, o.StreamId,
+            o.Platform, o.Code, o.Price, o.IsShippingFee, o.InRequest, o.UnallocatedRequest,
+            o.PaidRequest, o.Blocked, o.Live, Account: Account(o), CustomerId: o.CustomerId)).ToArray();
+    }
+
+    /// <summary>Yerel müşteriden hesap metni; okunamazsa satır hesapsız gösterilir (seçim akışı durmaz).</summary>
+    private string? LocalAccountText(string customerId)
+    {
+        try { return CustomerIdentityText.AccountText(_customerRepo, customerId); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning("Banka seçim listesi: satırın hesabı yerelden okunamadı ({ErrorType})", ex.GetType().Name);
+            return null;
+        }
+    }
+
+    /// <summary>Kırmızı adres satırı için satırın yerel adres anahtarı (spec 2026-12-21 §9.2, A5); okunamazsa satır
+    /// karşılaştırmaya girmez.</summary>
+    private string? LocalAddressKey(string customerId)
+    {
+        try { return AddressWarningText.LocalAddressKey(_customerRepo, customerId); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning("Banka seçim listesi: satırın adresi yerelden okunamadı ({ErrorType})", ex.GetType().Name);
+            return null;
         }
     }
 }

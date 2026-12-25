@@ -377,15 +377,17 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
     /// geçici yedek olmayan, kaynağı (<c>OriginReplicaId</c>) ve yayını bilinen siparişleri, bütün yayınlardan; ücret satırı da.
     /// Kopya Id'li sipariş asıl kaydın satırıyla gelir. Devredilmemiş yayının (canlı ya da devrediliyor) siparişi ve yayını
     /// <c>live</c>. Yedek, kaynaksız, yayınsız, iptal edilmiş, bağlı ve başka müşterinin siparişi yok. Yayın toplamı ücret satırını
-    /// saymaz. Kullanıcı adı, görünen ad ve mesaj metni dönmez.
+    /// saymaz. Siparişin kullanıcı adı, görünen adı ve mesaj metni dönmez; adaylar iki satırdan geldiği için her aday kendi satırının
+    /// tanıtıcısını taşır (<c>handle</c>; birleşik müşteri spec'i 2026-12-21 §9.2).
     /// </summary>
     [Fact]
     public async Task Aday_kisi_duzeyinde_butun_yayinlardan_canli_isaretli_yedek_kaynaksiz_iptal_bagli_yok()
     {
         var kit = await BankKitAsync();
         var group = $"g-{Guid.NewGuid():N}";
-        var ig = await CustomerAsync(kit, NewUsername(), groupId: group);
-        var tt = await CustomerAsync(kit, NewUsername(), platform: Tiktok, groupId: group);
+        var (igName, ttName) = (NewUsername(), NewUsername());
+        var ig = await CustomerAsync(kit, igName, groupId: group);
+        var tt = await CustomerAsync(kit, ttName, platform: Tiktok, groupId: group);
         var copy = await CustomerAsync(kit, NewUsername(), mergedInto: ig);
         var other = await CustomerAsync(kit, NewUsername());
         var released = await kit.SeedSessionAsync(Kit.Phase.Released);
@@ -431,7 +433,7 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
 
         ShippingCandidateDto Expected(Order o, Guid row, string platform, bool live) =>
             new(o.Id, o.SyncVersion, Hex(row), platform, o.Code, o.Price, o.SessionId!.Value, o.IsShippingFee, InRequest: false,
-                UnallocatedRequest: false, PaidRequest: false, Blocked: false, Live: live);
+                UnallocatedRequest: false, PaidRequest: false, Blocked: false, Live: live, Handle: row == ig ? igName : ttName);
         candidates.Orders.Should().BeEquivalentTo(new[]
         {
             Expected(a, ig, Instagram, live: false),

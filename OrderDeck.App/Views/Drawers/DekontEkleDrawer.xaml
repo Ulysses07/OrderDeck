@@ -53,6 +53,20 @@
                 <TextBox Text="{Binding CustomerUsername, UpdateSourceTrigger=PropertyChanged}"
                          Style="{StaticResource OD.TextBox}"
                          ToolTip="Müşterinin platformdaki kullanıcı adı (örn: @ayse_y)"/>
+                <!-- Hesap dökümü (spec 2026-12-21 §9.2): kişinin etiketleri birden çok hesaptansa müşteri alanının
+                     altında, Kaydet'ten önce. Mod kapalıyken seçim listesi açılmaz; kolinin kapsamı burada görünür. -->
+                <TextBlock Text="{Binding AccountBreakdown}" Style="{StaticResource OD.Text.Hint}"
+                           TextWrapping="Wrap"
+                           Visibility="{Binding AccountBreakdown, Converter={StaticResource NullToCollapsedConverter}}"/>
+                <!-- Kırmızı adres satırı (spec 2026-12-21 §9.2, A5): dökümün hemen altında, hesapların adresleri
+                     farklıyken. Danger = Accent (Colors.xaml), birleştirme onayının uyarısıyla aynı. -->
+                <TextBlock Text="{Binding AddressWarning}"
+                           TextWrapping="Wrap"
+                           FontFamily="{StaticResource OD.Font.Sans}"
+                           FontSize="{StaticResource OD.Font.F1}"
+                           FontWeight="SemiBold"
+                           Foreground="{StaticResource OD.Brush.Accent}"
+                           Visibility="{Binding AddressWarning, Converter={StaticResource NullToCollapsedConverter}}"/>
 
                 <TextBlock Text="GELEN TUTAR (TL)" Style="{StaticResource OD.Text.Micro}"
                            Margin="{StaticResource OD.Pad.Top5}"/>

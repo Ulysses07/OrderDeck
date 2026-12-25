@@ -7,6 +7,7 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 
@@ -110,18 +111,25 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
         await kit.WithDbAsync(async db => (await db.StreamSessions.SingleAsync(s => s.Id == handingOver)).ReleasedAt = now);
         await SuggestionAsync(true, "devirden sonra ikinci sipariş de aday");
 
+        // Kişi kapsamı (spec 2026-12-21 §6): öbür üyenin ve kopyasının bağsız siparişi artık adaydır, öneriyi kapatmaz.
         var otherPlatform = await RunnerSeed.OrderAsync(kit, live, member.ToString("N"), 100m, o => o.Platform = "tiktok");
-        await SuggestionAsync(false, "öbür platformun asıl müşteri satırında bağsız sipariş var");
+        await SuggestionAsync(true, "öbür platformun asıl müşteri satırındaki bağsız sipariş de aday");
+        var memberLegacy = await RunnerSeed.OrderAsync(kit, live, member.ToString("N"), 100m, o => o.OriginReplicaId = null);
+        await SuggestionAsync(false, "öbür üyede kaynağı bilinmeyen bağsız sipariş var");
+        await CancelAsync(memberLegacy.Id);
         await CancelAsync(otherPlatform.Id);
 
         var aliasOrder = await RunnerSeed.OrderAsync(kit, live, alias.ToString("N"), 100m);
-        await SuggestionAsync(false, "öbür asıl kaydın kopyasındaki bağsız sipariş de kapsama girer");
+        await SuggestionAsync(true, "öbür asıl kaydın kopyasındaki bağsız sipariş de aday");
+        var aliasLegacy = await RunnerSeed.OrderAsync(kit, live, alias.ToString("N"), 100m, o => o.OriginReplicaId = null);
+        await SuggestionAsync(false, "öbür asıl kaydın kopyasında kaynağı bilinmeyen bağsız sipariş var");
+        await CancelAsync(aliasLegacy.Id);
         await CancelAsync(aliasOrder.Id);
         await SuggestionAsync(true, "iptal edilen siparişler öneriyi engellemez");
 
         async Task SuggestionAsync(bool expected, string because)
         {
-            var json = await ReadAsync(kit, customer);
+            var json = await ReadAsync(kit, customer, PersonUa);
             json.GetProperty("canSuggestSelection").GetBoolean().Should().Be(expected, because);
         }
 
@@ -289,6 +297,176 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
         json.TryGetProperty("orders", out _).Should().BeFalse();
     }
 
+    // ── Kişi kapsamı (spec 2026-12-21 §6, §8; plan Görev 2) ───────────────────
+
+    private const string PersonUa = "OrderDeck-WPF/0.9.16";
+    private const string RowUa = "OrderDeck-WPF/0.9.15";
+
+    private static async Task<Guid> SeedMemberAsync(SalesCommandTestKit kit, string? groupId, string? phone = null, bool purged = false)
+    {
+        var id = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        await kit.WithDbAsync(db =>
+        {
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = id, LicenseId = kit.LicenseId, Platform = "instagram", Username = $"p{Guid.NewGuid():N}",
+                GroupId = groupId, Phone = phone, UpdatedAt = now, PurgedAt = purged ? now.AddMinutes(-30) : null,
+            });
+            return Task.CompletedTask;
+        });
+        return id;
+    }
+
+    private static List<Guid> CandidateIds(JsonElement json) =>
+        json.GetProperty("orders").EnumerateArray().Select(o => o.GetProperty("orderId").GetGuid()).ToList();
+
+    [Fact]
+    public async Task Kisi_kumesi_aday_doner()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        await kit.SeedReplicaAsync(kit.ReplicaId, DateTimeOffset.UtcNow);
+        var g = $"g-{Guid.NewGuid():N}";
+        var a = await SeedMemberAsync(kit, g, TestPhone.NewE164());
+        var b = await SeedMemberAsync(kit, g);
+        var released = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        var ofA = await RunnerSeed.OrderAsync(kit, released, a.ToString("N"), 100m);
+        var ofB = await RunnerSeed.OrderAsync(kit, released, b.ToString("N"), 200m);
+        await RunnerSeed.OrderAsync(kit, released, RunnerSeed.NewCustomer(), 300m);
+
+        var json = await ReadAsync(kit, a.ToString("N"), PersonUa);
+
+        CandidateIds(json).Should().BeEquivalentTo([ofA.Id, ofB.Id], "A'dan açılan kişinin adayları B'ninkileri de içerir");
+        json.GetProperty("canSuggestSelection").GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Guid_olmayan_anahtar_tek_satirdir()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        await kit.SeedReplicaAsync(kit.ReplicaId, DateTimeOffset.UtcNow);
+        var customer = $"yerel-{Guid.NewGuid():N}";
+        var released = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        var own = await RunnerSeed.OrderAsync(kit, released, customer, 100m);
+        await RunnerSeed.OrderAsync(kit, released, $"yerel-{Guid.NewGuid():N}", 100m);
+
+        var json = await ReadAsync(kit, customer, PersonUa);
+
+        CandidateIds(json).Should().Equal(own.Id);
+        json.GetProperty("canSuggestSelection").GetBoolean().Should().BeFalse("GUID'siz anahtarda ödeme kanıtı okunmaz");
+    }
+
+    [Fact]
+    public async Task Silinmis_uyenin_acik_siparisi_aday_ve_on_isareti_kapatmaz()
+    {
+        // A3: gruplu kişide silinmiş B'nin bağsız siparişi adaydır (bağlanır); adaylar tam olduğu için ön işaret açık.
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        await kit.SeedReplicaAsync(kit.ReplicaId, DateTimeOffset.UtcNow);
+        var g = $"g-{Guid.NewGuid():N}";
+        var a = await SeedMemberAsync(kit, g, TestPhone.NewE164());
+        var b = await SeedMemberAsync(kit, g, purged: true);
+        var released = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        var ofA = await RunnerSeed.OrderAsync(kit, released, a.ToString("N"), 100m);
+        var ofB = await RunnerSeed.OrderAsync(kit, released, b.ToString("N"), 200m);
+
+        var json = await ReadAsync(kit, a.ToString("N"), PersonUa);
+
+        CandidateIds(json).Should().BeEquivalentTo([ofA.Id, ofB.Id]);
+        json.GetProperty("canSuggestSelection").GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Surum_0915_satir_adaylari_alir()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        await kit.SeedReplicaAsync(kit.ReplicaId, DateTimeOffset.UtcNow);
+        var g = $"g-{Guid.NewGuid():N}";
+        var a = await SeedMemberAsync(kit, g, TestPhone.NewE164());
+        var b = await SeedMemberAsync(kit, g);
+        var released = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        var ofA = await RunnerSeed.OrderAsync(kit, released, a.ToString("N"), 100m);
+        await RunnerSeed.OrderAsync(kit, released, b.ToString("N"), 200m);
+        var copy = Guid.NewGuid();
+        await kit.SeedProjectionAsync(copy, mergedInto: a);
+        var ofCopy = await RunnerSeed.OrderAsync(kit, released, copy.ToString("N"), 50m);
+
+        CandidateIds(await ReadAsync(kit, a.ToString("N"), RowUa)).Should().Equal([ofA.Id],
+            "bugünkü bağlama satır kapsamı yalnız asıl kaydın anahtarıdır; kopya anahtarlı sipariş aday değil");
+        CandidateIds(await ReadAsync(kit, a.ToString("N"))).Should().Equal([ofA.Id], "sürümü bilinmeyen istemci de satır kapsamı");
+        CandidateIds(await ReadAsync(kit, a.ToString("N"), PersonUa)).Should().Contain(ofCopy.Id,
+            "kişi kapsamında kopya anahtarlı sipariş adaydır");
+    }
+
+    [Fact]
+    public async Task Satir_kapsaminda_on_isaret_bugunku_gibi_grubun_butun_bagsizlarina_bakar()
+    {
+        // Spec §12: 0.9.15 ve sürümü bilinmeyen istemci bugünkü davranışta kalır. Adaylar tek satırdır, fakat ön işaret
+        // bugünkü gibi ödeme kişisinin (grubun bütün üyeleri ve kopyaları) bağsızlarına bakar.
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        var now = DateTimeOffset.UtcNow;
+        await kit.SeedReplicaAsync(kit.ReplicaId, now);
+        var g = $"g-{Guid.NewGuid():N}";
+        var a = await SeedMemberAsync(kit, g, TestPhone.NewE164());
+        var b = await SeedMemberAsync(kit, g);
+        var bCopy = Guid.NewGuid();
+        await kit.SeedProjectionAsync(bCopy, mergedInto: b);
+        var customer = a.ToString("N");
+        var live = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Live, owner: kit.ReplicaId);
+        await RunnerSeed.OrderAsync(kit, live, customer, 100m);
+        await SuggestionAsync(true, "satırın bütün bağsızları aday");
+
+        var ofB = await RunnerSeed.OrderAsync(kit, live, b.ToString("N"), 100m);
+        await SuggestionAsync(false, "öbür üyenin bağsız siparişi satır kapsamında aday değil");
+        await CancelAsync(ofB.Id);
+
+        var ofCopy = await RunnerSeed.OrderAsync(kit, live, bCopy.ToString("N"), 100m);
+        await SuggestionAsync(false, "öbür üyenin kopyasındaki bağsız sipariş de kapsama girer");
+        await CancelAsync(ofCopy.Id);
+        await SuggestionAsync(true, "iptal edilen siparişler öneriyi engellemez");
+
+        async Task SuggestionAsync(bool expected, string because)
+        {
+            foreach (var ua in new string?[] { null, RowUa })
+            {
+                var json = await ReadAsync(kit, customer, ua);
+                json.GetProperty("canSuggestSelection").GetBoolean().Should().Be(expected, $"{because} (UA {ua ?? "yok"})");
+            }
+        }
+
+        Task CancelAsync(Guid id) => kit.WithDbAsync(async db => (await db.Orders.SingleAsync(o => o.Id == id)).CancelledAt = now);
+    }
+
+    [Fact]
+    public async Task Gruplu_kisi_isteginin_kaniti_satir_ve_kisi_kapsaminda_ayni()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        var now = DateTimeOffset.UtcNow;
+        await kit.SeedReplicaAsync(kit.ReplicaId, now);
+        var g = $"g-{Guid.NewGuid():N}";
+        var a = await SeedMemberAsync(kit, g, TestPhone.NewE164());
+        var b = await SeedMemberAsync(kit, g);
+        var customer = a.ToString("N");
+        var released = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        var ofA = await RunnerSeed.OrderAsync(kit, released, customer, 100m);
+        var ofB = await RunnerSeed.OrderAsync(kit, released, b.ToString("N"), 200m);
+        // Kişinin isteği B'nin kartından gönderildi: kaydın tek üyesi B, siparişleri A'nınkini de içerir.
+        var record = await RunnerSeed.RequestAsync(kit, b.ToString("N"), released, [ofA, ofB], 0m, now.AddHours(-5));
+        await kit.WithDbAsync(async db =>
+        {
+            var row = await db.PaymentRequestRecords.SingleAsync(r => r.Id == record);
+            row.PersonKey = PaymentPersonKey.ForCanonical(b, g);
+            row.PersonKeyHash = PaymentPersonKey.Hash(row.PersonKey);
+        });
+        var payment = await RunnerSeed.PaymentAsync(kit, 300m);
+        await RunnerSeed.AllocateAsync(kit, payment, record, 300m, now.AddHours(-3));
+
+        var person = await ReadAsync(kit, customer, PersonUa);
+        Mark(person, ofA.Id).ValueKind.Should().Be(JsonValueKind.True, "kişinin isteği tam ödendi");
+        foreach (var ua in new string?[] { null, RowUa })
+            Mark(await ReadAsync(kit, customer, ua), ofA.Id).ValueKind.Should().Be(JsonValueKind.True,
+                $"satır kapsamında da ödeme kişisi bugünkü gibi bütün grup (UA {ua ?? "yok"})");
+    }
+
     private static JsonElement Mark(JsonElement response, Guid orderId) => response.GetProperty("orders").EnumerateArray()
         .Single(o => o.GetProperty("orderId").GetGuid() == orderId).GetProperty("paidRequest");
 
@@ -297,9 +475,22 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
     private static Task<HttpResponseMessage> PostAsync(HttpClient client, Guid licenseId, string customerId, Guid replicaId) =>
         client.PostAsJsonAsync(Url(licenseId), new { customerId, replicaId });
 
-    private static async Task<JsonElement> ReadAsync(SalesCommandTestKit kit, string customerId)
+    private static async Task<HttpResponseMessage> PostAsync(
+        HttpClient client, Guid licenseId, string customerId, Guid replicaId, string userAgent)
     {
-        using var response = await PostAsync(kit.Client, kit.LicenseId, customerId, kit.ReplicaId);
+        using var request = new HttpRequestMessage(HttpMethod.Post, Url(licenseId))
+        {
+            Content = JsonContent.Create(new { customerId, replicaId }),
+        };
+        request.Headers.UserAgent.ParseAdd(userAgent);
+        return await client.SendAsync(request);
+    }
+
+    private static async Task<JsonElement> ReadAsync(SalesCommandTestKit kit, string customerId, string? userAgent = null)
+    {
+        using var response = userAgent is null
+            ? await PostAsync(kit.Client, kit.LicenseId, customerId, kit.ReplicaId)
+            : await PostAsync(kit.Client, kit.LicenseId, customerId, kit.ReplicaId, userAgent);
         response.StatusCode.Should().Be(HttpStatusCode.OK);
         return await response.Content.ReadFromJsonAsync<JsonElement>();
     }

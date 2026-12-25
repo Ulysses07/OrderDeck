@@ -1,0 +1,180 @@
+<UserControl x:Class="OrderDeck.App.Views.Drawers.MergeConfirmDrawer"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- "Müşterileri birleştir" onayı (spec 2026-12-21 §9.1). MergeIntoGroup'tan önce açılır; seçilen kartların
+         bütün satırları hesap hesap. Kırmızı uyarı (Danger = Accent, Colors.xaml) varsa odak Vazgeç'te başlar.
+         IsDefault KULLANILMAZ: çekmece modal değil, IsDefault Enter'ı bütün pencereye kaydeder
+         (PriceCorrectionResultView ile aynı gerekçe); varsayılan düğme odakla verilir (kod arkada).
+         Hesaplar alt alta, her biri bir blok (başlık + etiket:değer satırları), aralarında çizgi; yalnız dikey
+         kaydırılır. Yan yana sütunlar 400px'lik çekmecede iki hesapta bile yatay kaydırıcı açıyor, 3. ve
+         sonraki hesaplar (kırmızı uyarıyı doğuranlar dahil) sağda gözden kayboluyordu.
+         Kök Grid: liste satırı "*", çekmece kısa kalırsa yalnız liste küçülür; uyarılar üstte, düğmeler altta
+         hep görünür. MaxHeight uzun pencerede düğmeleri içerikten koparmaz.
+         DataContext: MergeConfirmViewModel. -->
+    <Grid Margin="{StaticResource OD.Pad.5}" VerticalAlignment="Top">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock Grid.Row="0"
+                   Text="{Binding Intro, Mode=OneTime}"
+                   TextWrapping="Wrap"
+                   FontFamily="{StaticResource OD.Font.Sans}"
+                   FontSize="{StaticResource OD.Font.F2}"
+                   Foreground="{StaticResource OD.Brush.Text}"/>
+
+        <TextBlock Grid.Row="1"
+                   Text="{Binding PhoneWarning, Mode=OneTime}"
+                   TextWrapping="Wrap"
+                   FontFamily="{StaticResource OD.Font.Sans}"
+                   FontSize="{StaticResource OD.Font.F1}"
+                   FontWeight="SemiBold"
+                   Foreground="{StaticResource OD.Brush.Accent}"
+                   Margin="{StaticResource OD.Pad.Top4}"
+                   Visibility="{Binding PhoneWarning, Converter={StaticResource NullToCollapsedConverter}}"/>
+        <TextBlock Grid.Row="2"
+                   Text="{Binding AddressWarning, Mode=OneTime}"
+                   TextWrapping="Wrap"
+                   FontFamily="{StaticResource OD.Font.Sans}"
+                   FontSize="{StaticResource OD.Font.F1}"
+                   FontWeight="SemiBold"
+                   Foreground="{StaticResource OD.Brush.Accent}"
+                   Margin="{StaticResource OD.Pad.Top4}"
+                   Visibility="{Binding AddressWarning, Converter={StaticResource NullToCollapsedConverter}}"/>
+
+        <Border Grid.Row="3"
+                Margin="{StaticResource OD.Pad.Top5}"
+                Padding="{StaticResource OD.Pad.4}"
+                Background="{StaticResource OD.Brush.Surface2}"
+                BorderBrush="{StaticResource OD.Brush.Border}"
+                BorderThickness="1"
+                CornerRadius="{StaticResource OD.Radius.Md}">
+            <Border.Resources>
+                <Style x:Key="CellLabel" TargetType="TextBlock" BasedOn="{StaticResource OD.Text.Micro}">
+                    <Setter Property="Margin" Value="{StaticResource OD.Pad.1}"/>
+                    <Setter Property="Padding" Value="{StaticResource OD.Pad.Right3}"/>
+                </Style>
+                <Style x:Key="CellValue" TargetType="TextBlock">
+                    <Setter Property="FontFamily" Value="{StaticResource OD.Font.Sans}"/>
+                    <Setter Property="FontSize" Value="{StaticResource OD.Font.F1}"/>
+                    <Setter Property="Foreground" Value="{StaticResource OD.Brush.Text}"/>
+                    <Setter Property="TextWrapping" Value="Wrap"/>
+                    <Setter Property="Margin" Value="{StaticResource OD.Pad.1}"/>
+                </Style>
+            </Border.Resources>
+
+            <!-- Grup 15 üyeye kadar çıkabiliyor (spec ön ölçümü): bloklar alt alta, sığmayan dikey kaydırılır.
+                 Yatay kaydırma kapalı (genel ScrollBar stili yatay çubuğu ters çiziyor, Base.xaml); uzun adres sarar.
+                 Etiket sütunu SharedSizeGroup ile bütün bloklarda aynı genişlikte, değerler hizalı başlar. -->
+            <ScrollViewer MaxHeight="480"
+                          HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollBarVisibility="Auto"
+                          Focusable="False">
+                <ItemsControl x:Name="ColumnsList" ItemsSource="{Binding Columns, Mode=OneTime}"
+                              Grid.IsSharedSizeScope="True"
+                              Focusable="False">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <!-- İlk blok hariç her bloğun üstünde ayraç çizgisi. -->
+                            <Border BorderBrush="{StaticResource OD.Brush.Border}">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="BorderThickness" Value="0,1,0,0"/>
+                                        <Setter Property="Margin" Value="{StaticResource OD.Pad.Top3}"/>
+                                        <Setter Property="Padding" Value="{StaticResource OD.Pad.Top3}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding RelativeSource={RelativeSource PreviousData}}"
+                                                         Value="{x:Null}">
+                                                <Setter Property="BorderThickness" Value="0"/>
+                                                <Setter Property="Margin" Value="0"/>
+                                                <Setter Property="Padding" Value="0"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" SharedSizeGroup="MergeLabel"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+                                    <TextBlock Grid.Row="0" Grid.ColumnSpan="2" Text="{Binding Account}"
+                                               FontWeight="SemiBold" Style="{StaticResource CellValue}"/>
+                                    <TextBlock Grid.Row="1" Text="Ad Soyad" Style="{StaticResource CellLabel}"/>
+                                    <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding FullName}"
+                                               Style="{StaticResource CellValue}"/>
+                                    <TextBlock Grid.Row="2" Text="Telefon" Style="{StaticResource CellLabel}"/>
+                                    <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding Phone}"
+                                               Style="{StaticResource CellValue}"/>
+                                    <TextBlock Grid.Row="3" Text="Adres" Style="{StaticResource CellLabel}"/>
+                                    <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding Address}"
+                                               Style="{StaticResource CellValue}"/>
+                                    <TextBlock Grid.Row="4" Text="Sipariş sayısı" Style="{StaticResource CellLabel}"/>
+                                    <!-- Silinmiş hesabın sipariş sayısı da gösterilmez (spec §9.1): yalnız "—". -->
+                                    <TextBlock Grid.Row="4" Grid.Column="1">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock" BasedOn="{StaticResource CellValue}">
+                                                <Setter Property="Text" Value="{Binding OrderCount}"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsPurged}" Value="True">
+                                                        <Setter Property="Text" Value="—"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
+        </Border>
+
+        <Border Grid.Row="4"
+                Margin="{StaticResource OD.Pad.Top4}"
+                Padding="{StaticResource OD.Pad.3}"
+                Background="{StaticResource OD.Brush.AmberTint}"
+                BorderBrush="{StaticResource OD.Brush.AmberTintBorder}"
+                BorderThickness="1"
+                CornerRadius="{StaticResource OD.Radius.Md}"
+                Visibility="{Binding BlacklistNotice, Converter={StaticResource NullToCollapsedConverter}}">
+            <TextBlock Text="{Binding BlacklistNotice, Mode=OneTime}" TextWrapping="Wrap"
+                       Style="{StaticResource OD.Text.Hint}"
+                       Foreground="{StaticResource OD.Brush.Text}"
+                       Margin="0"/>
+        </Border>
+
+        <TextBlock Grid.Row="5"
+                   Text="{Binding Footer, Mode=OneTime}" Style="{StaticResource OD.Text.Hint}"
+                   Margin="{StaticResource OD.Pad.Top4}"/>
+
+        <StackPanel Grid.Row="6"
+                    Orientation="Horizontal"
+                    HorizontalAlignment="Right"
+                    Margin="{StaticResource OD.Pad.Top5}">
+            <Button x:Name="CancelButton"
+                    Content="Vazgeç"
+                    Style="{StaticResource OD.Button.Ghost}"
+                    Margin="{StaticResource OD.Pad.X2}"
+                    Click="OnCancel"/>
+            <Button x:Name="ConfirmButton"
+                    Content="Birleştir"
+                    Style="{StaticResource OD.Button.Primary}"
+                    Margin="{StaticResource OD.Pad.X2}"
+                    Click="OnConfirm"/>
+        </StackPanel>
+    </Grid>
+</UserControl>

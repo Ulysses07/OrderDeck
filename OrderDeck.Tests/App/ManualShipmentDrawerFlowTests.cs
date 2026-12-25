@@ -1950,7 +1950,8 @@ public sealed class ManualShipmentDrawerFlowTests
     [Theory]
     [InlineData("210", false, true, null)]
     [InlineData("200", false, false, 10)]
-    [InlineData("210", true, false, null)]
+    // Kişi kapsamı (spec 2026-12-21 §6): bağlı hesabın siparişi adaylardadır, ön işareti kapatmaz; tutar ikisini kapsar.
+    [InlineData("290", true, true, null)]
     public async Task Kaydet_on_isareti_tutar_ve_bagli_hesabin_bagsiz_siparisine_gore_gosterir(
         string amount, bool withSiblingOrder, bool expectedMarked, int? expectedShortBy)
     {
@@ -1961,14 +1962,15 @@ public sealed class ManualShipmentDrawerFlowTests
         var customer = bed.RemoteCustomer(username);
         var order = bed.RemoteOrder(session, customer, price: 150m, username: username);
         Guid? sibling = null;
+        Guid? siblingOrder = null;
         if (withSiblingOrder)
         {
             sibling = Guid.NewGuid();
             var siblingUsername = $"test_{Guid.NewGuid():N}"[..20];
             bed.Server.SeedCustomer(sibling.Value, "instagram", siblingUsername, displayName: null);
-            // Aynı yayın: ön işareti kaldıran tek fark bağlı hesaptaki sipariş.
-            var siblingOrder = bed.RemoteOrder(session, sibling.Value, price: 80m, username: siblingUsername);
-            bed.Server.MutateOrder(siblingOrder, row => row with { Platform = "instagram" });
+            // Aynı yayın: tek fark bağlı hesaptaki sipariş.
+            siblingOrder = bed.RemoteOrder(session, sibling.Value, price: 80m, username: siblingUsername);
+            bed.Server.MutateOrder(siblingOrder.Value, row => row with { Platform = "instagram" });
         }
         await bed.PullAsync();
         bed.ModeOn();
@@ -1978,14 +1980,15 @@ public sealed class ManualShipmentDrawerFlowTests
             var groupId = Guid.NewGuid().ToString("N");
             bed.Customers.SetGroupId(SalesEditTestBed.N(customer), groupId);
             bed.Customers.SetGroupId(linkedId, groupId);
-            Assert.Equal("instagram", Assert.Single(bed.LabelRepo.GetUnattachedByCustomer(linkedId)).Platform);
+            Assert.Equal("instagram", Assert.Single(bed.LabelRepo.GetUnattachedByPerson(bed.Customers.GetPerson(linkedId), OrderDeck.Core.Customers.PersonSet.Action), label => label.CustomerId == linkedId).Platform);
             Assert.Contains(linkedId, bed.Customers.GetPaymentPerson(SalesEditTestBed.N(customer)).MemberIds);
         }
+        var expectedOrders = siblingOrder is { } linkedOrder ? new[] { order, linkedOrder } : [order];
         bed.Server.EnqueueJson(FakeSalesServer.ManualShipmentCandidates, 200, JsonSerializer.Serialize(new
         {
             canSuggestSelection = true,
-            orders = new[] { new { orderId = order, version = bed.Server.Order(order)!.Version,
-                sessionId = session, paidRequest = false } },
+            orders = expectedOrders.Select(id => new { orderId = id, version = bed.Server.Order(id)!.Version,
+                sessionId = session, paidRequest = false }),
         }));
         var state = new SelectedManualShipmentTests.BankState
         {
@@ -2001,7 +2004,7 @@ public sealed class ManualShipmentDrawerFlowTests
             var vm = new DekontEkleViewModel(
                 bed.Customers, bed.Sessions, new PaymentMatcherService(bed.LabelRepo, bed.Shipping),
                 bed.Shipments, bed.Shipping, NullLogger<DekontEkleViewModel>.Instance,
-                drawers: drawers, editor: router, labelRepository: bed.LabelRepo)
+                drawers: drawers, editor: router)
             {
                 AmountText = amount,
                 CustomerPlatform = "tiktok",
@@ -2016,9 +2019,8 @@ public sealed class ManualShipmentDrawerFlowTests
             var selector = Assert.IsType<ShipmentOrderSelectionDrawer>(drawers.Stack.Top!.Content);
             var selectionVm = Assert.IsType<ShipmentOrderSelectionViewModel>(selector.DataContext);
             var stream = Assert.Single(selectionVm.Groups);
-            var product = Assert.Single(stream.Products);
-            Assert.Equal(order, product.Order.Id);
-            Assert.Equal(expectedMarked, product.IsSelected);
+            Assert.Equal(expectedOrders.Order(), stream.Products.Select(product => product.Order.Id).Order());
+            Assert.All(stream.Products, product => Assert.Equal(expectedMarked, product.IsSelected));
             Assert.Equal(expectedMarked, selectionVm.CanSubmit);
             Assert.Equal((decimal?)expectedShortBy, selectionVm.ShortBy);
 
@@ -2026,9 +2028,13 @@ public sealed class ManualShipmentDrawerFlowTests
             selector.Arrange(new Rect(0, 0, 400, 500));
             ThemeTestHost.Pump();
             selector.UpdateLayout();
-            var check = Assert.Single(VisualChildren<CheckBox>(selector));
-            Assert.Same(product, check.DataContext);
-            Assert.Equal<bool?>(expectedMarked, check.IsChecked);
+            var checks = VisualChildren<CheckBox>(selector).ToList();
+            Assert.Equal(stream.Products.Count, checks.Count);
+            Assert.All(checks, check =>
+            {
+                Assert.Contains(check.DataContext, stream.Products);
+                Assert.Equal<bool?>(expectedMarked, check.IsChecked);
+            });
 
             var cancel = Assert.IsType<Button>(selector.FindName("CancelButton"));
             Assert.Equal("Vazgeç", cancel.Content);
@@ -2089,7 +2095,7 @@ public sealed class ManualShipmentDrawerFlowTests
             var drawers = new RecordingDrawers();
             var vm = new DekontEkleViewModel(bed.Customers, bed.Sessions,
                 new PaymentMatcherService(bed.LabelRepo, bed.Shipping), bed.Shipments, bed.Shipping,
-                NullLogger<DekontEkleViewModel>.Instance, drawers: drawers, editor: router, labelRepository: bed.LabelRepo)
+                NullLogger<DekontEkleViewModel>.Instance, drawers: drawers, editor: router)
             {
                 AmountText = recipientPaysChanged ? "210" : "150", CustomerPlatform = "tiktok",
                 CustomerUsername = bed.Customers.GetById(SalesEditTestBed.N(customer))!.Username,
