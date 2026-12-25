@@ -123,13 +123,16 @@ public partial class MainShellView : UserControl
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
-        // Phase 4c: trial just started this session — show banner once
+        // Phase 4c: trial just started this session — show banner once.
+        // Sohbet vaat edilmez: denemede TikTok/YouTube/Facebook kapalı, Instagram ise Facebook Sayfası
+        // bağlantısı ister ve o bağlantının sunucu ucu giriş yapmış (lisanslı) müşteri bekler.
         var licenseService = global::OrderDeck.App.App.Host.Services
             .GetRequiredService<global::OrderDeck.Licensing.Services.LicenseService>();
         if (licenseService.JustStartedTrial)
         {
             System.Windows.MessageBox.Show(
-                "Deneme süresi başladı. 14 gün boyunca Instagram chat ile tüm özellikleri ücretsiz kullanabilirsiniz.",
+                "Deneme süresi başladı. 14 gün boyunca uygulamayı ücretsiz deneyebilirsiniz. " +
+                "Canlı yayın sohbeti (Instagram dahil) lisanslı hesapla giriş yapınca açılır.",
                 "OrderDeck — Deneme süresi",
                 System.Windows.MessageBoxButton.OK,
                 System.Windows.MessageBoxImage.Information);

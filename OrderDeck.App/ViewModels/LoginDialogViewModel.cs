@@ -165,7 +165,8 @@ public sealed partial class LoginDialogViewModel : ObservableObject
             await _licenseService.ActivateAsync(Selected.LicenseKey, machineName: Environment.MachineName);
             RequestClose?.Invoke(this, EventArgs.Empty);
         }
-        catch (SlotFullException) { ErrorMessage = "Tüm cihaz slotları dolu. Diğer cihazda çıkış yap."; }
+        // Çıkış yapmak etkinleştirmeyi bırakmaz (DeactivateAsync çağrılmıyor); slotu yalnız yönetim paneli açar.
+        catch (SlotFullException) { ErrorMessage = "Tüm cihaz slotları dolu. Slot açmak için destek ile iletişime geçin."; }
         catch (LicenseApiException ex) { ErrorMessage = "Hata: " + ex.Message; }
         finally { IsBusy = false; }
     }
