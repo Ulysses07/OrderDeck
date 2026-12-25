@@ -144,7 +144,10 @@ public sealed class CustomerProjectionFullSyncMigrationTests
         // eklenir, IdentityKey var olan satırlar için geriye dönük doldurulur.
         await migrator.MigrateAsync(target);
 
-        var rows = await db.WpfCustomerProjections
+        // Okuma hedefin şemasında, fatura bloğu öncesi kolonlarla: sonraki bir
+        // göç (CustomerInvoiceBlock) bu tabloya kolon ekledi, bugünkü model
+        // onları da okurdu (PreInvoiceBlockRows).
+        var rows = await PreInvoiceBlockRows.Projections(db)
             .Where(p => p.LicenseId == licenseId)
             .ToListAsync();
         rows.Should().HaveCount(4);
@@ -168,7 +171,7 @@ public sealed class CustomerProjectionFullSyncMigrationTests
         // BIN2 tam eşitlik: varsayılan (CI_AS) collation "ayşe🌸" ile "ayşe"yi
         // eşit sayabiliyordu (emoji göz ardı edilir); BIN2 bayt-bayt
         // karşılaştırdığı için bu sorgu "ayşe🌸" satırını YAKALAMAMALI.
-        var exactMatches = await db.WpfCustomerProjections
+        var exactMatches = await PreInvoiceBlockRows.Projections(db)
             .Where(p => p.LicenseId == licenseId && p.IdentityKey == "ayşe")
             .ToListAsync();
         exactMatches.Should().BeEmpty("BIN2 altında 'ayşe🌸' ile 'ayşe' tam eşit DEĞİL");

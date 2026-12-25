@@ -130,8 +130,12 @@ public sealed class SalesBackfillServiceTests : IDisposable
         _sessions = new SessionRepository(_db);
         _labels = new LabelRepository(_db);
         _cursors = new SyncCursorRepository(_db);
-        new CustomerRepository(_db).Insert(new Customer(_customerId, "tiktok", "ornek_alici", "Örnek Alıcı",
-            null, 1, 1, false, null, null, 0, 0m, null, null, null));
+        // Müşteri satırı doğrudan SQL ile, eski şemanın kolonlarıyla (öbür kolonlar varsayılan): bugünkü
+        // CustomerRepository.Insert 048 şemasında koşamaz, mezar taşı boşaltması göç 056'nın fatura kolonlarını da yazar.
+        using var conn = _db.Open();
+        conn.Execute(@"INSERT INTO Customer (Id, Platform, Username, IdentityKey, DisplayName, FirstSeenAt, LastSeenAt)
+                       VALUES (@id, 'tiktok', 'ornek_alici', @key, 'Örnek Alıcı', 1, 1)",
+            new { id = _customerId, key = CustomerIdentity.KeyOrNull("ornek_alici") });
     }
 
     /// <summary>Ws: ilk dokunuşta 048 veritabanını 049'a yükseltir.</summary>

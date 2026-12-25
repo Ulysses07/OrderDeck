@@ -598,6 +598,18 @@ public class Program
                 OrderDeck.LicenseServer.Services.Facebook.FacebookOAuthExchanger>(
                 c => c.Timeout = TimeSpan.FromSeconds(fbTimeout <= 0 ? 15 : fbTimeout));
 
+        // Kayıt formunun ayarları (spec 2026-12-23 §7): şirket adına fatura anahtarı (IntakeForm__CompanyInvoiceEnabled,
+        // varsayılan false). Form sayfası her GET ve POST'ta IOptionsMonitor ile okur. Bağlama hoşgörülü (F1 incelemesi):
+        // bağlayıcı true/false dışı bir değerde her okumada atar, form (müşterinin tek kayıt yolu) 500 dönerdi. Değer yalnız
+        // bool.TryParse tutarsa kullanılır, okunamayan değer kapalı sayılır; uyarı açılışta tek sefer (Build'den sonra).
+        // Değişim izlemesi Configure(section)'daki gibi sürer: yapılandırma yeniden yüklenince IOptionsMonitor yeniden okur.
+        builder.Services.AddOptions<OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions>()
+            .Configure<IConfiguration>((o, config) => o.CompanyInvoiceEnabled =
+                OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions.ReadEnabled(
+                    config[OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions.CompanyInvoiceEnabledKey]));
+        builder.Services.AddSingleton<IOptionsChangeTokenSource<OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions>>(
+            sp => new ConfigurationChangeTokenSource<OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions>(
+                sp.GetRequiredService<IConfiguration>()));
         // Kayıt formu "hesabını bağla" girişleri (Faz 2). Store singleton: state ve
         // bağlı kimlik süreç içi IMemoryCache'te yaşıyor — YouTubeChannelResolver'la
         // aynı gerekçe, tek konteyner var, dağıtık cache gerekmez.
@@ -1167,6 +1179,14 @@ public class Program
                 .ScrubOrderTextOnPurge)
             app.Logger.LogWarning(
                 "SalesSync:ScrubOrderTextOnPurge kapalı — silinen müşterinin sipariş metni (takma ad, yorum) boşaltılmıyor, yalnız okurken maskeleniyor. Varsayılan açık (KVKK sahip kararı 8, 2026-10-23); kapatma bilinçli değilse .env'deki SalesSync__ScrubOrderTextOnPurge=false satırını silin ya da true yapın");
+
+        // Şirket adına fatura anahtarı (spec 2026-12-23 §7) true/false dışı bir değerle yazıldıysa kapalı sayılır, form
+        // bölümsüz açılır (F1 incelemesi). Ayar görünmeden kapalı kalmasın: açılışta tek uyarı, anahtarın adıyla.
+        if (OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions.IsUnreadable(
+                app.Configuration[OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions.CompanyInvoiceEnabledKey]))
+            app.Logger.LogWarning(
+                "{Key} okunamadı (yalnız true ya da false) — şirket adına fatura kapalı sayılıyor, kayıt formu Fatura türü bölümü olmadan açılır. .env'deki IntakeForm__CompanyInvoiceEnabled satırını true ya da false yapın",
+                OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions.CompanyInvoiceEnabledKey);
 
         // Hangfire recurring jobs — production only (testte ApiFactory MemoryStorage kullanır, recurring tetiklenmesin)
         if (!app.Environment.IsEnvironment("Testing"))

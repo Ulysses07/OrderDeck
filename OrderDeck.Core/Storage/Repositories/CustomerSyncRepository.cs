@@ -135,6 +135,8 @@ public sealed class CustomerSyncRepository
         _busy = busy;
     }
 
+    /// <summary>Senkron okumasının kolonları. Fatura bloğunun dokuzu (göç 056) da burada: yeniden anahtarlama
+    /// (<see cref="RekeyCore"/>) ve kopyadan taşınan küme (<see cref="Carried"/>) bloğu bu listeden kendiliğinden taşır.</summary>
     private const string Columns = @"
         Id, Platform, Username, FirstSeenAt, LastSeenAt, SyncSeq, PurgedAt,
         TotalLabelsPrinted, TotalAmount, AvatarUrl,
@@ -145,7 +147,9 @@ public sealed class CustomerSyncRepository
         Phone, PhoneChangedAt, Email, EmailChangedAt, Tckn, TcknChangedAt,
         WhatsAppConsent, WhatsAppConsentChangedAt, SmsConsent, SmsConsentChangedAt,
         IsBlacklisted, BlacklistReason, BlacklistedAt, BlacklistChangedAt,
-        Notes, NotesChangedAt";
+        Notes, NotesChangedAt,
+        InvoiceTitle, InvoiceTaxNumber, InvoiceTaxOffice, InvoiceEInvoiceDeclared, InvoiceAddressSameAsShipping,
+        InvoiceCity, InvoiceDistrict, InvoiceAddress, InvoiceChangedAt";
 
     /// <summary>Gönderim partisi: <c>SyncSeq &gt; since</c>, artan (036 sözleşmesi).
     /// <para>N03-g: imleç iş zamanı (<c>LastSeenAt</c>) değil, tablo geneli kesin artan
@@ -1228,7 +1232,9 @@ public sealed class CustomerSyncRepository
                Phone, PhoneChangedAt, Email, EmailChangedAt, Tckn, TcknChangedAt,
                WhatsAppConsent, WhatsAppConsentChangedAt, SmsConsent, SmsConsentChangedAt,
                IsBlacklisted, BlacklistReason, BlacklistedAt, BlacklistChangedAt,
-               Notes, NotesChangedAt)
+               Notes, NotesChangedAt,
+               InvoiceTitle, InvoiceTaxNumber, InvoiceTaxOffice, InvoiceEInvoiceDeclared, InvoiceAddressSameAsShipping,
+               InvoiceCity, InvoiceDistrict, InvoiceAddress, InvoiceChangedAt)
             VALUES
               (@Id, @Platform, @Username, @IdentityKey, NULL, @FirstSeenAt, @LastSeenAt,
                0, 0,
@@ -1239,7 +1245,9 @@ public sealed class CustomerSyncRepository
                @Phone, @PhoneChangedAt, @Email, @EmailChangedAt, @Tckn, @TcknChangedAt,
                @WhatsAppConsent, @WhatsAppConsentChangedAt, @SmsConsent, @SmsConsentChangedAt,
                @IsBlacklisted, @BlacklistReason, @BlacklistedAt, @BlacklistChangedAt,
-               @Notes, @NotesChangedAt)", p, tx);
+               @Notes, @NotesChangedAt,
+               @InvoiceTitle, @InvoiceTaxNumber, @InvoiceTaxOffice, @InvoiceEInvoiceDeclared, @InvoiceAddressSameAsShipping,
+               @InvoiceCity, @InvoiceDistrict, @InvoiceAddress, @InvoiceChangedAt)", p, tx);
         conn.Execute(CustomerRepository.ScrubIfTombstonedSql, new { id = c.Id }, tx);
         // U12: sunucu daha önce yerelde taşınmış bir Id'yi asıl kayıt olarak indirdi — Id yeniden
         // canlı; canlı Id yönlendirme kaynağı olamaz (yoksa çözüm onu başka satıra götürürdü).
@@ -1247,7 +1255,9 @@ public sealed class CustomerSyncRepository
     }
 
     /// <summary>Birimleri damgalarıyla AÇIKÇA yazar. Kilit altında olduğu için hiçbir
-    /// damga tetikleyicisi çalışmaz; silinmiş satıra SQL düzeyinde de yazılmaz.</summary>
+    /// damga tetikleyicisi çalışmaz; silinmiş satıra SQL düzeyinde de yazılmaz. Fatura bloğu
+    /// birim kuralının sonucuyla olduğu gibi (sunucunun değeri; yerel kırpma ya da normalleştirme yok —
+    /// <see cref="CustomerUnitMerge"/> sunucunun yazdığına yakınsar).</summary>
     private static void WriteFields(IDbConnection conn, IDbTransaction tx, string id, CustomerSyncState s)
         => conn.Execute(@"
             UPDATE Customer SET
@@ -1263,7 +1273,12 @@ public sealed class CustomerSyncRepository
                 SmsConsent = @SmsConsent, SmsConsentChangedAt = @SmsConsentChangedAt,
                 IsBlacklisted = @IsBlacklisted, BlacklistReason = @BlacklistReason,
                 BlacklistedAt = @BlacklistedAt, BlacklistChangedAt = @BlacklistChangedAt,
-                Notes = @Notes, NotesChangedAt = @NotesChangedAt
+                Notes = @Notes, NotesChangedAt = @NotesChangedAt,
+                InvoiceTitle = @InvoiceTitle, InvoiceTaxNumber = @InvoiceTaxNumber, InvoiceTaxOffice = @InvoiceTaxOffice,
+                InvoiceEInvoiceDeclared = @InvoiceEInvoiceDeclared,
+                InvoiceAddressSameAsShipping = @InvoiceAddressSameAsShipping,
+                InvoiceCity = @InvoiceCity, InvoiceDistrict = @InvoiceDistrict, InvoiceAddress = @InvoiceAddress,
+                InvoiceChangedAt = @InvoiceChangedAt
             WHERE Id = @Id AND PurgedAt IS NULL", FieldParams(id, s), tx);
 
     private static object FieldParams(string id, CustomerSyncState s) => new
@@ -1278,7 +1293,14 @@ public sealed class CustomerSyncRepository
         SmsConsent = s.SmsConsent ? 1 : 0, s.SmsConsentChangedAt,
         IsBlacklisted = s.IsBlacklisted ? 1 : 0, s.BlacklistReason, s.BlacklistedAt, s.BlacklistChangedAt,
         s.Notes, s.NotesChangedAt,
+        s.InvoiceTitle, s.InvoiceTaxNumber, s.InvoiceTaxOffice,
+        InvoiceEInvoiceDeclared = Bit(s.InvoiceEInvoiceDeclared),
+        InvoiceAddressSameAsShipping = Bit(s.InvoiceAddressSameAsShipping),
+        s.InvoiceCity, s.InvoiceDistrict, s.InvoiceAddress, s.InvoiceChangedAt,
     };
+
+    /// <summary>Fatura bloğu bayrağının kolon değeri: 0/1, boş bayrak NULL (okunuşu <see cref="CustomerRepository.Flag"/>).</summary>
+    private static int? Bit(bool? value) => value is null ? null : value.Value ? 1 : 0;
 
     /// <summary>Dapper ara sınıfı: SQLite INTEGER → long (CustomerRepository.Row deseni).</summary>
     private sealed class Row
@@ -1321,6 +1343,15 @@ public sealed class CustomerSyncRepository
         public long? BlacklistChangedAt { get; set; }
         public string? Notes { get; set; }
         public long? NotesChangedAt { get; set; }
+        public string? InvoiceTitle { get; set; }
+        public string? InvoiceTaxNumber { get; set; }
+        public string? InvoiceTaxOffice { get; set; }
+        public long? InvoiceEInvoiceDeclared { get; set; }
+        public long? InvoiceAddressSameAsShipping { get; set; }
+        public string? InvoiceCity { get; set; }
+        public string? InvoiceDistrict { get; set; }
+        public string? InvoiceAddress { get; set; }
+        public long? InvoiceChangedAt { get; set; }
 
         public CustomerSyncState ToState() => new()
         {
@@ -1338,6 +1369,12 @@ public sealed class CustomerSyncRepository
             IsBlacklisted = IsBlacklisted == 1, BlacklistReason = BlacklistReason,
             BlacklistedAt = BlacklistedAt, BlacklistChangedAt = BlacklistChangedAt,
             Notes = Notes, NotesChangedAt = NotesChangedAt,
+            // Bayraklar masaüstünün tek okunuşuyla (göç 056'nın damga ölçütü buna bağlı).
+            InvoiceTitle = InvoiceTitle, InvoiceTaxNumber = InvoiceTaxNumber, InvoiceTaxOffice = InvoiceTaxOffice,
+            InvoiceEInvoiceDeclared = CustomerRepository.Flag(InvoiceEInvoiceDeclared),
+            InvoiceAddressSameAsShipping = CustomerRepository.Flag(InvoiceAddressSameAsShipping),
+            InvoiceCity = InvoiceCity, InvoiceDistrict = InvoiceDistrict, InvoiceAddress = InvoiceAddress,
+            InvoiceChangedAt = InvoiceChangedAt,
         };
     }
 }

@@ -75,6 +75,38 @@ public sealed class IntakeFormSubmission
     /// yayıncıda yok.</summary>
     public int? DataControllerVersion { get; set; }
 
+    // Şirket adına fatura (spec 2026-12-23 §7): "Fatura türü: Kurumsal" gönderiminin fatura bloğu. Blok vergi nosu doluysa
+    // vardır: unvan, vergi no, daire ve iki bayrak doludur; il, ilçe ve adres yalnız "aynı" işaretsizken doludur. Vergi no
+    // boşsa sekizi de boştur (Bireysel seçim, anahtar kapalı ya da bu özellikten önceki form: gönderimde şirket bilgisi
+    // yoktur). Tür ayrı kolon değildir: vergi no 10 hane şirket, 11 hane şahıs şirketi. Kolonlar yalnız genişletme
+    // (nullable); eski imaj onları yok sayar.
+
+    /// <summary>Firma adı (vergi levhasındaki unvan), en çok 200.</summary>
+    public string? InvoiceTitle { get; set; }
+
+    /// <summary>VKN (10 hane) ya da şahıs şirketinde sahibinin TC kimlik nosu (11 hane), ŞİFRELİ:
+    /// <see cref="TcknProtected"/> ile aynı koruma (TcknProtector, ortak amaç); her okuma Unprotect ile çözer. Şifreli
+    /// metin kırpılmaz.</summary>
+    public string? InvoiceTaxNumberProtected { get; set; }
+
+    /// <summary>Vergi dairesi (serbest metin), en çok 100.</summary>
+    public string? InvoiceTaxOffice { get; set; }
+
+    /// <summary>"E-fatura mükellefiyim": müşterinin beyanı, GİB listesinden doğrulanmaz.</summary>
+    public bool? InvoiceEInvoiceDeclared { get; set; }
+
+    /// <summary>"Fatura adresi kargo adresiyle aynı". true iken aşağıdaki üç kolon boş.</summary>
+    public bool? InvoiceAddressSameAsShipping { get; set; }
+
+    /// <summary>Fatura ili, <see cref="Services.IntakeForm.TurkeyRegions"/> listesinden.</summary>
+    public string? InvoiceCity { get; set; }
+
+    /// <summary>Fatura ilçesi, fatura ilinin ilçe listesinden.</summary>
+    public string? InvoiceDistrict { get; set; }
+
+    /// <summary>Fatura adresinin serbest metin kısmı, en çok 500.</summary>
+    public string? InvoiceAddress { get; set; }
+
     public DateTimeOffset SubmittedAt { get; set; }
     public string? IpAddress { get; set; }
     public string? UserAgent { get; set; }

@@ -80,10 +80,14 @@ public sealed partial class PeriodReportViewModel : ViewModelBase
     {
         // Aralık kullanıcıya gün bazında sorulur; sorgu [from, to) çalışır,
         // o yüzden bitiş gününün SONU = ertesi günün başlangıcı.
-        _rawRows = _labels.GetPeriodAccountRows(ToUnix(FromDate.Date), ToUnix(ToDate.Date.AddDays(1)));
+        // Şirket adına fatura (spec 2026-12-23 §8): blok kişi düzeyinde, kişinin dönemde etiketi olmayan satırlarından da.
+        // Satırlar ve adaylar aynı görüntüden: arada senkronla değişen grup kişiyi bloksuz bırakmasın.
+        var (rows, candidates) = _labels.GetPeriodReportSource(ToUnix(FromDate.Date), ToUnix(ToDate.Date.AddDays(1)));
+        _rawRows = rows;
+        var invoiceBlocks = PeriodReportBuilder.InvoicesByPerson(candidates);
 
-        _allPeople = PeriodReportBuilder.Build(_rawRows);
-        _invoices = PeriodReportBuilder.BuildInvoices(_rawRows);
+        _allPeople = PeriodReportBuilder.Build(_rawRows, invoiceBlocks);
+        _invoices = PeriodReportBuilder.BuildInvoices(_rawRows, invoiceBlocks);
 
         PersonCount = _allPeople.Count;
         CompleteCount = _allPeople.Count(p => p.HasInvoiceInfo);
@@ -137,8 +141,14 @@ public sealed partial class PeriodReportViewModel : ViewModelBase
         try
         {
             using var wb = new XLWorkbook();
-            WriteInvoiceSheet(wb.Worksheets.Add("e-Fatura"), startNumber);
-            WriteDetailSheet(wb.Worksheets.Add("Detay"));
+            PeriodReportSheets.WriteInvoices(wb.Worksheets.Add("e-Fatura"), _invoices, new EInvoiceSheetOptions(
+                NumberPrefix: NumberPrefix.Trim(),
+                StartNumber: startNumber,
+                NumberDigits: _settings.EInvoice.NumberDigits,
+                DefaultTckn: _settings.EInvoice.DefaultTckn?.Trim() ?? "",
+                ItemName: ItemName,
+                VatRate: VatRate));
+            PeriodReportSheets.WriteDetail(wb.Worksheets.Add("Detay"), _allPeople, _invoices.Count, FromDate, ToDate);
             wb.SaveAs(dlg.FileName);
 
             PersistEInvoiceSettings(startNumber);
@@ -146,7 +156,7 @@ public sealed partial class PeriodReportViewModel : ViewModelBase
             MessageBox.Show(
                 $"Rapor kaydedildi:\n{dlg.FileName}\n\n" +
                 $"e-Fatura satırı: {_invoices.Count}\n" +
-                $"Adı olmadığı için faturaya girmeyen kişi: {MissingCount}",
+                $"Bilgisi eksik olduğu için faturaya girmeyen kişi: {MissingCount}",
                 "Başarılı", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception ex)
@@ -154,125 +164,6 @@ public sealed partial class PeriodReportViewModel : ViewModelBase
             MessageBox.Show($"Excel'e aktarma başarısız: {ex.Message}",
                 "Hata", MessageBoxButton.OK, MessageBoxImage.Error);
         }
-    }
-
-    /// <summary>
-    /// Muhasebenin entegratöre yüklediği e-Arşiv şablonu. Sütun sırası ve
-    /// başlıkları BİREBİR sabit — şablon sütun adına göre okunuyor, sıra veya
-    /// yazım değişirse yükleme reddedilir. Doldurulmayan sütunlar (telefon,
-    /// irsaliye, ÖTV vs.) örnekte de boş; başlıkları yine de yazılıyor ki
-    /// dosya şablonla aynı şekle sahip olsun.
-    /// </summary>
-    private void WriteInvoiceSheet(IXLWorksheet ws, long? startNumber)
-    {
-        for (int i = 0; i < EInvoiceTemplate.Headers.Length; i++)
-            ws.Cell(1, i + 1).Value = EInvoiceTemplate.Headers[i];
-        ws.Row(1).Style.Font.Bold = true;
-
-        var prefix = NumberPrefix.Trim();
-        var digits = _settings.EInvoice.NumberDigits;
-        var defaultTckn = _settings.EInvoice.DefaultTckn?.Trim() ?? "";
-
-        int row = 2;
-        int id = 1;
-        foreach (var inv in _invoices)
-        {
-            ws.Cell(row, EInvoiceTemplate.Id).Value = id;
-
-            if (prefix.Length > 0 && startNumber is long n)
-                ws.Cell(row, EInvoiceTemplate.InvoiceNumber).Value =
-                    prefix + (n + id - 1).ToString().PadLeft(digits, '0');
-
-            ws.Cell(row, EInvoiceTemplate.InvoiceDate).Value = inv.IssuedAt.Date;
-            ws.Cell(row, EInvoiceTemplate.InvoiceDate).Style.DateFormat.Format = "dd.MM.yyyy";
-            ws.Cell(row, EInvoiceTemplate.InvoiceTime).Value = inv.IssuedAt.TimeOfDay;
-            ws.Cell(row, EInvoiceTemplate.InvoiceTime).Style.DateFormat.Format = "h:mm:ss";
-
-            ws.Cell(row, EInvoiceTemplate.InvoiceType).Value = "SATIS";
-            ws.Cell(row, EInvoiceTemplate.InvoiceProfile).Value = "TEMELFATURA";
-            ws.Cell(row, EInvoiceTemplate.CurrencyCode).Value = "TRY";
-
-            // TCKN sayı olarak yazılıyor (örnek dosyada da öyle). TC kimlik
-            // numarası sıfırla başlayamadığı için sayıya çevirmek güvenli.
-            var tckn = string.IsNullOrWhiteSpace(inv.Tckn) ? defaultTckn : inv.Tckn.Trim();
-            if (long.TryParse(tckn, out var tcknNumber))
-                ws.Cell(row, EInvoiceTemplate.BuyerTckn).Value = tcknNumber;
-            else if (tckn.Length > 0)
-                ws.Cell(row, EInvoiceTemplate.BuyerTckn).Value = tckn;
-
-            ws.Cell(row, EInvoiceTemplate.BuyerFirstName).Value = inv.FirstName;
-            ws.Cell(row, EInvoiceTemplate.BuyerLastName).Value = inv.LastName;
-            ws.Cell(row, EInvoiceTemplate.BuyerCountry).Value = "TÜRKİYE";
-            // İl/ilçe yalnız 2026-08-03 sonrası kayıt formundan gelir; eski
-            // müşterilerde boş kalır ve tüm adres "Alıcı Sokak"a yazılır.
-            ws.Cell(row, EInvoiceTemplate.BuyerCity).Value = inv.City ?? "";
-            ws.Cell(row, EInvoiceTemplate.BuyerDistrict).Value = inv.District ?? "";
-            ws.Cell(row, EInvoiceTemplate.BuyerStreet).Value = inv.Address ?? "";
-            ws.Cell(row, EInvoiceTemplate.BuyerEmail).Value = inv.Email ?? "";
-            ws.Cell(row, EInvoiceTemplate.DeliveryType).Value = "ELEKTRONİK";
-
-            ws.Cell(row, EInvoiceTemplate.ItemName).Value = ItemName;
-            ws.Cell(row, EInvoiceTemplate.Quantity).Value = 1;
-            ws.Cell(row, EInvoiceTemplate.UnitCode).Value = "ADET";
-            ws.Cell(row, EInvoiceTemplate.VatRate).Value = VatRate;
-            ws.Cell(row, EInvoiceTemplate.TotalWithTax).Value = inv.TotalAmount;
-            ws.Cell(row, EInvoiceTemplate.TotalWithTax).Style.NumberFormat.Format = "0.00";
-
-            row++;
-            id++;
-        }
-    }
-
-    /// <summary>Operatörün kontrol ettiği okunabilir liste — dönemin tamamı
-    /// için kişi bazlı. Faturaya girmeyenler de burada, "Eksik" işaretiyle.</summary>
-    private void WriteDetailSheet(IXLWorksheet ws)
-    {
-        ws.Cell(1, 1).Value = $"Dönem Raporu — {FromDate:dd.MM.yyyy} / {ToDate:dd.MM.yyyy}";
-        ws.Cell(1, 1).Style.Font.Bold = true;
-
-        ws.Cell(2, 1).Value = "Kişi";           ws.Cell(2, 2).Value = _allPeople.Count;
-        ws.Cell(3, 1).Value = "Sipariş";        ws.Cell(3, 2).Value = _allPeople.Sum(p => p.OrderCount);
-        ws.Cell(4, 1).Value = "Toplam tutar";   ws.Cell(4, 2).Value = _allPeople.Sum(p => p.TotalAmount);
-        ws.Cell(4, 2).Style.NumberFormat.Format = "#,##0.00 \"TL\"";
-        ws.Cell(5, 1).Value = "e-Fatura satırı"; ws.Cell(5, 2).Value = _invoices.Count;
-
-        int row = 7;
-        string[] headers =
-        {
-            "#", "Ad Soyad", "TCKN", "Telefon", "Adres", "İl", "İlçe", "E-posta",
-            "Platform / Kullanıcı", "Alışveriş Günü", "Sipariş Adedi",
-            "Toplam Tutar (TL)", "Fatura Bilgisi"
-        };
-        for (int i = 0; i < headers.Length; i++)
-            ws.Cell(row, i + 1).Value = headers[i];
-        ws.Range(row, 1, row, headers.Length).Style.Font.Bold = true;
-        row++;
-
-        int no = 1;
-        foreach (var p in _allPeople)
-        {
-            ws.Cell(row, 1).Value = no++;
-            ws.Cell(row, 2).Value = p.FullName ?? p.DisplayLabel;
-            // TCKN/telefon metin olarak: 11 hane sayı olursa Excel bilimsel
-            // gösterime çevirip baştaki sıfırı yutuyor.
-            ws.Cell(row, 3).Value = p.Tckn ?? "";
-            ws.Cell(row, 3).Style.NumberFormat.Format = "@";
-            ws.Cell(row, 4).Value = p.Phone ?? "";
-            ws.Cell(row, 4).Style.NumberFormat.Format = "@";
-            ws.Cell(row, 5).Value = p.Address ?? "";
-            ws.Cell(row, 6).Value = p.City ?? "";
-            ws.Cell(row, 7).Value = p.District ?? "";
-            ws.Cell(row, 8).Value = p.Email ?? "";
-            ws.Cell(row, 9).Value = p.Accounts;
-            ws.Cell(row, 10).Value = p.DayCount;
-            ws.Cell(row, 11).Value = p.OrderCount;
-            ws.Cell(row, 12).Value = p.TotalAmount;
-            ws.Cell(row, 12).Style.NumberFormat.Format = "#,##0.00";
-            ws.Cell(row, 13).Value = p.InvoiceStatusLabel;
-            row++;
-        }
-
-        ws.Columns().AdjustToContents();
     }
 
     /// <summary>Bir sonraki raporda kaldığı yerden devam edebilmek için önek,
@@ -326,6 +217,9 @@ internal static class EInvoiceTemplate
     /// kayıt formu bunları ayrı sormuyor, hepsi bu sütuna yazılıyor.</summary>
     public const int BuyerStreet = 30;
     public const int BuyerEmail = 33;
+    /// <summary>"Alıcı Vergi Dairesi" — şirket adına fatura bloğunun vergi dairesi (spec 2026-12-23 §8); bloğu
+    /// olmayan kişide boş.</summary>
+    public const int BuyerTaxOffice = 35;
     public const int DeliveryType = 45;
     public const int ItemName = 53;
     public const int Quantity = 54;

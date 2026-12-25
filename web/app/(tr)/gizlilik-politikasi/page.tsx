@@ -14,7 +14,7 @@ export const metadata: Metadata = {
 // OrderDeck.LicenseServer/Services/IntakeForm/KvkkNotice.cs'te). Müşteri formda
 // bu metni okuduğunu onaylıyor; IntakeFormKvkkTests bu dosyanın özetini tutuyor
 // ve metnini formdaki kopyayla blok blok karşılaştırıyor.
-const EFFECTIVE_DATE = '2026-10-19';
+const EFFECTIVE_DATE = '2026-12-24';
 
 export default function PrivacyTr() {
   return (
@@ -83,12 +83,20 @@ export default function PrivacyTr() {
         </li>
         <li>Ad soyad, e-posta, telefon (WhatsApp) numarası ve kargo adresi</li>
         <li>Fatura için opsiyonel T.C. Kimlik Numarası (yalnızca alıcı girmek isterse)</li>
+        <li>
+          Fatura türü olarak Kurumsal seçilirse fatura bilgileri: firma adı (unvan), vergi kimlik
+          numarası ya da şahıs şirketinde T.C. Kimlik Numarası, vergi dairesi, alıcı işaretlerse
+          e-fatura mükellefi olduğu beyanı ve kargo adresinden farklıysa fatura adresi
+        </li>
         <li>WhatsApp ve/veya SMS ile bilgilendirme mesajı almaya dair açık rıza (onay kutuları)</li>
       </ul>
       <p>
         Bu veriler yalnızca ilgili yayıncının sipariş, ödeme, kargo ve fatura süreçleri için
         işlenir (havaleyle yapılan ödemenin kime ait olduğunun tespiti dahil, bkz. Bölüm 1.4);
-        üçüncü kişilerle pazarlama amacıyla paylaşılmaz veya satılmaz. Mesaj
+        üçüncü kişilerle pazarlama amacıyla paylaşılmaz veya satılmaz. Fatura bilgileri,
+        faturanın düzenlenmesi ve alıcıya iletilmesi amacıyla, Vergi Usul Kanunu'nun fatura
+        hükümlerinden doğan hukuki yükümlülüğün yerine getirilmesi için işlenir ve yayıncının
+        e-fatura entegratörüne ve Gelir İdaresi Başkanlığı'na aktarılır. Mesaj
         gönderimi yalnızca alıcının açıkça onay verdiği kanallardan yapılır; alıcı bu
         onayı dilediği an geri çekebilir. Bu verilerin veri sorumlusu, formu oluşturan
         yayıncıdır; {BRAND} verileri yayıncı adına barındırır ve yayıncının uygulamasına

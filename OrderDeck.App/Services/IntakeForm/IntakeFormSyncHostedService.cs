@@ -58,6 +58,21 @@ public sealed class IntakeFormSyncHostedService : BackgroundService
             _log.LogWarning(ex, "FullName backfill failed; will retry next launch");
         }
 
+        // Tek seferlik fatura yetişmesi (plan 2026-12-23 Görev 9): eski sürümün geçtiği formların fatura bloğu. Bitene dek
+        // aşağıdaki döngü her turda kaldığı yerden yeniden dener (işaret varken tek imleç okuması).
+        try
+        {
+            await _syncService.BackfillInvoiceBlocksOnceAsync(stoppingToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Fatura yetişmesi başarısız; sonraki turda yeniden");
+        }
+
         // PeriodicTimer ile değil, dinamik aralıklı Task.Delay kullanıyoruz
         // çünkü auth-failure sonrası aralık 2 dk yerine 15 dk olmalı.
         while (!stoppingToken.IsCancellationRequested)
@@ -103,6 +118,20 @@ public sealed class IntakeFormSyncHostedService : BackgroundService
             catch (Exception ex)
             {
                 _log.LogWarning(ex, "FullName backfill failed; will retry next interval");
+            }
+
+            // Fatura yetişmesi de ayrı korunur: hatası ad backfill'ini ve form senkronunu durdurmasın.
+            try
+            {
+                await _syncService.BackfillInvoiceBlocksOnceAsync(stoppingToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Fatura yetişmesi başarısız; sonraki turda yeniden");
             }
         }
     }

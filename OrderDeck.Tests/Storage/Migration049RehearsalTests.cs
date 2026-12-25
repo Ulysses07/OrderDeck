@@ -129,7 +129,7 @@ public sealed class Migration049RehearsalTests(ITestOutputHelper output)
             new MigrationRunner(factory, EmbeddedMigrationScripts.UpTo(48)).Run();       // önceki sürümün koşucusu: no-op
             using (var c = factory.Open())
             {
-                c.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(55);
+                c.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(56);
                 c.ExecuteScalar<long>("SELECT Mode FROM SalesSyncState WHERE Id = 1").Should().Be(0);
                 // Hiçbir şema nesnesi v0.9.10'un kaydetmediği bir uygulama fonksiyonunu çağırmaz.
                 c.Query<string>("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")
@@ -685,7 +685,7 @@ public sealed class Migration049RehearsalTests(ITestOutputHelper output)
     private static void AssertMigrated(IDbConnectionFactory factory, Counts before)
     {
         using var c = factory.Open();
-        c.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(55);
+        c.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(56);
         SchemaDigest.Of(c, before.Columns).Should().Be(before.Digest,
             "yalnız ekleyici: göçten önce var olan her kolonun içeriği (SyncedAt, Revision, StockSyncedAt dahil) aynı");
         c.Query("PRAGMA foreign_key_check").LongCount().Should().Be(before.FkViolations, "yeni FK ihlali yok");

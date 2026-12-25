@@ -165,12 +165,12 @@ internal static class PersonBalanceS1MigrationScenario
         (await ColumnsAsync(conn, "CustomerBalanceTransactions")).Should().BeEquivalentTo(PreS1TransactionColumns);
         var (customerId, licenseId) = await NewLicenseAsync(conn);
 
-        // Projeksiyonlar bugünkü modelle yazılabilir: S1 bu tabloya kolon eklemez (yalnız harman ve indeks).
+        // S1 bu tabloya kolon eklemez (yalnız harman ve indeks), ama sonraki bir göç (CustomerInvoiceBlock) ekledi: bugünkü
+        // model eski şemaya yazamaz. Projeksiyonlar fatura bloğu öncesi kolonlarla, SQL'le.
         var lower = Projection(licenseId, "g1");
         var upper = Projection(licenseId, "G1");
         var spaced = Projection(licenseId, "g1 ");
-        db.WpfCustomerProjections.AddRange(lower, upper, spaced);
-        await db.SaveChangesAsync();
+        foreach (var row in new[] { lower, upper, spaced }) await PreInvoiceBlockRows.InsertProjectionAsync(db, row);
         await InsertPreS1TransactionAsync(conn, licenseId, lower.Id, customerId, 50m);
         var (_, bulkLicenseId) = await NewLicenseAsync(conn);
         await SeedBulkAsync(conn, bulkLicenseId, customerId);

@@ -785,12 +785,12 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
 
     /// <summary>
     /// <see cref="WpfCustomerProjection.ScrubPersonal"/>'ın boşalttığı sütunlar ve boşaltılmış değerleri: herkese açık yazılabilir
-    /// her metin ve bool alanı dolu bir örnekte ScrubPersonal'dan sonra değişenler.
+    /// her metin, bool ve bool? alanı (fatura bloğunun iki bayrağı nullable) dolu bir örnekte ScrubPersonal'dan sonra değişenler.
     /// </summary>
     private static Dictionary<string, object?> ScrubbedColumns()
     {
         var candidates = typeof(WpfCustomerProjection).GetProperties()
-            .Where(p => p.SetMethod is { IsPublic: true } && (p.PropertyType == typeof(string) || p.PropertyType == typeof(bool)))
+            .Where(p => p.SetMethod is { IsPublic: true } && (p.PropertyType == typeof(string) || IsFlag(p.PropertyType)))
             .ToList();
         var probe = new WpfCustomerProjection();
         foreach (var p in candidates) p.SetValue(probe, FilledValue(p.Name));
@@ -800,10 +800,12 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
             .ToDictionary(p => p.Name, p => p.GetValue(probe));
     }
 
-    /// <summary>Alanın dolu değeri: bool alanda true, metin alanda alanın adından üretilen kısa değer (en kısa sütun sınırı,
-    /// telefonun 20 karakteri, içinde kalır).</summary>
+    /// <summary>Alanın dolu değeri: bool ve bool? alanda true, metin alanda alanın adından üretilen kısa değer (en kısa sütun
+    /// sınırı, telefonun 20 karakteri, içinde kalır).</summary>
     private static object FilledValue(string column) =>
-        typeof(WpfCustomerProjection).GetProperty(column)!.PropertyType == typeof(bool) ? true : $"v-{column}";
+        IsFlag(typeof(WpfCustomerProjection).GetProperty(column)!.PropertyType) ? true : $"v-{column}";
+
+    private static bool IsFlag(Type type) => type == typeof(bool) || type == typeof(bool?);
 
     /// <summary>Dekont onayının bağdaştırması gibi: satırı ayrı bir bağlamda müşteriye bağlar, jetonu ilerletir.</summary>
     private async Task LinkConcurrentlyAsync(Seeded s, Guid paymentId)

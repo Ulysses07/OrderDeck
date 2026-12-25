@@ -208,6 +208,8 @@ public sealed class LicenseApiClientTests
         "whatsAppConsent", "whatsAppConsentChangedAt", "smsConsent", "smsConsentChangedAt",
         "isBlacklisted", "blacklistReason", "blacklistedAt", "blacklistChangedAt",
         "notes", "notesChangedAt",
+        "invoiceTitle", "invoiceTaxNumber", "invoiceTaxOffice", "invoiceEInvoiceDeclared",
+        "invoiceAddressSameAsShipping", "invoiceCity", "invoiceDistrict", "invoiceAddress", "invoiceChangedAt",
     };
 
     [Fact]
@@ -340,6 +342,8 @@ public sealed class LicenseApiClientTests
         "isBlacklisted", "blacklistReason", "blacklistedAt", "blacklistChangedAt",
         "notes", "notesChangedAt",
         "changeSeq", "createdByShopper",
+        "invoiceTitle", "invoiceTaxNumber", "invoiceTaxOffice", "invoiceEInvoiceDeclared",
+        "invoiceAddressSameAsShipping", "invoiceCity", "invoiceDistrict", "invoiceAddress", "invoiceChangedAt",
     };
 
     [Fact]
@@ -353,6 +357,7 @@ public sealed class LicenseApiClientTests
         var groupId = Guid.NewGuid().ToString("N");
         var phone = TestPhone.NewE164();
         var tckn = TestTckn.NewValid();
+        var taxNumber = TestTckn.NewValid(); // şahıs şirketi: vergi no sahibinin TC kimlik nosu
         var json = $$"""
             {"items":[
               {"id":"{{id}}","platform":"tiktok","username":"ornek.musteri","mergedIntoId":"{{mergedIntoId}}","purgedAt":"2026-10-05T09:00:00.123+00:00",
@@ -368,6 +373,10 @@ public sealed class LicenseApiClientTests
                "smsConsent":true,"smsConsentChangedAt":"2026-10-05T11:30:00.123+00:00",
                "isBlacklisted":true,"blacklistReason":"örnek neden","blacklistedAt":"2026-10-05T11:35:00.123+00:00","blacklistChangedAt":"2026-10-05T11:40:00.123+00:00",
                "notes":"örnek not","notesChangedAt":"2026-10-05T11:45:00.123+00:00",
+               "invoiceTitle":"Örnek Tekstil Ltd. Şti.","invoiceTaxNumber":"{{taxNumber}}","invoiceTaxOffice":"Örnek",
+               "invoiceEInvoiceDeclared":true,"invoiceAddressSameAsShipping":true,
+               "invoiceCity":"Örnekşehir","invoiceDistrict":"Örnek","invoiceAddress":"Örnek Mahallesi 2. Sokak No:2",
+               "invoiceChangedAt":"2026-10-05T11:50:00.123+00:00",
                "changeSeq":99,"createdByShopper":true}],
              "nextAfterSeq":99,"cursorReset":false}
             """;
@@ -415,7 +424,11 @@ public sealed class LicenseApiClientTests
             WhatsAppConsent: true, WhatsAppConsentChangedAt: now,
             SmsConsent: true, SmsConsentChangedAt: now,
             IsBlacklisted: true, BlacklistReason: "örnek neden", BlacklistedAt: now, BlacklistChangedAt: now,
-            Notes: "örnek not", NotesChangedAt: now);
+            Notes: "örnek not", NotesChangedAt: now,
+            InvoiceTitle: "Örnek Tekstil Ltd. Şti.", InvoiceTaxNumber: TestTckn.NewValid(), InvoiceTaxOffice: "Örnek",
+            InvoiceEInvoiceDeclared: true, InvoiceAddressSameAsShipping: true,
+            InvoiceCity: "Örnekşehir", InvoiceDistrict: "Örnek", InvoiceAddress: "Örnek Mahallesi 2. Sokak No:2",
+            InvoiceChangedAt: now);
 
         await client.SyncWpfCustomersAsync(TestLicenseId, new[] { item });
 
@@ -430,14 +443,18 @@ public sealed class LicenseApiClientTests
             "id", "updatedAt", "fullNameChangedAt", "displayNameChangedAt",
             "groupIdChangedAt", "addressChangedAt", "recipientPaysChangedAt", "phoneChangedAt",
             "emailChangedAt", "tcknChangedAt", "whatsAppConsentChangedAt", "smsConsentChangedAt",
-            "blacklistedAt", "blacklistChangedAt", "notesChangedAt",
+            "blacklistedAt", "blacklistChangedAt", "notesChangedAt", "invoiceChangedAt",
         })
             sent.GetProperty(name).ValueKind.Should().Be(JsonValueKind.String, $"{name} dize (Guid/DateTimeOffset) olmalı");
 
         sent.GetProperty("format").ValueKind.Should().Be(JsonValueKind.Number);
         sent.GetProperty("format").GetInt32().Should().Be(2);
 
-        foreach (var name in new[] { "recipientPaysActive", "whatsAppConsent", "smsConsent", "isBlacklisted" })
+        foreach (var name in new[]
+        {
+            "recipientPaysActive", "whatsAppConsent", "smsConsent", "isBlacklisted",
+            "invoiceEInvoiceDeclared", "invoiceAddressSameAsShipping",
+        })
             sent.GetProperty(name).ValueKind.Should().Be(JsonValueKind.True, $"{name} true olmalı");
     }
 

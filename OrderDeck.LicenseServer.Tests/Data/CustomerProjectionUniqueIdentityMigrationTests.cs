@@ -57,10 +57,11 @@ public sealed class CustomerProjectionUniqueIdentityMigrationTests
         var target = all.Single(m => m.EndsWith("_CustomerProjectionUniqueIdentity"));
         await migrator.MigrateAsync(all[all.IndexOf(target) - 1]);
 
-        // B1 kolon eklemiyor (yalnız indeks) ve sonraki göçler
-        // WpfCustomerProjections'a kolon eklemedi: bugünkü model o tabloya eski
-        // şemada da yazabilir. Licenses'a ise sonraki göç (SalesSyncS1) kolon
-        // ekledi; lisans o yüzden B1 dönemi kolonlarıyla, SQL'le açılır.
+        // B1 kolon eklemiyor (yalnız indeks), ama sonraki göçler iki tabloya
+        // ekledi: Licenses'a SalesSyncS1, WpfCustomerProjections'a
+        // CustomerInvoiceBlock. Bugünkü model eski şemaya ikisini de yazamaz;
+        // lisans B1 dönemi kolonlarıyla, projeksiyonlar fatura bloğu öncesi
+        // kolonlarla, SQL'le açılır (InsertAsync).
         var licenseId = await NewLicenseAsync(cs);
         return new PreviousSchema
         {
@@ -103,18 +104,25 @@ public sealed class CustomerProjectionUniqueIdentityMigrationTests
         MergedIntoId = mergedInto, UpdatedAt = DateTimeOffset.UtcNow,
     };
 
+    /// <summary>Satırları fatura bloğu öncesi kolonlarla, sırayla ve hemen yazar
+    /// (<see cref="PreInvoiceBlockRows"/>): kimlik anahtarı EF'in yazacağıyla
+    /// aynı, kullanıcı adından türer.</summary>
+    private static async Task InsertAsync(PreviousSchema s, params WpfCustomerProjection[] rows)
+    {
+        foreach (var row in rows) await PreInvoiceBlockRows.InsertProjectionAsync(s.Db, row);
+    }
+
     [Fact]
     public async Task Kopyasiz_veriyle_gecer_ve_kurali_veritabani_koyar()
     {
         await using var s = await PreviousSchemaAsync();
         var otherLicense = await NewLicenseAsync(s.ConnectionString);
         var head = Row(s.LicenseId, "ayse");
-        s.Db.WpfCustomerProjections.AddRange(
+        await InsertAsync(s,
             head,
             Row(s.LicenseId, "AYSE", mergedInto: head.Id), // kopya aynı kimliği taşır — filtre dışı
             Row(s.LicenseId, "ayse", platform: "instagram"), // başka platform: başka kişi
             Row(otherLicense, "ayse"));                      // başka lisans: başka kişi
-        await s.Db.SaveChangesAsync();
 
         await s.Migrator.MigrateAsync(s.Target);
 
@@ -129,24 +137,20 @@ public sealed class CustomerProjectionUniqueIdentityMigrationTests
         }
 
         // Kuralı artık veritabanı koyuyor: aynı kimliğe ikinci asıl kayıt
-        // reddedilir (uygulamanın tanıdığı ihlal), kopya ise eklenebilir.
-        s.Db.ChangeTracker.Clear();
-        s.Db.WpfCustomerProjections.Add(Row(s.LicenseId, " Ayse "));
-        var duplicate = async () => await s.Db.SaveChangesAsync();
-        (await duplicate.Should().ThrowAsync<DbUpdateException>())
-            .Which.Should().Match<DbUpdateException>(e => CustomerIdentityIndex.IsViolation(e));
+        // reddedilir (uygulamanın tanıdığı ihlal), kopya ise eklenebilir. Şema
+        // hâlâ B1'inki: satırlar yine fatura bloğu öncesi kolonlarla gider.
+        var duplicate = async () => await InsertAsync(s, Row(s.LicenseId, " Ayse "));
+        (await duplicate.Should().ThrowAsync<SqlException>())
+            .Which.Should().Match<SqlException>(e => CustomerIdentityIndex.IsViolation(e));
 
-        s.Db.ChangeTracker.Clear();
-        s.Db.WpfCustomerProjections.Add(Row(s.LicenseId, "Ayse", mergedInto: head.Id));
-        await s.Db.SaveChangesAsync();
+        await InsertAsync(s, Row(s.LicenseId, "Ayse", mergedInto: head.Id));
     }
 
     [Fact]
     public async Task Kopyali_asil_kayit_varsa_okunur_mesajla_duser_hicbir_sey_degismez()
     {
         await using var s = await PreviousSchemaAsync();
-        s.Db.WpfCustomerProjections.AddRange(Row(s.LicenseId, "mehmet"), Row(s.LicenseId, "Mehmet"));
-        await s.Db.SaveChangesAsync();
+        await InsertAsync(s, Row(s.LicenseId, "mehmet"), Row(s.LicenseId, "Mehmet"));
 
         var act = async () => await s.Migrator.MigrateAsync(s.Target);
 
@@ -170,8 +174,7 @@ public sealed class CustomerProjectionUniqueIdentityMigrationTests
     {
         await using var s = await PreviousSchemaAsync();
         var head = Row(s.LicenseId, "ayse");
-        s.Db.WpfCustomerProjections.Add(head);
-        await s.Db.SaveChangesAsync();
+        await InsertAsync(s, head);
         // Geri alma penceresinde kolonu tanımayan imajın açtığı satırlar:
         // IdentityKey hiç verilmez, A1'in NEWID() varsayılanı düşer.
         var sameId = await InsertWithoutIdentityKeyAsync(s, "Ayse");       // asıl kayıtla aynı kişi
@@ -225,15 +228,12 @@ public sealed class CustomerProjectionUniqueIdentityMigrationTests
         // Yalnız boşluktan oluşan kullanıcı adının anahtarı boş: kimlik değil
         // (onarım işi boş anahtar yazmaz, birleştirme onları gruplamaz).
         await using var s = await PreviousSchemaAsync();
-        s.Db.WpfCustomerProjections.AddRange(Row(s.LicenseId, "   "), Row(s.LicenseId, " "));
-        await s.Db.SaveChangesAsync();
+        await InsertAsync(s, Row(s.LicenseId, "   "), Row(s.LicenseId, " "));
 
         await s.Migrator.MigrateAsync(s.Target);
 
         (await s.Db.Database.GetAppliedMigrationsAsync()).Should().Contain(s.Target);
-        s.Db.ChangeTracker.Clear();
-        s.Db.WpfCustomerProjections.Add(Row(s.LicenseId, "  "));
-        await s.Db.SaveChangesAsync(); // üçüncü boş anahtarlı asıl kayıt da serbest
+        await InsertAsync(s, Row(s.LicenseId, "  ")); // üçüncü boş anahtarlı asıl kayıt da serbest
     }
 
     /// <summary>Eski imajın INSERT'ü: IdentityKey verilmez, NEWID varsayılanı düşer.</summary>

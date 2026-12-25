@@ -312,6 +312,27 @@
                         <TextBox Text="{Binding Tckn, Mode=OneWay}"
                                  Style="{StaticResource ReadField}"
                                  Visibility="{Binding Tckn, Converter={StaticResource NullToCollapsedConverter}}"/>
+
+                        <!-- Şirket adına fatura (spec 2026-12-23 §8): kişinin bloğu salt okunur, tek satır; blok yoksa
+                             satır hiç yok. Masaüstündeki tek düzenleme kaldırmadır (onay sorulur). -->
+                        <TextBlock Text="FATURA" Style="{StaticResource FieldLabel}"
+                                   Visibility="{Binding InvoiceLine, Converter={StaticResource NullToCollapsedConverter}}"/>
+                        <TextBox Text="{Binding InvoiceLine, Mode=OneWay}"
+                                 Style="{StaticResource ReadField}"
+                                 Visibility="{Binding InvoiceLine, Converter={StaticResource NullToCollapsedConverter}}"/>
+                        <Button Content="Şirket faturasını kaldır"
+                                Command="{Binding RemoveInvoiceCommand}"
+                                Style="{StaticResource OD.Button.Secondary}"
+                                HorizontalAlignment="Left"
+                                Margin="{StaticResource OD.Pad.Top3}"
+                                Visibility="{Binding InvoiceLine, Converter={StaticResource NullToCollapsedConverter}}"/>
+                        <TextBlock Text="{Binding InvoiceMessage}"
+                                   Style="{StaticResource OD.Text.Hint}"
+                                   Foreground="{StaticResource OD.Brush.Amber}"
+                                   TextWrapping="Wrap"
+                                   Margin="{StaticResource OD.Pad.Top3}"
+                                   AutomationProperties.LiveSetting="Polite"
+                                   Visibility="{Binding InvoiceMessage, Converter={StaticResource NullToCollapsedConverter}}"/>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>

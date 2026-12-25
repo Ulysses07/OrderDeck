@@ -1,11 +1,14 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Reflection;
 using FluentAssertions;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using OrderDeck.LicenseServer.Controllers.Licenses;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -431,5 +434,170 @@ public sealed class WpfCustomerChangesFeedTests : IAsyncLifetime
         await inFlight.CommitAsync();
 
         (await GetPageAsync(client, licenseId, cursor)).Items.Select(i => i.Id).Should().Equal(later);
+    }
+
+    // ── fatura bloğu (şirket adına fatura, spec 2026-12-23 §9) ──────────────────────────────────────────
+
+    /// <summary>Akış kaydının fatura bloğu alanları, sunucunun kaydındaki adlarla (yansıma).</summary>
+    private static List<PropertyInfo> InvoiceProperties() =>
+        typeof(LicensesWpfCustomersPullController.WpfCustomerChangeItem).GetProperties()
+            .Where(p => p.Name.StartsWith("Invoice", StringComparison.Ordinal)).ToList();
+
+    /// <summary>Akıştaki satır, sunucunun kendi kaydına okunmuş: bütün alanları tipleriyle.</summary>
+    private static async Task<LicensesWpfCustomersPullController.WpfCustomerChangeItem> FeedItemAsync(
+        HttpClient client, Guid licenseId, Guid id)
+        => (await client.GetFromJsonAsync<LicensesWpfCustomersPullController.WpfCustomerChangesPage>(
+               $"/api/v1/licenses/{licenseId}/wpf-customers/changes?afterSeq=0&take=100"))!
+            .Items.Single(i => i.Id == id);
+
+    /// <summary>Milisaniyeye yuvarlanmış an: SQL Server ve JSON gidiş dönüşünde birebir karşılaştırılır.</summary>
+    private static DateTimeOffset MsNow(TimeSpan offset)
+        => DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.Add(offset).ToUnixTimeMilliseconds());
+
+    /// <summary>
+    /// Akış tam bloğun dokuz alanını taşır, vergi no çözülmüş (düz) gider — TCKN gibi. Ayrı fatura adresli, beyanı
+    /// işaretli projeksiyon; vergi no sıfırla başlar (baştaki sıfır kaybolmaz). Yansıma: kayıttaki her fatura alanı dolu ve
+    /// gönderilenle birebir.
+    /// </summary>
+    [Fact]
+    public async Task Akis_tam_blogun_dokuz_alanini_vergi_nosu_duz_doner()
+    {
+        var (client, licenseId) = await SetupAsync();
+        var id = Guid.NewGuid();
+        var vkn = TestVkn.StartingWithZero();
+        var at = MsNow(TimeSpan.Zero);
+        await PushAsync(client, licenseId, new
+        {
+            id, platform = "instagram", username = "akis-fatura", updatedAt = at, format = 2,
+            invoiceTitle = "Örnek Tekstil Ltd. Şti.", invoiceTaxNumber = vkn, invoiceTaxOffice = "Kadıköy",
+            invoiceEInvoiceDeclared = true, invoiceAddressSameAsShipping = false,
+            invoiceCity = "İzmir", invoiceDistrict = "Bornova", invoiceAddress = "Fatura Mah. 2. Sk. No 3",
+            invoiceChangedAt = at,
+        });
+        var expected = new Dictionary<string, object>
+        {
+            ["InvoiceTitle"] = "Örnek Tekstil Ltd. Şti.",
+            ["InvoiceTaxNumber"] = vkn,
+            ["InvoiceTaxOffice"] = "Kadıköy",
+            ["InvoiceEInvoiceDeclared"] = true,
+            ["InvoiceAddressSameAsShipping"] = false,
+            ["InvoiceCity"] = "İzmir",
+            ["InvoiceDistrict"] = "Bornova",
+            ["InvoiceAddress"] = "Fatura Mah. 2. Sk. No 3",
+            ["InvoiceChangedAt"] = at,
+        };
+
+        var item = await FeedItemAsync(client, licenseId, id);
+
+        var invoice = InvoiceProperties();
+        invoice.Select(p => p.Name).Should().BeEquivalentTo(expected.Keys, "akışın fatura bloğu dokuz alan");
+        foreach (var property in invoice)
+            property.GetValue(item).Should().NotBeNull(property.Name).And.Be(expected[property.Name], property.Name);
+    }
+
+    /// <summary>
+    /// Kopya satırı yalnız yönlendirmedir (<see cref="LicensesWpfCustomersPullController.WpfCustomerChangeItem.Redirect"/>):
+    /// kopyada kalmış bir blok da dokuz alanıyla boş gider — bir istemci onu kimliğin bloğu sanmasın.
+    /// </summary>
+    [Fact]
+    public async Task Kopya_yonlendirmesinde_fatura_alanlari_bos()
+    {
+        var (client, licenseId) = await SetupAsync();
+        var canonicalId = Guid.NewGuid();
+        var aliasId = Guid.NewGuid();
+        var t = MsNow(TimeSpan.FromDays(-1));
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var protector = scope.ServiceProvider.GetRequiredService<TcknProtector>();
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = canonicalId, LicenseId = licenseId, Platform = "instagram", Username = "fatura-asil", UpdatedAt = t,
+            });
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = aliasId, LicenseId = licenseId, Platform = "instagram", Username = "Fatura-Asil",
+                MergedIntoId = canonicalId, UpdatedAt = t,
+                InvoiceTitle = "Örnek Tekstil Ltd. Şti.", InvoiceTaxNumberProtected = protector.Protect(TestVkn.NewValid()),
+                InvoiceTaxOffice = "Kadıköy", InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
+                InvoiceCity = "İzmir", InvoiceDistrict = "Bornova", InvoiceAddress = "Fatura Mah. 2. Sk. No 3",
+                InvoiceChangedAt = t,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var item = await FeedItemAsync(client, licenseId, aliasId);
+
+        item.MergedIntoId.Should().Be(canonicalId);
+        foreach (var property in InvoiceProperties())
+            property.GetValue(item).Should().BeNull($"kopya yalnız yönlendirmedir ({property.Name})");
+    }
+
+    /// <summary>
+    /// Review Focus 5 — sunucu vergi nosunu çözemez (anahtar kaybı): akış o satırın bloğunu HİÇ göndermez, dokuz alan null
+    /// (damga dahil). TCKN'den farkı bilinçli: vergi nosuz damgalı blok kaldırmadır, damgası eski ya da bloğu olmayan
+    /// bilgisayar onu silme diye uygulardı. Satırın öbür birimleri aynen gider.
+    /// </summary>
+    [Fact]
+    public async Task Cozulemeyen_vergi_nolu_blok_hic_gitmez_dokuz_alan_null()
+    {
+        var (client, licenseId) = await SetupAsync();
+        var id = Guid.NewGuid();
+        var t = MsNow(TimeSpan.FromDays(-1));
+        var tckn = TestTckn.NewValid();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var protector = scope.ServiceProvider.GetRequiredService<TcknProtector>();
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = id, LicenseId = licenseId, Platform = "instagram", Username = "cozulemeyen", UpdatedAt = t,
+                FullName = "Örnek Müşteri", FullNameChangedAt = t,
+                TcknProtected = protector.Protect(tckn), TcknChangedAt = t,
+                Notes = "kapıda teslim", NotesChangedAt = t,
+                // Şifreli görünen (CfDJ8 önekli) ama çözülemeyen yük: anahtar kaybı.
+                InvoiceTitle = "Örnek Tekstil Ltd. Şti.", InvoiceTaxNumberProtected = $"CfDJ8{Guid.NewGuid():N}",
+                InvoiceTaxOffice = "Kadıköy", InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = true,
+                InvoiceChangedAt = t,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var item = await FeedItemAsync(client, licenseId, id);
+
+        foreach (var property in InvoiceProperties())
+            property.GetValue(item).Should().BeNull($"çözülemeyen blok hiç gelmemiş gibi gider ({property.Name})");
+        (item.FullName, item.FullNameChangedAt).Should().Be(("Örnek Müşteri", (DateTimeOffset?)t));
+        (item.Tckn, item.TcknChangedAt).Should().Be((tckn, (DateTimeOffset?)t));
+        (item.Notes, item.NotesChangedAt).Should().Be(("kapıda teslim", (DateTimeOffset?)t));
+    }
+
+    /// <summary>
+    /// Review Focus 4 — kaldırılmış blok ("Şirket faturasını kaldır": sekiz değer boş, damga dolu) akışta DAMGASIYLA gider;
+    /// öbür bilgisayarlar kaldırmayı ancak böyle uygular. Çözülemeyen bloktan farkı: vergi no kolonu boştur, şifreli değil —
+    /// boş vergi no "çözülemedi" sayılıp blok düşürülseydi kaldırma hiçbir bilgisayara inmezdi.
+    /// </summary>
+    [Fact]
+    public async Task Kaldirilmis_blok_akista_damgasiyla_gider_sekiz_alan_null()
+    {
+        var (client, licenseId) = await SetupAsync();
+        var id = Guid.NewGuid();
+        var t = MsNow(TimeSpan.FromDays(-1));
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = id, LicenseId = licenseId, Platform = "instagram", Username = "kaldirilmis-blok", UpdatedAt = t,
+                InvoiceChangedAt = t,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var item = await FeedItemAsync(client, licenseId, id);
+
+        item.InvoiceChangedAt.Should().Be(t, "kaldırma damgasıyla gider");
+        foreach (var property in InvoiceProperties().Where(p => p.Name != nameof(item.InvoiceChangedAt)))
+            property.GetValue(item).Should().BeNull($"kaldırılmış blok boştur ({property.Name})");
     }
 }

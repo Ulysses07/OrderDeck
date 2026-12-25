@@ -51,7 +51,7 @@ public class MigrationRunnerTests
         tables.Should().NotContain("LabelBackup");
 
         var version = conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1");
-        version.Should().Be(55);
+        version.Should().Be(56);
 
         // Göç 055: hedefi henüz yerelde olmayan müşteri yönlendirmesi bekletilir.
         tables.Should().Contain("CustomerPendingRedirect");
@@ -115,7 +115,7 @@ public class MigrationRunnerTests
 
         using var conn = db.Open();
         var version = conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1");
-        version.Should().Be(55);
+        version.Should().Be(56);
     }
 
     /// <summary>
@@ -140,7 +140,7 @@ public class MigrationRunnerTests
 
         new MigrationRunner(db).Run();
 
-        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(55);
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(56);
         SchemaDigest.Of(conn, columns).Should().Be(before, "tablolar eklenir; çekiş imleci dışında var olan satırlar değişmez");
         conn.Query<string>("SELECT name FROM pragma_table_info('CustomerPendingRedirect') ORDER BY cid")
             .Should().Equal("FromId", "ToId", "At");
@@ -153,7 +153,7 @@ public class MigrationRunnerTests
         conn.ExecuteScalar<long>("SELECT COUNT(*) FROM CustomerPurgedCanonical").Should().Be(0);
 
         new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(54)).Run();
-        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(55,
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(56,
             "önceki sürümün koşucusu yeni şemada no-op");
     }
 

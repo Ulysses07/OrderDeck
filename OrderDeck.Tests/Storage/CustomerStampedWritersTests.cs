@@ -305,6 +305,78 @@ public sealed class CustomerStampedWritersTests : IDisposable
         }
     }
 
+    /// <summary>Fatura bloğunun sekiz parçası (damga ayrı), göç 056'nın kolonları.</summary>
+    private static readonly string[] InvoiceBlockColumns =
+    {
+        "InvoiceTitle", "InvoiceTaxNumber", "InvoiceTaxOffice", "InvoiceEInvoiceDeclared",
+        "InvoiceAddressSameAsShipping", "InvoiceCity", "InvoiceDistrict", "InvoiceAddress",
+    };
+
+    private object?[] InvoiceValues(string id)
+    {
+        using var c = _db.Open();
+        return InvoiceBlockColumns
+            .Select(col => c.ExecuteScalar<object?>($"SELECT {col} FROM Customer WHERE Id = @id", new { id }))
+            .ToArray();
+    }
+
+    [Fact]
+    public void TryClearInvoiceForPerson_damgayi_ileri_alir_beklenen_kume_tutmazsa_yazmaz()
+    {
+        // Kişi: a ve d formdan bloklu (damga T1), d'nin damgasını sonra ileri saatli bir bilgisayar yazdı; b bloksuz ve
+        // damgasız; c silinmiş (KVKK: blok boşaltıldı, damgası kaldı). Kaldırma anı T2.
+        var a = Chat(Guid.NewGuid().ToString("N"));
+        var d = Chat(Guid.NewGuid().ToString("N"), "facebook");
+        var c = Chat(Guid.NewGuid().ToString("N"));
+        var b = Chat(Guid.NewGuid().ToString("N"), "tiktok");
+        var formRows = new[] { a, d, c }.Select(id => _repo.GetById(id)!).ToList();
+        var group = _repo.UpsertPersonFromIntake(
+            formRows.Select(r => (r.Platform, r.Username, (string?)null)).ToList(),
+            "Örnek Müşteri", "", phone: null, email: null, tckn: null, whatsAppConsent: false, smsConsent: false,
+            nowUnix: 1000, formId: Guid.NewGuid(), submittedAtMs: T1,
+            invoice: new InvoiceBlock("Örnek Tekstil Ltd. Şti.", TestVkn.NewValid(), "Kadıköy", EInvoiceDeclared: false,
+                AddressSameAsShipping: true, City: null, District: null, Address: null));
+        _repo.SetGroupId(b, group);
+        var future = T2 + 86_400_000;
+        SetStamp(d, "InvoiceChangedAt", future);
+        _repo.RecordPurge("instagram", formRows[2].Username, purgedAtUnix: 5000);
+        var everyone = new[] { a, b, c, d };
+        string Snapshot(string id) => string.Join("|", InvoiceValues(id).Select(v => v?.ToString() ?? "NULL"))
+            + $"|{Stamp(id, "InvoiceChangedAt")}|{Seq(id)}";
+        var before = everyone.Select(Snapshot).ToArray();
+        InvoiceValues(a).Should().Contain(v => v != null, "ön koşul: a'da blok var");
+        InvoiceValues(c).Should().OnlyContain(v => v == null, "ön koşul: c'nin bloğu boşaltıldı");
+        Stamp(c, "InvoiceChangedAt").Should().Be(T1, "ön koşul: c'nin damgası kaldı");
+        var expected = new[] { (a, (long?)T1), (b, (long?)null), (d, (long?)future) };
+        long watermark;
+        using (var conn = _db.Open())
+            watermark = conn.ExecuteScalar<long>("SELECT COALESCE(MAX(SyncSeq), 0) FROM Customer");
+
+        _repo.TryClearInvoiceForPerson(a, [(a, T1 - 1), (b, null), (d, future)], T2).Should().BeFalse("a'nın damgası değişti");
+        _repo.TryClearInvoiceForPerson(a, [(a, T1), (d, future)], T2).Should().BeFalse("gösterilmeyen canlı üye b");
+        _repo.TryClearInvoiceForPerson(a, [.. expected, (c, T1)], T2).Should().BeFalse("c silinmiş, canlı üye değil");
+        _repo.TryClearInvoiceForPerson(a, expected, T2, isScopeCurrent: _ => false).Should().BeFalse("kapsam düştü");
+        _repo.TryClearInvoiceForPerson(Guid.NewGuid().ToString("N"), [], T2).Should().BeFalse("kişi yok");
+        everyone.Select(Snapshot).Should().Equal(before, "tutmayan küme hiçbir şey yazmaz");
+
+        // Küme sıradan bağımsız; kişi bloksuz üyesinden de bulunur.
+        _repo.TryClearInvoiceForPerson(b, new[] { expected[2], expected[0], expected[1] }, T2).Should().BeTrue();
+
+        foreach (var id in new[] { a, b, d })
+        {
+            InvoiceValues(id).Should().OnlyContain(v => v == null, "sekiz parça boş");
+            _repo.GetById(id)!.Invoice.Should().BeNull();
+        }
+        // Açık damga MAX(şimdi, eski + 1): damga tetikleyicisi ezmez (ezseydi gerçek saati yazardı).
+        Stamp(a, "InvoiceChangedAt").Should().Be(T2);
+        Stamp(b, "InvoiceChangedAt").Should().Be(T2, "bloksuz canlı üye de damgalı boş olur");
+        Stamp(d, "InvoiceChangedAt").Should().Be(future + 1, "ileri saatli damgayı bir geçer");
+        Snapshot(c).Should().Be(before[2], "silinmiş üyeye dokunulmaz");
+        new CustomerSyncRepository(_db).GetForPush(watermark, 100).Select(r => r.Id)
+            .Should().BeEquivalentTo(new[] { a, b, d }, "kaldırma gönderilir");
+        _repo.TryClearInvoiceForPerson(a, expected, T2).Should().BeFalse("onaylanan damgalar artık eski");
+    }
+
     [Fact]
     public void Form_birimleri_SubmittedAt_damgasiyla_yazilir_dolu_takma_ada_dokunulmaz()
     {

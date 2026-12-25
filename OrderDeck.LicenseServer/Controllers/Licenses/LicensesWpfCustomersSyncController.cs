@@ -87,6 +87,10 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     /// <param name="Format">1 = eski istemci (yalnız ilk yedi alan, damgasız).
     /// 2 = tam alan + BİRİM damgaları (bkz. CustomerSyncFields). Eski istemci
     /// alanı göndermez → 1.</param>
+    /// <param name="InvoiceTaxNumber">Fatura bloğunun vergi nosu, DÜZ (TCKN
+    /// gibi): sunucu şifreler. Fatura bloğunun dokuz alanı (şirket adına fatura,
+    /// spec 2026-12-23 §9) sona eklendi, varsayılanlı: bu özellikten önceki
+    /// istemci onları göndermez, blok hiç gelmemiş sayılır ve hiçbir şeyi ezmez.</param>
     public sealed record SyncItem(
         Guid Id,
         string? Platform,
@@ -120,11 +124,22 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
         DateTimeOffset? BlacklistedAt = null,
         DateTimeOffset? BlacklistChangedAt = null,
         string? Notes = null,
-        DateTimeOffset? NotesChangedAt = null)
+        DateTimeOffset? NotesChangedAt = null,
+        string? InvoiceTitle = null,
+        string? InvoiceTaxNumber = null,
+        string? InvoiceTaxOffice = null,
+        bool? InvoiceEInvoiceDeclared = null,
+        bool? InvoiceAddressSameAsShipping = null,
+        string? InvoiceCity = null,
+        string? InvoiceDistrict = null,
+        string? InvoiceAddress = null,
+        DateTimeOffset? InvoiceChangedAt = null)
     {
         /// <param name="tcknProtected">ŞİFRELİ TCKN — çağıran (<c>FieldsOf</c>)
         /// üretir. Düz <c>Tckn</c> alanlara asla girmez.</param>
-        public CustomerSyncFields ToFields(string? tcknProtected) => new()
+        /// <param name="invoiceTaxNumberProtected">ŞİFRELİ fatura vergi nosu —
+        /// çağıran üretir. Düz <c>InvoiceTaxNumber</c> alanlara asla girmez.</param>
+        public CustomerSyncFields ToFields(string? tcknProtected, string? invoiceTaxNumberProtected) => new()
         {
             FullName = FullName, FullNameChangedAt = FullNameChangedAt,
             DisplayName = DisplayName, DisplayNameChangedAt = DisplayNameChangedAt,
@@ -139,6 +154,11 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
             IsBlacklisted = IsBlacklisted, BlacklistReason = BlacklistReason,
             BlacklistedAt = BlacklistedAt, BlacklistChangedAt = BlacklistChangedAt,
             Notes = Notes, NotesChangedAt = NotesChangedAt,
+            InvoiceTitle = InvoiceTitle, InvoiceTaxNumberProtected = invoiceTaxNumberProtected,
+            InvoiceTaxOffice = InvoiceTaxOffice, InvoiceEInvoiceDeclared = InvoiceEInvoiceDeclared,
+            InvoiceAddressSameAsShipping = InvoiceAddressSameAsShipping,
+            InvoiceCity = InvoiceCity, InvoiceDistrict = InvoiceDistrict, InvoiceAddress = InvoiceAddress,
+            InvoiceChangedAt = InvoiceChangedAt,
         };
 
         /// <summary>Birim damgaları — saat kayması denetimi için.</summary>
@@ -147,6 +167,7 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
             FullNameChangedAt, DisplayNameChangedAt, GroupIdChangedAt, AddressChangedAt,
             RecipientPaysChangedAt, PhoneChangedAt, EmailChangedAt, TcknChangedAt,
             WhatsAppConsentChangedAt, SmsConsentChangedAt, BlacklistChangedAt, NotesChangedAt,
+            InvoiceChangedAt,
         ];
     }
 
@@ -1142,13 +1163,35 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     /// farklı değerde kalır, bir daha hiç eşitlenmezdi. Tek bozuk alan ne
     /// partiyi 400'e düşürüp istemcinin kuyruğunu kilitlesin ne geçerli bir
     /// TCKN'yi silsin.
+    ///
+    /// <para>Fatura bloğunun vergi nosu da aynı kuralla (spec 2026-12-23 §9):
+    /// düz değer burada şifrelenir; yalnız ASCII rakam ve 10/11 hane değilse
+    /// (<see cref="VknValidator.IsWellFormed"/>) blok HİÇ gelmemiş sayılır —
+    /// sekiz değer de damga da düşer, sunucudaki blok kalır. Boş vergi no
+    /// bozuk değildir: damgalıysa kaldırmadır ("Şirket faturasını kaldır").</para>
+    ///
+    /// <para>Blok kuralının "kargo adresiyle aynı" parçası da burada uygulanır
+    /// (her katmanda aynı kural): bayrak false değilse — null bayrağı masaüstü
+    /// <c>InvoiceBlock.FromColumns</c> "aynı" okur — fatura il, ilçe ve adresi
+    /// boşaltılır. Masaüstü yazarları bloğu zaten böyle gönderir
+    /// (<c>InvoiceBlock.ColumnsOf</c>); bu sunucunun kendi garantisidir.
+    /// Projeksiyona blok yalnız bu kapıdan girer; <see cref="CustomerFieldMerge"/>
+    /// ve yazım düzeltme onu satırlar arasında olduğu gibi taşır.</para>
     /// </summary>
     private CustomerSyncFields FieldsOf(SyncItem item)
     {
         var plain = TcknValidator.Normalize(item.Tckn);
-        return plain is { Length: > 11 }
-            ? item.ToFields(tcknProtected: null) with { TcknChangedAt = null }
-            : item.ToFields(_tckn.Protect(plain)); // Protect(null/boş) → null
+        var tcknOverlong = plain is { Length: > 11 };
+        var taxNumber = VknValidator.Normalize(item.InvoiceTaxNumber);
+        var invoiceMalformed = !VknValidator.IsWellFormed(taxNumber);
+        var fields = item.ToFields( // Protect(null/boş) → null
+            tcknProtected: tcknOverlong ? null : _tckn.Protect(plain),
+            invoiceTaxNumberProtected: invoiceMalformed ? null : _tckn.Protect(taxNumber));
+        if (tcknOverlong) fields = fields with { TcknChangedAt = null };
+        if (invoiceMalformed) return fields.Without(CustomerFieldUnits.Invoice);
+        return fields.InvoiceAddressSameAsShipping == false
+            ? fields
+            : fields with { InvoiceCity = null, InvoiceDistrict = null, InvoiceAddress = null };
     }
 
     /// <summary>Format 2 birim kurallarıyla yazar (hedef kaydın kendisi de
