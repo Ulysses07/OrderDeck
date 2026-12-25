@@ -40,10 +40,11 @@ hear about it.
 
 ### 1.3 Wire OrderDeck up
 
-Edit `/opt/orderdeck/.env` on the VPS:
+Edit `/opt/orderdeck/.env` on the VPS (`<VPS_ADRESI>` below; the real address
+is in the owner's local notes, not in the repo):
 
 ```bash
-ssh root@72.62.53.86 'cat >> /opt/orderdeck/.env <<EOF
+ssh root@<VPS_ADRESI> 'cat >> /opt/orderdeck/.env <<EOF
 OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp-gateway-prod-eu-west-3.grafana.net/otlp
 OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic <PASTE_THE_BASE64_HERE>
 EOF'
@@ -57,7 +58,7 @@ Restart the license server so the OTel exporter picks up the new
 endpoint:
 
 ```bash
-ssh root@72.62.53.86 'cd /opt/orderdeck && docker compose up -d license-server --force-recreate'
+ssh root@<VPS_ADRESI> 'cd /opt/orderdeck && docker compose up -d license-server --force-recreate'
 ```
 
 ### 1.4 Verify
@@ -110,14 +111,14 @@ free tier supports email + Slack/Discord/Telegram webhooks.
 ### 2.3 Test the alert
 
 ```bash
-ssh root@72.62.53.86 'cd /opt/orderdeck && docker compose stop license-server'
+ssh root@<VPS_ADRESI> 'cd /opt/orderdeck && docker compose stop license-server'
 ```
 
 Within 5–10 minutes you should get the "license server is DOWN" email.
 Bring it back:
 
 ```bash
-ssh root@72.62.53.86 'cd /opt/orderdeck && docker compose start license-server'
+ssh root@<VPS_ADRESI> 'cd /opt/orderdeck && docker compose start license-server'
 ```
 
 The "back UP" email lands ~5 minutes later.

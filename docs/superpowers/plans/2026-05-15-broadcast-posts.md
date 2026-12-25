@@ -2041,7 +2041,8 @@ Cloudflare dashboard → sağ üst → Account ID kopyala.
 ## 4. VPS .env güncelle
 
 ```bash
-ssh -i ~/.ssh/id_ed25519 root@72.62.53.86
+# <VPS_ADRESI>: gerçek adres depo sahibinin yerel notlarında, depoya yazılmaz
+ssh -i ~/.ssh/id_ed25519 root@<VPS_ADRESI>
 nano /opt/orderdeck/.env
 ```
 
