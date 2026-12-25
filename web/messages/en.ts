@@ -76,17 +76,15 @@ export const en: Messages = {
   pricing: {
     title: 'Simple pricing',
     subtitle:
-      'One plan, one upfront payment. Use it for life — opt into the yearly support pack only if you want updates.',
+      'A license is a time-limited right to use the app; updates released during its term are included.',
     yearly: 'yearly',
     perYear: '/year',
     cta: 'Buy license',
     contactCta: 'Contact us',
     plan: {
-      badge: 'Lifetime',
+      badge: 'Term license',
       name: 'OrderDeck License',
-      tagline: 'Pay once, use it on every platform forever.',
-      price: '₺100,000',
-      priceNote: 'one-time',
+      tagline: 'The term, the number of devices and the price are stated at purchase.',
       priceSubnote: '14-day free trial · No credit card required',
       features: [
         'All 4 platforms (Instagram + TikTok + Facebook + YouTube)',
@@ -95,27 +93,12 @@ export const en: Messages = {
         'YouTube moderation API integration',
         'Advanced spam and troll filter',
         'Label history and reporting',
-        'Single-seat license (one operator / business)',
-        'Lifetime use of the version you purchase',
+        'License for a single person / business',
+        'All updates during the license term',
       ],
-    },
-    support: {
-      name: 'Yearly updates + support pack',
-      tagline:
-        'New features, API repairs when platforms change, and priority support. Optional — without it your purchased version keeps working.',
-      price: '₺10,000',
-      priceNote: '/year',
-      features: [
-        'Access to all new features',
-        'API repairs for Instagram, TikTok, Facebook and YouTube',
-        'Priority email support (24-hour response)',
-        'Updates for new Windows versions',
-      ],
-      note:
-        'First year is included. After that, you can renew from your dashboard whenever you like — pause and resume any time.',
     },
     note:
-      'VAT included. Contact us for company / multi-seat licensing or refund questions.',
+      'Contact us for pricing, company / multi-seat licensing or refund questions.',
   },
 
   faq: {
@@ -139,23 +122,19 @@ export const en: Messages = {
       },
       {
         q: 'How does the trial work?',
-        a: 'You get a 14-day free full trial on first install. When it expires, the app drops to read-only mode if you don\'t purchase a license — your existing labels are preserved but you can\'t start new sessions.',
+        a: 'A 14-day free trial starts the first time you open the app; during the trial, live chat comes from Instagram only. When it expires, the app drops to read-only mode if you don\'t purchase a license — your existing labels are preserved but you can\'t start new sessions.',
       },
       {
         q: 'Can I run my license on multiple machines?',
-        a: 'A license is bound to a single machine. You can transfer it between machines yourself from the dashboard (twice per month) without contacting support.',
+        a: 'The number of devices a license can be activated on is stated at purchase. To switch devices, write to us and we remove the activation on the old device.',
       },
       {
         q: 'How does YouTube moderation (delete message, ban user) work?',
         a: 'It\'s built into the license. After signing in to YouTube and granting permission, you can right-click a chat message to delete it or ban the author. The action is sent directly to YouTube.',
       },
       {
-        q: 'How long do I get updates after a one-time purchase?',
-        a: 'You can keep using the version available at purchase forever. The first year of updates is free. After that, if you want new features and API repairs, you can opt into the ₺10,000/year update pack. Skip it and your purchased version keeps working.',
-      },
-      {
-        q: 'Why a lifetime license instead of a subscription?',
-        a: 'OrderDeck depends on third-party platforms (Instagram, TikTok, Facebook, YouTube) that change often, so we maintain it continuously. You pay once and own the version. The optional update pack funds the ongoing maintenance — fair for both sides.',
+        q: 'Are updates included in the license?',
+        a: 'Yes. Updates released during the license term are included and arrive from within the app.',
       },
     ],
   },
@@ -174,7 +153,7 @@ export const en: Messages = {
   cta: {
     title: 'Get started',
     subtitle:
-      'No credit card required. Try Pro free for 14 days — keep going if it works for you.',
+      'No credit card required. Try it free for 14 days — keep going if it works for you.',
     button: 'Download free',
   },
 

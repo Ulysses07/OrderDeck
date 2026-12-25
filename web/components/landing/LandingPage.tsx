@@ -301,7 +301,6 @@ export default function LandingPage({ locale }: { locale: LandingLocale }) {
               <div className="plan plan--main reveal">
                 <div className="plan__badge">{t.pricing.badge}</div>
                 <div className="plan__price">
-                  <b>{t.pricing.price}</b>
                   <span>{t.pricing.priceNote}</span>
                 </div>
                 <div className="plan__feats">
@@ -317,17 +316,6 @@ export default function LandingPage({ locale }: { locale: LandingLocale }) {
                 </div>
               </div>
               <div className="plan__side">
-                <div className="plan plan--addon reveal">
-                  <span className="kicker">{t.pricing.addonKicker}</span>
-                  <div className="addon__top">
-                    <b>{t.pricing.addonTitle}</b>
-                    <span className="addon__price">
-                      {t.pricing.addonPrice}
-                      <i>{t.pricing.addonPer}</i>
-                    </span>
-                  </div>
-                  <p>{t.pricing.addonP}</p>
-                </div>
                 <div className="plan plan--ctx reveal">
                   <span className="kicker kicker--amber">{t.pricing.ctxKicker}</span>
                   <p>{t.pricing.ctxP}</p>
