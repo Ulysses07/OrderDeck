@@ -1,12 +1,13 @@
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
-// Havale listesinin, sayacının, "Başka müşteri" seçicisinin, requests'in ve karar uçlarının (decline, dismiss, restore, confirm,
-// revert) teli (banka havalesi spec'i 2026-10-10 §3, §6; S3a planı Görev 15-17, S3b planı Görev 7, 12, 15). Alan adları camelCase
+// Havale listesinin, sayacının, havale aramasının, "Başka müşteri" seçicisinin, requests'in ve karar uçlarının (decline, dismiss,
+// restore, confirm, revert) teli (banka havalesi spec'i 2026-10-10 §3, §6; S3a planı Görev 15-17, S3b planı Görev 7, 12, 15; arama:
+// sahibin isteği 25.12). Alan adları camelCase
 // yazılır; enum değerleri küçük harf dizedir (ToString().ToLowerInvariant()), "Müşteri ödemesi değil" ve geri alma gerekçeleri
 // kebab'dır (S3a Karar 19, S3b Karar 4); müşteri
 // Id'leri projeksiyon Id'sinin hex'idir ("N"; confirm'ün gövdesi tireliyi de okur). Hash, RawJson, gönderen adı ve vergi özeti
-// hiçbir zaman tele girmez (§6). Okuyucu BankTransferReader'dır, arama BankCustomerSearch, kararlar BankPaymentDecisionService
-// (Services/Bank).
+// hiçbir zaman tele girmez (§6). Okuyucu ve havale araması BankTransferReader'dır, müşteri araması BankCustomerSearch, kararlar
+// BankPaymentDecisionService (Services/Bank).
 
 /// <summary>Sayaç (<c>GET /api/panel/bank-transfers/count</c>; <c>sales/state</c>'in <c>bank</c> alanı, §6, §8).</summary>
 /// <param name="Enabled">Soru hâli <c>enabled</c> (§2.7).</param>
@@ -35,6 +36,35 @@ public sealed record BankCountDto(
 
 /// <summary>Havale listesinin bir sayfası; <paramref name="NextCursor"/> boşsa son sayfa.</summary>
 public sealed record BankTransferPage(IReadOnlyList<BankTransferItem> Items, string? NextCursor);
+
+/// <summary>Havale aramasının isteği (<c>POST /api/panel/bank-transfers/search</c>; sahibin isteği 25.12): sorgu gövdededir, URL'de
+/// değil (ad parçası erişim günlüğüne girmez).</summary>
+/// <param name="Q">Aranan metin: havalenin listede görünen (maskeli, silinmemiş) açıklamasının ya da havaleye bağlı müşterinin
+/// (öneri, elle eşlenen, ödemenin müşterisi) kullanıcı adının, ad soyadının, görünen adının parçası. Normalleşmiş sorgu 2
+/// karakterden kısaysa sonuç boş.</param>
+/// <param name="Cursor">Önceki sonuç sayfasının imleci (<see cref="BankTransferSearchResult.NextCursor"/>); boş ya da çözülemiyorsa
+/// baştan.</param>
+/// <param name="Take">Sayfa boyu; yoksa 50, 1-50'ye kırpılır (listenin kuralı).</param>
+public sealed record BankTransferSearchRequest(string? Q, string? Cursor, int? Take);
+
+/// <summary>Aramanın bir sonucu: havalenin bulunduğu liste ve listedekiyle aynı öğe.</summary>
+/// <param name="State">Havalenin listesi: <c>awaiting</c>, <c>unmatched</c>, <c>dismissed</c> ya da <c>approved</c> (onaylanan ve
+/// dekontla kapanan).</param>
+/// <param name="Transfer">O listenin öğesinin aynısı (aynı alanlar, aynı kurallar; <c>enabled</c> değilken yalnız ödeme
+/// alanları).</param>
+public sealed record BankTransferSearchHit(string State, BankTransferItem Transfer);
+
+/// <summary>Havale aramasının bir sonuç sayfası, en yeniden (<c>OccurredAt</c> azalan, eşitlikte hareket Id'si azalan).</summary>
+/// <param name="Items">Sonuçlar.</param>
+/// <param name="NextCursor">Taranan pencerede daha eski eşleşme varsa sonraki sayfanın imleci; boşsa son sayfa.</param>
+/// <param name="OlderNotSearched">Tarama penceresi doldu: lisansın listelerdeki en yeni havalelerinin
+/// (<c>BankTransferReader.SearchWindow</c>) dışında kalan daha eskiler aranmadı.</param>
+public sealed record BankTransferSearchResult(IReadOnlyList<BankTransferSearchHit> Items, string? NextCursor,
+    bool OlderNotSearched)
+{
+    /// <summary>Boş sonuç: banka lisansı yok ya da sorgu kısa.</summary>
+    public static readonly BankTransferSearchResult Empty = new([], null, false);
+}
 
 /// <summary>Listenin bir havalesi (§6, §7; S3b planı Karar 18). <c>enabled</c> değilken (yalnız Onaylananlar) yalnız ödeme alanları
 /// doludur: Id, revizyon, karar, tutar, an, onay anı ve Onaylananlar'ın ödeme alanları (kaynak, onaylayan, ödeme, müşteri, hareketin

@@ -27,7 +27,7 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 
 /// <summary><see cref="ApiFactory"/> + bayat besleme eşiği varsayılandan (120 dakika) farklı: sayaç eşiği ayardan okur, sabit
 /// yazmaz (S3a planı Karar 17).</summary>
-public sealed class BankTransfersApiFactory : ApiFactory
+public class BankTransfersApiFactory : ApiFactory
 {
     public const int StaleFeedAfterMinutes = 30;
 
@@ -56,7 +56,7 @@ public sealed class BankTransfersApiFactory : ApiFactory
 /// Tohumlar üretilir (kimlik, kullanıcı adı, ad, IBAN, özet); "enabled" hâlini sınayan her test önce kapının gerçek hâlini
 /// (<see cref="BankQuestionGate.ReadAsync"/>) iddia eder.
 /// </summary>
-public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransfersApiFactory>
+public sealed partial class PanelBankTransfersControllerTests : IClassFixture<BankTransfersApiFactory>
 {
     private const string Route = "/api/panel/bank-transfers";
     private const string BankLicenseHeader = "X-OrderDeck-Bank-License";
@@ -68,7 +68,7 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
 
     public PanelBankTransfersControllerTests(BankTransfersApiFactory factory) => _factory = factory;
 
-    /// <summary>Uçlar <c>payments</c> ister (§6, Y08): <c>payments</c>'ı olmayan stok personeli listede, sayaçta, seçicide,
+    /// <summary>Uçlar <c>payments</c> ister (§6, Y08): <c>payments</c>'ı olmayan stok personeli listede, aramada, sayaçta, seçicide,
     /// <c>requests</c>'te ve "Evet"te (<c>confirm</c>) 403 <c>section-forbidden</c> alır; personel ve sahip 200 (seçici, <c>requests</c> ve
     /// <c>confirm</c> karar ucudur: lisans <c>enabled</c>; <c>confirm</c> her çağrıda yeni bir soruya).
     /// Uyuşmayan başlık yalnız yetkili rollerin yanıtını 404 yapar.</summary>
@@ -103,6 +103,7 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
                 ("count", () => client.GetAsync($"{Route}/count")),
                 ("awaiting", () => client.GetAsync($"{Route}?state=awaiting")),
                 ("approved", () => client.GetAsync($"{Route}?state=approved")),
+                ("search", () => TransferSearchRawAsync(client, username)),
                 ("customers", () => CustomersRawAsync(client, username)),
                 ("requests", () => RequestsRawAsync(client, tx.Id, customer)),
                 ("confirm", () => DecisionRawAsync(client, question.Id, "confirm", revision: 1, customer: customer)),
@@ -189,6 +190,7 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
 
         (await tenant.Client.GetAsync($"{Route}?state=awaiting")).StatusCode.Should().Be(HttpStatusCode.NotFound);
         (await tenant.Client.GetAsync($"{Route}/count")).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await TransferSearchRawAsync(tenant.Client, username)).StatusCode.Should().Be(HttpStatusCode.NotFound);
         (await CustomersRawAsync(tenant.Client, username)).StatusCode.Should().Be(HttpStatusCode.NotFound);
         (await RequestsRawAsync(tenant.Client, tx.Id, customer)).StatusCode.Should().Be(HttpStatusCode.NotFound);
         (await DecisionRawAsync(tenant.Client, tx.Id, "confirm", revision: 1, customer: customer, userAgent: WpfUserAgent))

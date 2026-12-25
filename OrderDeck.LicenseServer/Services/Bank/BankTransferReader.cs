@@ -96,9 +96,27 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// kiracı yalıtımını uç çözer (<c>CustomerIdResolver.LocateForTenantAsync</c> kiracının Id'sini ister); hâl kapısını da uç sınar.
 /// Okuyucu yalnız hareketin lisansta olduğuna bakar. Hareket metni ve IBAN dönmez, okuma denetimi yazmaz (Karar 18).</para>
 ///
+/// <para><b>Arama (sahibin isteği 25.12; <see cref="SearchAsync"/>).</b> Gönderen adı saklanmaz (KVKK; gizlilik metni böyle der):
+/// arama listede görünen açıklamada (maskeli, <see cref="BankDescriptionMasker.Mask"/>; silinmiş açıklamada aranmaz) ve havaleye
+/// bağlı müşterinin kullanıcı adında, ad soyadında ve görünen adında yapılır (<see cref="BankCustomerSearch.KeysOf"/>, seçicinin
+/// kuralı: kanal kimliği parça olarak eşleşmez, adsız kanal kimliğinin yalnız son dört karakteri). Bağlı müşteri soru listelerinde
+/// öneri, Eşleşmeyenler'de ek olarak elle eşlenen, Onaylananlar'da yalnız ödemenin müşterisidir (satırda görünen; yanlış çıkmış
+/// öneri ve KVKK'nın boşalttığı gerçek müşteri eşleşmez). Önerisiz sorunun canlı adayları aranmaz (her satıra eşleştirici
+/// koşardı). Normalleştirme eşleştiricininkidir (<see cref="BankTextNormalizer"/>: Türkçe karakter, büyük/küçük harf ve ayraç
+/// farkı yok); sorgunun her parçası havalenin metinlerinden birinde geçmeli; normalleşmiş sorgu
+/// <see cref="BankCustomerSearch.MinQueryLength"/> karakterden kısaysa sonuç boş. Kapsam listeninkidir: soru listeleri yalnız
+/// <c>enabled</c>'da (değilken açıklamada da aranmaz, öğeler yalnız ödeme alanlarıyla döner), Onaylananlar rol penceresiyle; hâl
+/// kapısı yok. Pencere sayıyla ölçülür (<see cref="SearchWindow"/>): listelerin en yeni havaleleri; iki kaynak (karar satırları,
+/// banka ödemeleri) ayrı sorgularda pencere + 1 okunur ve bellekte sağlayıcının Guid sırasıyla birleşir; pencerenin dışında havale
+/// kalırsa <c>olderNotSearched</c>. Zaman penceresi maliyeti kiracının hacmine bırakır, 30 günden eski havale hemen hep olduğu için
+/// "daha eskilerde aranmadı" da hep görünürdü. Sonuçlar en yeniden (<c>OccurredAt</c> azalan, eşitlikte hareket Id'si azalan),
+/// imleç <see cref="TickCursor"/>; öğe havalenin listesindeki öğenin aynısıdır (o listenin kuralıyla okunur), hâli yanında. Sonuç
+/// dönerse sayfa başına bir <c>ListViewed</c> (<see cref="SearchReason"/>); sorgu hiçbir olaya ve günlüğe yazılmaz.</para>
+///
 /// <para><b>Okuma denetimi (Karar 18).</b> Liste en az bir satır döndürünce sayfa başına bir <c>ListViewed</c> olayı: banka lisansı,
-/// hareket Id'siz, aktör (<see cref="BankActor"/>), <c>ReasonCode</c> = durum, <c>DetailsJson</c> yalnız listelenen hareket
-/// Id'leri, <c>RuleVersion</c> kuralınki. Boş sayfa ve sayaç yazmaz (gösterilen kişisel veri yok; sayaç 30 sn'de bir gelir).</para>
+/// hareket Id'siz, aktör (<see cref="BankActor"/>), <c>ReasonCode</c> = durum (aramada <see cref="SearchReason"/>), <c>DetailsJson</c>
+/// yalnız listelenen hareket Id'leri, <c>RuleVersion</c> kuralınki. Boş sayfa ve sayaç yazmaz (gösterilen kişisel veri yok; sayaç
+/// 30 sn'de bir gelir).</para>
 /// </summary>
 public sealed class BankTransferReader(
     LicenseDbContext db,
@@ -223,6 +241,54 @@ public sealed class BankTransferReader(
                 : null);
     }
 
+    /// <summary>Aramanın taradığı pencere (sınıf özeti, "Arama"): lisansın listelerdeki en yeni havaleleri, en çok bu kadar. Tipik
+    /// hacimde (ayda birkaç yüz havale) 180 günlük saklamanın tamamını, tepe hacimde ~20 günü kapsar. Ölçüm (25.12, yerel SQL Server,
+    /// pencereden bir fazla satır ve 600 müşteri; <c>PanelBankTransfersRelationalTests</c>): yalnız pencere medyan 88 ms (1000'lik
+    /// pencerede 73 ms), 20 sonuçlu arama 184 ms; aynı veride Onay bekleyen'in ilk sayfası 256 ms.</summary>
+    public const int SearchWindow = 2000;
+
+    /// <summary>Aramanın okuma denetimindeki nedeni (<c>ListViewed</c>'in <c>ReasonCode</c>'u; listede durumdur).</summary>
+    public const string SearchReason = "search";
+
+    /// <summary>Havale araması (sınıf özeti, "Arama"): bir sonuç sayfası, en yeniden; sonuç dönerse okuma denetimini yazar. Sorgu ne
+    /// olaya ne günlüğe yazılır.</summary>
+    /// <param name="licenseId">Banka lisansı (<see cref="BankLicenseAsync"/>).</param>
+    /// <param name="q">Aranan metin; normalleşince <see cref="BankCustomerSearch.MinQueryLength"/> karakterden kısaysa sonuç boş,
+    /// olay yazılmaz.</param>
+    /// <param name="cursor">Önceki sonuç sayfasının imleci; boş ya da çözülemiyorsa baştan.</param>
+    /// <param name="take">Sayfa boyu, en az 1 (uç kırpar).</param>
+    /// <param name="actor">Çağıran: okuma denetiminin aktörü; personelde Onaylananlar penceresi 48 saat.</param>
+    /// <param name="ct">İptal.</param>
+    /// <param name="window">Taranan en yeni havale sayısı, en az 1 (<see cref="SearchWindow"/>; testler küçültür).</param>
+    public async Task<BankTransferSearchResult> SearchAsync(Guid licenseId, string? q, string? cursor, int take, BankActor actor,
+        CancellationToken ct, int window = SearchWindow)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(take, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(window, 1);
+        var query = BankTextNormalizer.Tokenize(q);
+        if (query.Joined.Length < BankCustomerSearch.MinQueryLength) return BankTransferSearchResult.Empty;
+
+        var now = DateTimeOffset.UtcNow;
+        var enabled = (await BankQuestionGate.ReadAsync(db, licenseId, bank.Value, ct)).State == BankQuestionState.Enabled;
+        var since = ApprovedWindowStart(actor.Kind == BankDecisionActorKind.Staff, now);
+        var (rows, full) = await SearchWindowAsync(licenseId, enabled, since, window, ct);
+        var keys = await SearchKeysAsync(licenseId, rows.SelectMany(LinkedCustomers), ct);
+        var order = GuidOrder();
+        var hasCursor = TryReadCursor(cursor, out var at, out var after);
+        var page = rows
+            .Where(r => !hasCursor || r.Row.OccurredAt < at || (r.Row.OccurredAt == at && order.Compare(r.Row.TxId, after) < 0))
+            .Where(r => SearchMatches(r, query, enabled, keys))
+            .Take(take + 1)
+            .ToList();
+        var hasMore = page.Count > take;
+        if (hasMore) page.RemoveAt(page.Count - 1);
+
+        var hits = await SearchHitsAsync(licenseId, page, enabled, now, ct);
+        if (hits.Count > 0) await AuditAsync(licenseId, SearchReason, hits.Select(h => h.Transfer).ToList(), actor, now, ct);
+        return new BankTransferSearchResult(hits,
+            hasMore ? TickCursor.Encode(page[^1].Row.OccurredAt, page[^1].Row.TxId) : null, full);
+    }
+
     /// <summary>Seçilen kişinin istekleri ve havalenin aday dekontları (sınıf özeti, "Seçilen kişinin istekleri"); hareket lisansta
     /// değilse null.</summary>
     /// <param name="licenseId">Banka lisansı (<see cref="BankLicenseAsync"/>).</param>
@@ -327,16 +393,23 @@ public sealed class BankTransferReader(
         return synced.Select(s => s!.Value).Append(lastPolled).Min();
     }
 
+    /// <summary>İmleç (<see cref="TickCursor"/>: an, hareket Id'si); çözülemezse false, liste ve arama baştan başlar. Anı
+    /// <see cref="DateTimeOffset"/> aralığı dışındaki imleç (ör. "-1|…") de çözülemeyen sayılır: <see cref="TickCursor.TryDecode"/>
+    /// yalnız biçime bakar, an kurulamazdı (500).</summary>
+    private static bool TryReadCursor(string? cursor, out DateTimeOffset at, out Guid after)
+    {
+        var readable = TickCursor.TryDecode(cursor, out var ticks, out after)
+                       && ticks >= DateTimeOffset.MinValue.UtcTicks && ticks <= DateTimeOffset.MaxValue.UtcTicks;
+        at = readable ? new DateTimeOffset(ticks, TimeSpan.Zero) : default;
+        return readable;
+    }
+
     /// <summary>Sayfanın satırları, sıra ve imleçle (sınıf özeti, "Liste"); hareketin yalnız gösterilen sütunları okunur.
     /// Onaylananlar iki kaynaklıdır (<see cref="ApprovedPageAsync"/>).</summary>
     private async Task<List<PageRow>> PageAsync(Guid license, string state, string? cursor, int take, bool staff,
         DateTimeOffset now, CancellationToken ct)
     {
-        // Anı DateTimeOffset aralığı dışındaki imleç (ör. "-1|…") de çözülemeyen sayılır: TryDecode yalnız biçime bakar, an
-        // kurulamazdı (500); liste baştan başlar.
-        var hasCursor = TickCursor.TryDecode(cursor, out var ticks, out var after)
-                        && ticks >= DateTimeOffset.MinValue.UtcTicks && ticks <= DateTimeOffset.MaxValue.UtcTicks;
-        var at = hasCursor ? new DateTimeOffset(ticks, TimeSpan.Zero) : default;
+        var hasCursor = TryReadCursor(cursor, out var at, out var after);
         if (state == ApprovedState)
             return await ApprovedPageAsync(license, hasCursor, at, after, take, ApprovedWindowStart(staff, now), ct);
 
@@ -382,32 +455,7 @@ public sealed class BankTransferReader(
         if (hasCursor)
             payments = payments.Where(p => p.ApprovedAt < at
                                            || (p.ApprovedAt == at && p.BankTransactionId!.Value.CompareTo(after) < 0));
-        var fromPayments = await (
-                from p in payments
-                join t in db.BankTransactions.AsNoTracking() on p.BankTransactionId equals (Guid?)t.Id into txs
-                from t in txs.DefaultIfEmpty()
-                join m in db.PaymentMatches.AsNoTracking() on p.BankTransactionId equals (Guid?)m.BankTransactionId into rows
-                from m in rows.DefaultIfEmpty()
-                orderby p.ApprovedAt descending, p.BankTransactionId descending
-                select new PageRow(
-                    p.BankTransactionId!.Value,
-                    m == null ? (int?)null : m.DecisionRevision,
-                    m == null ? (PaymentMatchDecision?)null : m.Decision,
-                    m == null ? null : m.ProposedWpfCustomerId,
-                    m == null ? null : m.ActualWpfCustomerId,
-                    m == null ? PaymentMatchLayer.None : m.Layer,
-                    m == null ? null : m.AskReasons,
-                    m == null ? null : m.DismissReason,
-                    p.ApprovedAt,
-                    t == null ? p.Amount : t.Amount,
-                    t == null ? p.PaidAt : t.OccurredAt,
-                    t == null ? null : t.CounterpartyIbanMasked,
-                    t == null ? null : t.Description,
-                    t == null ? null : t.DescriptionPurgedAt,
-                    p.Id,
-                    p.ApprovalSource,
-                    p.WpfCustomerId,
-                    t == null))
+        var fromPayments = await ApprovedPaymentRows(payments, byOccurredAt: false)
             .Take(take)
             .ToListAsync(ct);
 
@@ -435,6 +483,165 @@ public sealed class BankTransferReader(
             .ThenByDescending(r => r.TxId, GuidOrder())
             .Take(take)
             .ToList();
+    }
+
+    /// <summary>Onaylananlar'ın banka ödemesi kaynağının satırları (<see cref="ApprovedPageAsync"/>; arama da okur): hareket ve karar
+    /// satırı sol birleşimle (ikisi de hareket başına tek: satır çoğalmaz); hareket yoksa tutar ve an ödemeden, maske ve açıklama boş,
+    /// "silindi" işaretli; karar satırı yoksa revizyon ve öneri boş. Satırın onay anı <see cref="PageRow.DecidedAt"/>'te
+    /// (<c>ApprovedAt</c>). Sıra: listede onay anı, aramada işlem anı (hareket yoksa ödeme anı) azalan; eşitlikte hareket Id'si
+    /// azalan.</summary>
+    private IQueryable<PageRow> ApprovedPaymentRows(IQueryable<Payment> payments, bool byOccurredAt)
+    {
+        var joined = from p in payments
+                     join t in db.BankTransactions.AsNoTracking() on p.BankTransactionId equals (Guid?)t.Id into txs
+                     from t in txs.DefaultIfEmpty()
+                     join m in db.PaymentMatches.AsNoTracking() on p.BankTransactionId equals (Guid?)m.BankTransactionId into rows
+                     from m in rows.DefaultIfEmpty()
+                     select new { Payment = p, Tx = t, Match = m };
+        var ordered = byOccurredAt
+            ? joined.OrderByDescending(x => x.Tx == null ? x.Payment.PaidAt : x.Tx.OccurredAt)
+                .ThenByDescending(x => x.Payment.BankTransactionId)
+            : joined.OrderByDescending(x => x.Payment.ApprovedAt).ThenByDescending(x => x.Payment.BankTransactionId);
+        return ordered.Select(x => new PageRow(
+            x.Payment.BankTransactionId!.Value,
+            x.Match == null ? (int?)null : x.Match.DecisionRevision,
+            x.Match == null ? (PaymentMatchDecision?)null : x.Match.Decision,
+            x.Match == null ? null : x.Match.ProposedWpfCustomerId,
+            x.Match == null ? null : x.Match.ActualWpfCustomerId,
+            x.Match == null ? PaymentMatchLayer.None : x.Match.Layer,
+            x.Match == null ? null : x.Match.AskReasons,
+            x.Match == null ? null : x.Match.DismissReason,
+            x.Payment.ApprovedAt,
+            x.Tx == null ? x.Payment.Amount : x.Tx.Amount,
+            x.Tx == null ? x.Payment.PaidAt : x.Tx.OccurredAt,
+            x.Tx == null ? null : x.Tx.CounterpartyIbanMasked,
+            x.Tx == null ? null : x.Tx.Description,
+            x.Tx == null ? null : x.Tx.DescriptionPurgedAt,
+            x.Payment.Id,
+            x.Payment.ApprovalSource,
+            x.Payment.WpfCustomerId,
+            x.Tx == null));
+    }
+
+    /// <summary>
+    /// Aramanın penceresi (sınıf özeti, "Arama"): lisansın listelerdeki havaleleri, en yeniden (<c>OccurredAt</c> azalan, eşitlikte
+    /// hareket Id'si sağlayıcının Guid sırasıyla azalan), en çok <paramref name="window"/> satır, listenin satırlarıyla ve hâlleriyle.
+    /// İki kaynak ayrı sorgularda pencere + 1 okunur: karar satırları (<c>enabled</c>'da üç soru listesi, her hâlde rol penceresindeki
+    /// <c>ClosedByReceipt</c>; dekont sol birleşimle, yalnız kapanışta: onay kaynağı ve ödemenin müşterisi) ve rol penceresindeki banka
+    /// ödemeleri (<see cref="ApprovedPaymentRows"/>); bellekte birleşir, kesilir. <c>Full</c>: pencerenin dışında havale kaldı. Hareketin
+    /// yalnız gösterilen sütunları okunur (gönderen adı, özetler ve RawJson sorguya girmez).
+    /// </summary>
+    private async Task<(List<SearchRow> Rows, bool Full)> SearchWindowAsync(Guid license, bool enabled, DateTimeOffset since,
+        int window, CancellationToken ct)
+    {
+        var decided = enabled
+            ? db.PaymentMatches.AsNoTracking().Where(m => m.LicenseId == license
+                && (m.Decision == PaymentMatchDecision.Awaiting || m.Decision == PaymentMatchDecision.Unmatched
+                    || m.Decision == PaymentMatchDecision.Dismissed
+                    || (m.Decision == PaymentMatchDecision.ClosedByReceipt && m.DecidedAt >= since)))
+            : ApprovedClosures(license, since);
+        var fromMatches = await (
+                from m in decided
+                join t in db.BankTransactions.AsNoTracking() on m.BankTransactionId equals t.Id
+                where t.LicenseId == license
+                join p in db.Payments.AsNoTracking() on m.PaymentId equals (Guid?)p.Id into receipts
+                from p in receipts.DefaultIfEmpty()
+                orderby t.OccurredAt descending, m.BankTransactionId descending
+                select new PageRow(m.BankTransactionId, m.DecisionRevision, m.Decision, m.ProposedWpfCustomerId,
+                    m.ActualWpfCustomerId, m.Layer, m.AskReasons, m.DismissReason, m.DecidedAt, t.Amount, t.OccurredAt,
+                    t.CounterpartyIbanMasked, t.Description, t.DescriptionPurgedAt, m.PaymentId,
+                    p == null ? null : p.ApprovalSource,
+                    p == null ? null : p.WpfCustomerId,
+                    false))
+            .Take(window + 1)
+            .ToListAsync(ct);
+        var fromPayments = await ApprovedPaymentRows(ApprovedPayments(license, since), byOccurredAt: true)
+            .Take(window + 1)
+            .ToListAsync(ct);
+
+        var merged = fromMatches
+            .Select(row => row.Decision == PaymentMatchDecision.ClosedByReceipt
+                ? new SearchRow(ApprovedState, row)
+                // Soru listesinin satırı listedekinin aynısı (PageAsync): dekontun onay kaynağı ve müşterisi yok.
+                : new SearchRow(QuestionState(row.Decision), row with { ApprovalSource = null, CustomerId = null }))
+            .Concat(fromPayments.Select(row => new SearchRow(ApprovedState, row)))
+            .DistinctBy(r => r.Row.TxId)
+            .OrderByDescending(r => r.Row.OccurredAt)
+            .ThenByDescending(r => r.Row.TxId, GuidOrder())
+            .ToList();
+        return (merged.Take(window).ToList(), merged.Count > window);
+    }
+
+    /// <summary>Soru listesinin durumu, satırın kararından.</summary>
+    private static string QuestionState(PaymentMatchDecision? decision) => decision switch
+    {
+        PaymentMatchDecision.Awaiting => AwaitingState,
+        PaymentMatchDecision.Unmatched => UnmatchedState,
+        PaymentMatchDecision.Dismissed => DismissedState,
+        _ => throw new ArgumentOutOfRangeException(nameof(decision), decision, null),
+    };
+
+    /// <summary>Aramada havaleye bağlı müşteriler (sınıf özeti, "Arama"): soru listelerinde öneri, Eşleşmeyenler'de ek olarak elle
+    /// eşlenen (<see cref="ManualCustomerOf"/>); Onaylananlar'da yalnız ödemenin müşterisi (karar satırının gerçek müşterisi değil:
+    /// KVKK'nın boşalttığı bağı geri getirebilirdi; öneri değil: yanlış çıkmış olabilir, satırda görünen ödeyendir).</summary>
+    private static IEnumerable<Guid> LinkedCustomers(SearchRow row)
+    {
+        if (row.State == ApprovedState)
+        {
+            if (row.Row.CustomerId is { } payer) yield return payer;
+            yield break;
+        }
+
+        if (row.Row.ProposedWpfCustomerId is { } proposal) yield return proposal;
+        if (ManualCustomerOf(row.State, row.Row) is { } manual) yield return manual;
+    }
+
+    /// <summary>Bağlı müşterilerin arama anahtarları (<see cref="BankCustomerSearch.KeysOf"/>), tek sorguyla: lisansın silinmemiş asıl
+    /// kayıtları (birleşmiş kopya sorgu süzgeciyle dışarıda); bulunmayan müşteri eşleşmez. Id listesi tek JSON parametresidir
+    /// (<c>EF.Parameter</c>; SQL Server'da <c>OPENJSON</c>): EF Core 10'un varsayılanı her Id'yi ayrı parametre yapar, dolu pencerenin
+    /// müşterileri SQL Server'ın 2100 parametre sınırını aşabilirdi.</summary>
+    private async Task<Dictionary<Guid, CustomerSearchKeys>> SearchKeysAsync(Guid license, IEnumerable<Guid> ids,
+        CancellationToken ct)
+    {
+        var wanted = ids.Distinct().ToList();
+        if (wanted.Count == 0) return new Dictionary<Guid, CustomerSearchKeys>();
+        var found = await db.WpfCustomerProjections.AsNoTracking()
+            .Where(c => c.LicenseId == license && c.PurgedAt == null && EF.Parameter(wanted).Contains(c.Id))
+            .Select(c => new { c.Id, c.Platform, c.Username, c.DisplayName, c.FullName })
+            .ToListAsync(ct);
+        return found.ToDictionary(c => c.Id, c => BankCustomerSearch.KeysOf(c.Platform, c.Username, c.DisplayName, c.FullName));
+    }
+
+    /// <summary>Satır aramayla eşleşiyor mu (sınıf özeti, "Arama"): sorgunun her parçası havalenin metinlerinden birinde (Ordinal)
+    /// geçmeli: listede görünen açıklama (yalnız <c>enabled</c>'da, silinmemişse; maskeli) ya da bağlı müşterilerin anahtarları.</summary>
+    private static bool SearchMatches(SearchRow row, TokenizedText query, bool enabled,
+        IReadOnlyDictionary<Guid, CustomerSearchKeys> keys)
+    {
+        var description = enabled && row.Row.DescriptionPurgedAt is null && row.Row.Description is { } text
+            ? BankTextNormalizer.Tokenize(BankDescriptionMasker.Mask(text)).Joined
+            : "";
+        var customers = LinkedCustomers(row).Select(id => keys.GetValueOrDefault(id)).OfType<CustomerSearchKeys>().ToList();
+        return query.Tokens.All(token =>
+            description.Contains(token, StringComparison.Ordinal) || customers.Any(c => c.Contains(token)));
+    }
+
+    /// <summary>Arama sayfasının öğeleri (sınıf özeti, "Arama"): her hâlin satırları o listenin kuralıyla (<see cref="DetailedAsync"/>,
+    /// Onaylananlar'da <see cref="ApprovalsAsync"/> ile; <c>enabled</c> değilken yalnız ödeme alanları,
+    /// <see cref="PaymentFieldsOnlyAsync"/>), sayfanın sırasıyla.</summary>
+    private async Task<List<BankTransferSearchHit>> SearchHitsAsync(Guid license, IReadOnlyList<SearchRow> page, bool enabled,
+        DateTimeOffset now, CancellationToken ct)
+    {
+        var items = new Dictionary<Guid, BankTransferItem>();
+        foreach (var group in page.GroupBy(r => r.State))
+        {
+            var rows = group.Select(r => r.Row).ToList();
+            var approvals = group.Key == ApprovedState ? await ApprovalsAsync(license, rows, ct) : null;
+            var built = enabled
+                ? await DetailedAsync(license, group.Key, rows, approvals, now, ct)
+                : await PaymentFieldsOnlyAsync(license, rows, approvals ?? Approvals.None, ct);
+            foreach (var item in built) items[item.Id] = item;
+        }
+        return page.Select(r => new BankTransferSearchHit(r.State, items[r.Row.TxId])).ToList();
     }
 
     /// <summary>
@@ -830,6 +1037,9 @@ public sealed class BankTransferReader(
         DateTimeOffset? DecidedAt, decimal Amount, DateTimeOffset OccurredAt, string? IbanMasked, string? Description,
         DateTimeOffset? DescriptionPurgedAt, Guid? PaymentId, PaymentApprovalSource? ApprovalSource, Guid? CustomerId,
         bool TransactionDeleted);
+
+    /// <summary>Aramanın penceresindeki satır (<see cref="SearchWindowAsync"/>): havalenin listesi ve o listenin satırı.</summary>
+    private sealed record SearchRow(string State, PageRow Row);
 
     /// <summary>Onaylananlar'ın sayfa başına okunan ekleri (<see cref="ApprovalsAsync"/>): onaylayan (hareket → son karar olayının
     /// aktörü) ve kargo (ödeme → en acil adımın hâli ve nedeni, kart kararının farkı).</summary>
