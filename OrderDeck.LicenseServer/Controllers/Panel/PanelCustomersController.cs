@@ -55,8 +55,9 @@ public sealed class PanelCustomersController : ControllerBase
         decimal TotalRevenue,
         // Y13: yalnız orders da açıksa sayılır; kapalıysa null (sahte sıfır değil).
         int? ActiveShipmentCount,
-        DateTimeOffset FirstOrderAt,
-        DateTimeOffset LastOrderAt,
+        // Hiç siparişi olmayan kayıtlı müşteride null (sahte tarih değil).
+        DateTimeOffset? FirstOrderAt,
+        DateTimeOffset? LastOrderAt,
         List<CustomerRecentOrderDto> RecentOrders,
         List<CustomerShipmentDto> ActiveShipments,
         // WpfCustomerProjection.Id — çözülmüş asıl kaydın Id'si (Guid olmayan
@@ -482,12 +483,13 @@ public sealed class PanelCustomersController : ControllerBase
         {
             // Siparişsiz kayıtlı shopper — Orders'ta yok ama projeksiyonu olabilir
             // (shopper app register). Projeksiyondan zero-order özet kur ki listede
-            // görünen müşteriye tıklayınca 404 olmasın.
+            // görünen müşteriye tıklayınca 404 olmasın. Sipariş tarihi yok: ikisi de
+            // null (projeksiyonun UpdatedAt'i kaydın yazıldığı an, sipariş değil).
             if (!Guid.TryParseExact(customerId, "N", out var pid))
                 return NotFound();
             var proj = await _db.WpfCustomerProjections
                 .Where(p => p.Id == pid && licenseIds.Contains(p.LicenseId))
-                .Select(p => new { p.Id, p.FullName, p.DisplayName, p.Username, p.Platform, p.UpdatedAt })
+                .Select(p => new { p.Id, p.FullName, p.DisplayName, p.Username, p.Platform })
                 .FirstOrDefaultAsync(ct);
             if (proj is null) return NotFound();
 
@@ -499,8 +501,8 @@ public sealed class PanelCustomersController : ControllerBase
                 OrderCount: 0,
                 TotalRevenue: 0m,
                 ActiveShipmentCount: showOrders ? 0 : null,
-                FirstOrderAt: proj.UpdatedAt,
-                LastOrderAt: proj.UpdatedAt,
+                FirstOrderAt: null,
+                LastOrderAt: null,
                 RecentOrders: new List<CustomerRecentOrderDto>(),
                 ActiveShipments: new List<CustomerShipmentDto>(),
                 WpfCustomerProjectionId: proj.Id,
