@@ -337,7 +337,9 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
         }
 
         _factory.TenantSms.Sent.Should().HaveCount(4);
-        _factory.TenantSms.Sent.Should().OnlyContain(m => m.Text == "Indirim!");
+        // Her ticari SMS gövde + alıcıya özel ret satırıyla gider (m.9/4;
+        // spec 2026-12-25 §6.1). Satırın kendisi SmsOptOutSendTests'te.
+        _factory.TenantSms.Sent.Should().OnlyContain(m => m.Text.StartsWith("Indirim!\nRet: test.local/ret/"));
 
         var status = await client.GetFromJsonAsync<StatusResponse>(
             $"/api/v1/licenses/{licenseId}/sms-campaigns/{create.CampaignId}");
