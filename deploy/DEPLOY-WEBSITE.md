@@ -8,7 +8,7 @@
 
 Hostinger hPanel → VPS → "Sunucu Bilgileri" / "Server Info" altında **IPv4** adresi yazıyor. Aşağıda `<VPS_IP>` olarak referans veriyorum.
 
-**Mevcut prod VPS**: `72.62.53.86` (Hostinger, Hostname `license`). Bu doc'taki örneklerde `<VPS_IP>` yerine bunu kullanabilirsin.
+**Mevcut prod VPS**: `<VPS_IP>` (Hostinger, Hostname `license`). Gerçek adres depo sahibinin yerel notlarında; depo herkese açık olduğu için buraya yazılmaz.
 
 ```bash
 # Lokalden test:
