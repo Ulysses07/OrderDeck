@@ -147,10 +147,17 @@ license.orderdeckapp.com {
         # Referer silinir (R9-OPS01): /password-reset sayfasından yüklenen
         # varlıkların isteği, token'lı URL'yi Referer'da taşır — path/query
         # atlansa da başlıktan sızardı.
+        #
+        # SMS ret bağlantısının kodu (/ret/{kod}) maskelenir. Telefon şemasız
+        # bağlantıya http:// ekliyor; o istek sitenin route'larına değil
+        # otomatik https yönlendirme sunucusuna düşer, oradaki log_skip'e hiç
+        # uğramaz ama bu günlüğe yazar (caddy:2-alpine'da denendi: maskesiz
+        # "uri":"/ret/<kod>", 308). Maskeyi SİLME; log_skip ikinci kat.
         format filter {
             wrap json
             fields {
                 request>headers>Referer delete
+                request>uri regexp "(?i)^/ret/[^?]*" "/ret/-"
             }
         }
     }
@@ -274,11 +281,13 @@ orderdeckapp.com {
             roll_keep 10
             roll_keep_for 720h
         }
-        # Referer silme gerekçesi license.* bloğundaki notta (R9-OPS01).
+        # Referer silme ve /ret/ maskesinin gerekçesi license.* bloğundaki
+        # notta (R9-OPS01; ret kodu http:// ile yönlendirme sunucusuna düşer).
         format filter {
             wrap json
             fields {
                 request>headers>Referer delete
+                request>uri regexp "(?i)^/ret/[^?]*" "/ret/-"
             }
         }
     }

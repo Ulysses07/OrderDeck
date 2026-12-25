@@ -1037,10 +1037,13 @@ public class Program
                 {
                     // Don't trace the noisy probes — they 200 in <1ms and would
                     // dominate the trace volume.
+                    // /ret: SMS ret bağlantısının kodu yolda bir sır; iz
+                    // aktarımı açılırsa iz deposuna gitmesin (url.path).
                     opt.Filter = ctx =>
                         !ctx.Request.Path.StartsWithSegments("/healthz") &&
                         !ctx.Request.Path.StartsWithSegments("/ready") &&
-                        !ctx.Request.Path.StartsWithSegments("/metrics");
+                        !ctx.Request.Path.StartsWithSegments("/metrics") &&
+                        !ctx.Request.Path.StartsWithSegments("/ret");
                 })
                 .AddHttpClientInstrumentation()
                 .AddOtlpExporterIfConfigured(builder.Configuration))

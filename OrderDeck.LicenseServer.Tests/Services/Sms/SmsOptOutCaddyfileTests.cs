@@ -37,6 +37,19 @@ public sealed class SmsOptOutCaddyfileTests
     public void Ana_alan_adi_ret_yolunu_sunucuya_iletir()
         => MainHandle().Should().Contain("reverse_proxy license-server:8080");
 
+    /// <summary>
+    /// Telefon şemasız bağlantıya <c>http://</c> ekler. O istek sitenin
+    /// route'larına değil Caddy'nin otomatik https yönlendirme sunucusuna düşer;
+    /// o sunucu sitenin günlük ayarının kopyasıyla yazar ama handle'daki
+    /// <c>log_skip</c>'e hiç uğramaz. Kod günlüğe yine girmesin diye günlük
+    /// kodlayıcısı <c>/ret/</c> yolunu maskeler — iki host'ta da.
+    /// </summary>
+    [Theory]
+    [InlineData("orderdeckapp.com")]
+    [InlineData("license.orderdeckapp.com")]
+    public void Ret_kodu_yonlendirme_isteginin_gunlugunde_de_maskeli(string site)
+        => Block(site).Should().MatchRegex(@"request>uri regexp ""[^""]*/ret/[^""]*"" ""/ret/-""");
+
     [Fact]
     public void Ret_yolu_iki_hostta_da_gunluk_disi()
     {
