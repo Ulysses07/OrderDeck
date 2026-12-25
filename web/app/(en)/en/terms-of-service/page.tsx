@@ -129,7 +129,12 @@ export default function TermsEn() {
       <h2>8. Suspension and termination</h2>
       <ul>
         <li>Your account may be suspended or terminated if you breach these Terms.</li>
-        <li>You may delete your account from the customer dashboard at any time.</li>
+        <li>
+          You may ask for your account to be deleted by writing to{' '}
+          <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> from your registered email address. An{' '}
+          {BRAND} administrator carries out the deletion; what is deleted and what remains is described on the{' '}
+          <a href="/en/data-deletion/">Data Deletion</a> page.
+        </li>
         <li>
           Upon account deletion your license rights end; refunds, if any, are evaluated
           per Section 2.

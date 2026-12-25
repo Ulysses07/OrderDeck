@@ -37,15 +37,18 @@ export default function DataDeletionTr() {
       </p>
       <ul>
         <li>Canlı yayın <strong>yorum metinlerini</strong> (sipariş almak için) okur,</li>
-        <li>Yorumu yazan kullanıcının Facebook tarafından sağlanan <strong>adı ve
-          sayfa-kapsamlı kimliğini (PSID)</strong> alır,</li>
+        <li>
+          Yorumu yazan kullanıcının Facebook tarafından sağlanan <strong>adını, sayfa-kapsamlı kimliğini
+          (PSID)</strong> ve profil resminin adresini alır,
+        </li>
         <li>Facebook Login ile verilen <strong>Sayfa erişim jetonunu</strong> (yayıncının
           makinesinde şifreli olarak) saklar.</li>
       </ul>
       <p>
         Canlı chat akışının kendisi geçicidir ve uygulama kapatıldığında silinir. Ancak yorumdan
         oluşturulan <strong>müşteri kaydı ve sipariş/etiket</strong> bilgileri, yayıncının işini yürütebilmesi için
-        yayıncının bilgisayarında ve {BRAND} sunucusundaki kopyada saklanır.
+        yayıncının bilgisayarında ve {BRAND} sunucusundaki kopyada saklanır. Profil resminin adresi yayıncının
+        bilgisayarındaki müşteri kaydına yazılır (Gizlilik Politikası, Bölüm 1.2).
       </p>
 
       <h2>2. Yayıncıysanız (OrderDeck kullanıcısı)</h2>
@@ -73,13 +76,13 @@ export default function DataDeletionTr() {
       <h2>3. Yayıncı hesabı silindiğinde</h2>
       <p>Silinenler:</p>
       <ul>
-        <li>Sunucudaki lisans, müşteri, sipariş, ödeme, katalog, banka ve kayıt formu kayıtlarınız.</li>
+        <li>Sunucudaki lisans, müşteri, sipariş, ödeme, katalog, banka, kayıt formu ve WhatsApp kayıtlarınız.</li>
         <li>Sunucuya yüklediğiniz masaüstü yedekleri.</li>
         <li>
-          Cloudflare R2'deki dosyalarınız: ürün fotoğrafları, yayın paylaşımlarının dosyaları ve müşterilerinizin
-          yüklediği dekontlar.
+          Cloudflare R2'deki dosyalarınız: ürün fotoğrafları, yayın paylaşımlarının dosyaları, müşterilerinizin
+          yüklediği dekontlar ve WhatsApp hattı bağladıysanız sohbetlerdeki dosyalar.
         </li>
-        <li>Hesabınızın oturum, e-posta gönderim ve bildirim kayıtları ile veri sorumlusu bilgileriniz.</li>
+        <li>Hesabınızın oturum anahtarları, e-posta gönderim ve bildirim kayıtları ile veri sorumlusu bilgileriniz.</li>
         <li>Hesap kaydınızdaki e-posta adresi, ad ve parola.</li>
       </ul>
       <p>
@@ -100,19 +103,29 @@ export default function DataDeletionTr() {
           durumda R2'deki silme yöneticinin elle onayıyla tamamlanır.
         </li>
         <li>
-          Müşterilerinizin SMS izin kayıtları (İYS) hemen silinmez. Güncel izin kaydı 30 gün sonra, izin ve ret
-          işlemlerinin ispat kayıtları (telefon numarası, zaman, IP adresi ve tarayıcı bilgisi) 3 yıl sonra silinir. 3
-          yıllık süre Ticari İletişim ve Ticari Elektronik İletiler Hakkında Yönetmelik m. 13'ten gelir. Yayıncısı
-          belirlenemeyen ispat kayıtları kendiliğinden silinmez.
+          Müşterilerinizin SMS izin kayıtları (İYS): güncel izin kaydı, izin kayıtlarınızdaki en son değişiklikten 30
+          gün sonra silinir; bu, hesabın silinmesinden hemen sonra da olabilir. İzin ve ret işlemlerinin ispat kayıtları
+          (telefon numarası, zaman, IP adresi ve tarayıcı bilgisi) 3 yıl sonra silinir. Yayıncısı belirlenemeyen eski
+          izin ve ispat kayıtları kendiliğinden silinmez.
         </li>
         <li>
-          Müşterilerinizin dekont gönderim kayıtları (gönderim zamanı ve sonucu) silinmez; dolandırıcılığa karşı denetim
-          izi olarak kalır. Bu kayıtlarda dekonttan okunan metin gönderimden 30 gün, IP adresi ve tarayıcı bilgisi 90
-          gün sonra silinir.
+          Müşterilerinizin dekont gönderim kayıtları silinmez; dolandırıcılığa karşı denetim izi olarak kalır. Kalan
+          bilgiler: gönderim zamanı ve sonucu, şüphe işaretleri, dekont okumasının güven düzeyi ile kişinin uygulama
+          hesabına, lisansınıza ve ödemeye bağı. Dekonttan okunan metin gönderimden 30 gün, IP adresi ve tarayıcı
+          bilgisi 90 gün sonra silinir.
         </li>
         <li>
-          Silme işleminin yönetim kaydı, silmenin izlenebilmesi için hesabınızın e-posta adresiyle birlikte 24 ay
-          saklanır. Silmenin yapıldığını gösteren, kişisel veri içermeyen imha kaydı da saklanır.
+          Lisanslarınızdaki banka hareketleriyle ilgili başvuruların kaydı (türü, tarihleri, doğrulama yöntemi ve
+          sonucu), başvurunun karşılandığının belgesi olarak kalır; açık başvurular hesap silinirken kapatılır.
+          Başvurudaki IBAN özeti kapanışta, kısaltılmış IBAN kapanıştan 30 gün sonra silinir. Bu kayıtta başvuranın adı
+          tutulmaz.
+        </li>
+        <li>
+          Hesabınızın denetim kayıtları kayıt tarihinden 24 ay sonra silinir. Bunlar giriş, oturum yenileme ve çıkış
+          olayları, lisans ve yönetim işlemleri, veri dışa aktarma, çalışan ekleme ve silme ile hesabın silinmesinin
+          kayıtlarıdır. Kayıtlarda e-posta adresiniz ile eklediğiniz ya da sildiğiniz çalışanların adı ve e-postası
+          bulunur; IP adresi 90 gün sonra silinir. Silmenin yapıldığını gösteren, kişisel veri içermeyen imha kaydı da
+          saklanır.
         </li>
         <li>
           Bilgisayarlarınızdaki uygulama verileri hesabın silinmesiyle silinmez; bu veriler sizin bilgisayarınızda,
@@ -147,7 +160,10 @@ export default function DataDeletionTr() {
       <ul>
         <li>Kullanıcı adınız ile ürün kodu, fiyat, tutar, tarih ve banka referansı mali kayıt olarak kalır.</li>
         <li>Dekontlarınızın tek yönlü özeti, aynı dekontun yeniden yüklenmesini önlemek için kalır.</li>
-        <li>Dekont gönderim kayıtlarınızın zamanı ve sonucu, dolandırıcılığa karşı denetim izi olarak kalır.</li>
+        <li>
+          Dekont gönderim kayıtlarınız dolandırıcılığa karşı denetim izi olarak kalır: gönderim zamanı ve sonucu, şüphe
+          işaretleri, dekont okumasının güven düzeyi ile uygulama hesabınıza, yayıncının lisansına ve ödemeye bağı.
+        </li>
         <li>
           Size bağlanmış havalelerin tutarı, tarihi, IBAN'ın maskeli hâli ve özeti, yayıncının banka hareketi kaydı
           olarak kalır ve işlem tarihinden 180 gün sonra silinir.
@@ -162,12 +178,16 @@ export default function DataDeletionTr() {
         <li>
           SMS izin kayıtları (İYS) silinmez. Talep, bağlı olduğunuz her yayıncı için SMS izninizi geri çeker ve bunu
           telefon numaranız, zaman, IP adresi ve tarayıcı bilgisiyle kaydeder. Güncel izin kaydı, yayıncının SMS hesabı
-          kapatıldıktan ya da hesabı silindikten (ayrılış) 30 gün sonra; ispat kayıtları ayrılıştan 3 yıl sonra silinir.
-          3 yıllık süre Ticari İletişim ve Ticari Elektronik İletiler Hakkında Yönetmelik m. 13'ten gelir. Yayıncısı
-          belirlenemeyen ispat kayıtları kendiliğinden silinmez.
+          kapatıldıktan ya da hesabı silindikten (ayrılış) 30 gün sonra silinir; hesap silindiyse daha erken de
+          silinebilir. İspat kayıtları ayrılıştan 3 yıl sonra silinir. Yayıncısı belirlenemeyen eski izin ve ispat
+          kayıtları kendiliğinden silinmez.
         </li>
         <li>
           Kayıt formuyla gönderdiğiniz bilgilerin sunucudaki kaydı bu talep ile silinmez; yayıncının hesabı silinene
+          kadar kalır.
+        </li>
+        <li>
+          Yayıncının WhatsApp hattıyla yazıştıysanız mesajlarınız bu talep ile silinmez; yayıncının hesabı silinene
           kadar kalır.
         </li>
         <li>Silinen bilgiler, daha önce alınmış yedeklerde o yedek silinene kadar kalır.</li>
@@ -203,9 +223,9 @@ export default function DataDeletionTr() {
         </li>
         <li>
           Kayıt formunda SMS izni verdiyseniz SMS izin kayıtları (İYS) bu yolla silinmez. Güncel izin kaydı, yayıncının
-          SMS hesabı kapatıldıktan ya da hesabı silindikten (ayrılış) 30 gün sonra; ispat kayıtları (telefon, zaman, IP
-          adresi ve tarayıcı bilgisi) ayrılıştan 3 yıl sonra silinir. Yayıncısı belirlenemeyen ispat kayıtları
-          kendiliğinden silinmez.
+          SMS hesabı kapatıldıktan ya da hesabı silindikten (ayrılış) 30 gün sonra silinir; hesap silindiyse daha erken
+          de silinebilir. İspat kayıtları (telefon, zaman, IP adresi ve tarayıcı bilgisi) ayrılıştan 3 yıl sonra
+          silinir. Yayıncısı belirlenemeyen eski izin ve ispat kayıtları kendiliğinden silinmez.
         </li>
         <li>
           Havaleye bağlı dekont kayıtlarındaki bilgiler ve onaylı ödeme kayıtları bu yolla silinmez; gerekçesini size

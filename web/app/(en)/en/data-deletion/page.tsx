@@ -36,7 +36,10 @@ export default function DataDeletionEn() {
       <p>On the broadcaster&apos;s own Facebook Page live broadcast, {BRAND}:</p>
       <ul>
         <li>reads live <strong>comment text</strong> (to take orders),</li>
-        <li>receives the commenter&apos;s Facebook-provided <strong>name and page-scoped ID (PSID)</strong>,</li>
+        <li>
+          receives the commenter&apos;s Facebook-provided <strong>name and page-scoped ID (PSID)</strong> and the
+          address of their profile picture,
+        </li>
         <li>
           stores the <strong>Page access token</strong> granted via Facebook Login (encrypted, on the broadcaster&apos;s
           machine).
@@ -45,7 +48,8 @@ export default function DataDeletionEn() {
       <p>
         The live chat stream itself is transient and is deleted when the app is closed. However, the <strong>customer
         record and order/label</strong> derived from a comment are retained on the broadcaster&apos;s computer and in
-        the copy on the {BRAND} server, so the broadcaster can run their business.
+        the copy on the {BRAND} server, so the broadcaster can run their business. The address of the profile picture is
+        written to the customer record on the broadcaster&apos;s computer (Privacy Policy, Section 1.2).
       </p>
 
       <h2>2. If you are a broadcaster (OrderDeck user)</h2>
@@ -71,13 +75,17 @@ export default function DataDeletionEn() {
       <h2>3. When a broadcaster account is deleted</h2>
       <p>Deleted:</p>
       <ul>
-        <li>Your license, customer, order, payment, catalog, bank and registration form records on the server.</li>
+        <li>
+          Your license, customer, order, payment, catalog, bank, registration form and WhatsApp records on the server.
+        </li>
         <li>The desktop backups you uploaded to the server.</li>
         <li>
-          Your files in Cloudflare R2: product photos, the files of live-stream posts and receipts uploaded by your
-          customers.
+          Your files in Cloudflare R2: product photos, the files of live-stream posts, receipts uploaded by your
+          customers and, if you connected a WhatsApp line, the files in its chats.
         </li>
-        <li>Your account&apos;s session, email delivery and notification records, and your data controller details.</li>
+        <li>
+          Your account&apos;s session tokens, email delivery and notification records, and your data controller details.
+        </li>
         <li>The email address, name and password in your account record.</li>
       </ul>
       <p>
@@ -99,20 +107,29 @@ export default function DataDeletionEn() {
           approval.
         </li>
         <li>
-          Your customers&apos; SMS consent records (İYS) are not deleted immediately. The current consent record is
-          deleted 30 days later, and the proof records of consents and refusals (phone number, time, IP address and
-          browser information) 3 years later. The 3-year period comes from Article 13 of the Regulation on Commercial
-          Communication and Commercial Electronic Messages. Proof records whose broadcaster cannot be determined are not
-          deleted automatically.
+          Your customers&apos; SMS consent records (İYS): the current consent record is deleted 30 days after the most
+          recent change in your consent records. This can also be right after the account is deleted. The proof records
+          of consents and refusals (phone number, time, IP address and browser information) are deleted 3 years later.
+          Old consent and proof records whose broadcaster cannot be determined are not deleted automatically.
         </li>
         <li>
-          Your customers&apos; receipt submission records (the time and outcome of the submission) are not deleted; they
-          remain as an audit trail against fraud. In these records, the text read from the receipt is deleted 30 days
-          after submission, and the IP address and browser information after 90 days.
+          Your customers&apos; receipt submission records are not deleted; they remain as an audit trail against fraud.
+          What remains: the submission time and outcome, suspicion flags, the confidence level of the receipt reading,
+          and the link to the person&apos;s app account, to your license and to the payment. The text read from the
+          receipt is deleted 30 days after submission, and the IP address and browser information after 90 days.
         </li>
         <li>
-          The administrative record of the deletion is kept with your account&apos;s email address for 24 months, so
-          that the deletion can be traced. A destruction record that contains no personal data is also kept.
+          The record of requests about your licenses&apos; bank transactions (their type, dates, verification method and
+          outcome) remains as proof that the request was handled. Open requests are closed when the account is deleted.
+          The IBAN hash in a request is deleted when it is closed, and the shortened IBAN 30 days after closing. The
+          applicant&apos;s name is not kept in this record.
+        </li>
+        <li>
+          Your account&apos;s audit records are deleted 24 months after the date of the record. They cover sign-in,
+          session renewal and sign-out events, license and administrative actions, data exports, adding and deleting
+          employees, and the deletion of the account. They contain your email address and the name and email address of
+          the employees you added or deleted; the IP address is deleted after 90 days. A destruction record that
+          contains no personal data and shows that the deletion was carried out is also kept.
         </li>
         <li>
           Application data on your computers is not deleted when the account is deleted; it is on your computers, under
@@ -152,7 +169,11 @@ export default function DataDeletionEn() {
       <ul>
         <li>Your username and the product code, price, amount, date and bank reference remain as financial records.</li>
         <li>A one-way hash of your receipts remains, to prevent the same receipt from being uploaded again.</li>
-        <li>The time and outcome of your receipt submissions remain as an audit trail against fraud.</li>
+        <li>
+          Your receipt submission records remain as an audit trail against fraud. They contain the submission time and
+          outcome, suspicion flags, the confidence level of the receipt reading, and the link to your app account, to
+          the broadcaster&apos;s license and to the payment.
+        </li>
         <li>
           The amount, date, and the masked form and hash of the IBAN of transfers linked to you remain as the
           broadcaster&apos;s bank transaction record, and are deleted 180 days after the transaction date.
@@ -169,13 +190,17 @@ export default function DataDeletionEn() {
           SMS consent records (İYS) are not deleted. The request withdraws your SMS consent for each broadcaster you are
           linked to and records this with your phone number, the time, IP address and browser information. The current
           consent record is deleted 30 days after the broadcaster&apos;s SMS account is closed or its account is deleted
-          (departure), and the proof records 3 years after the departure. The 3-year period comes from Article 13 of the
-          Regulation on Commercial Communication and Commercial Electronic Messages. Proof records whose broadcaster
-          cannot be determined are not deleted automatically.
+          (departure); if the account was deleted, it may be deleted earlier. The proof records are deleted 3 years
+          after the departure. Old consent and proof records whose broadcaster cannot be determined are not deleted
+          automatically.
         </li>
         <li>
           The server record of the information you sent with a registration form is not deleted by this request; it
           remains until the broadcaster&apos;s account is deleted.
+        </li>
+        <li>
+          If you corresponded with the broadcaster&apos;s WhatsApp line, your messages are not deleted by this request;
+          they remain until the broadcaster&apos;s account is deleted.
         </li>
         <li>Deleted information remains in backups taken earlier until that backup is deleted.</li>
         <li>
@@ -211,8 +236,9 @@ export default function DataDeletionEn() {
         <li>
           If you gave SMS consent on a registration form, the SMS consent records (İYS) are not deleted this way. The
           current consent record is deleted 30 days after the broadcaster&apos;s SMS account is closed or its account is
-          deleted (departure), and the proof records (phone, time, IP address and browser information) 3 years after the
-          departure. Proof records whose broadcaster cannot be determined are not deleted automatically.
+          deleted (departure); if the account was deleted, it may be deleted earlier. The proof records (phone, time, IP
+          address and browser information) are deleted 3 years after the departure. Old consent and proof records whose
+          broadcaster cannot be determined are not deleted automatically.
         </li>
         <li>
           Information in receipt records linked to a transfer and approved payment records are not deleted this way; we

@@ -124,7 +124,12 @@ export default function TermsTr() {
       <h2>8. Hesap askıya alma ve fesih</h2>
       <ul>
         <li>Bu koşulları ihlal etmeniz durumunda hesabınız askıya alınabilir veya sonlandırılabilir.</li>
-        <li>Hesabınızı dilediğiniz an müşteri panelinden silebilirsiniz.</li>
+        <li>
+          Hesabınızın silinmesini kayıtlı e-posta adresinizden{' '}
+          <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> adresine yazarak isteyebilirsiniz.
+          Silmeyi {BRAND} yöneticisi yapar; neyin silinip neyin kaldığı{' '}
+          <a href="/veri-silme/">Veri Silme</a> sayfasında yazar.
+        </li>
         <li>Hesap silindiğinde lisans hakkınız sona erer; iadeler madde 2'deki politikaya göre değerlendirilir.</li>
       </ul>
 
