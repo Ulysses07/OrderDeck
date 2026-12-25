@@ -468,6 +468,51 @@ public sealed partial class PanelBankTransfersControllerTests
         Ids(await TransferSearchAsync(tenant.Client, tag, take: 500)).Should().HaveCount(4, "take 1-50'ye kırpılır");
     }
 
+    /// <summary>Eşit anlı havaleler (aynı <c>OccurredAt</c>) iki kaynaktan gelir (karar satırları ve banka ödemeleri, bellekte
+    /// birleşir) ve hareket Id'si azalan sırada döner (InMemory'de <see cref="Guid.CompareTo(Guid)"/>; SQL Server'ın sırası
+    /// <see cref="PanelBankTransfersRelationalTests"/>'te). 1'lik sayfalarla her sayfa sınırı eşit anlı iki havalenin arasına da
+    /// düşer: imlecin eşitlik kolu (an aynı, Id'si küçük) kayıp ve tekrar bırakmaz. İmleç son sonucun anı ve Id'si.</summary>
+    [Fact]
+    public async Task Arama_esit_anli_havalelerde_iki_kaynak_Id_sirasiyla_birlesir_sayfa_siniri_aralarina_duser()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        var now = DateTimeOffset.UtcNow;
+        var tieAt = now.AddHours(-2);
+        var tag = NewLetters(10);
+        Action<BankTransaction> text = t => t.Description = $"HAVALE {tag}";
+        var payer = await AddCustomerAsync(license, NewUsername());
+        var newer = await AddTransferAsync(license, PaymentMatchDecision.Unmatched, now.AddHours(-1), tx: text);
+        // İki kaynaktan ikişer eşit anlı havale: hangi sırada üretilseler de en az bir sayfa sınırı iki kaynağın arasına düşer.
+        var tied = new[]
+        {
+            await AddTransferAsync(license, PaymentMatchDecision.Awaiting, tieAt, tx: text),
+            await AddBankApprovedAsync(license, tieAt, payer, now.AddHours(-1.5), text),
+            await AddTransferAsync(license, PaymentMatchDecision.ClosedByReceipt, tieAt, tx: text, row: m =>
+            {
+                m.DecidedAt = now.AddHours(-1.5);
+                m.Status = PaymentMatchStatus.ConfirmedByHuman;
+            }),
+            await AddBankApprovedAsync(license, tieAt, payer, now.AddHours(-1.4), text),
+        };
+        var older = await AddTransferAsync(license, PaymentMatchDecision.Dismissed, now.AddHours(-3), tx: text,
+            row: m => m.DismissReason = BankDismissReason.Refund);
+        var expected = new[] { newer.Id }.Concat(tied.Select(t => t.Id).OrderDescending()).Append(older.Id).ToList();
+
+        var pages = new List<BankTransferSearchResult> { await TransferSearchAsync(tenant.Client, tag, take: 1) };
+        while (pages[^1].NextCursor is { } cursor && pages.Count <= expected.Count)
+            pages.Add(await TransferSearchAsync(tenant.Client, tag, cursor: cursor, take: 1));
+
+        pages.SelectMany(p => p.Items.Select(h => h.Transfer.Id)).Should().Equal(expected,
+            "eşit anlılar iki kaynaktan da hareket Id'si azalan; sayfa sınırında kayıp ve tekrar yok");
+        pages.Should().HaveCount(expected.Count).And.AllSatisfy(p => p.Items.Should().ContainSingle());
+        foreach (var page in pages.SkipLast(1))
+            page.NextCursor.Should().Be(TickCursor.Encode(page.Items[0].Transfer.OccurredAt, page.Items[0].Transfer.Id),
+                "imleç son sonucun anı ve Id'si");
+        pages[^1].NextCursor.Should().BeNull("son sayfa");
+    }
+
     /// <summary>Sorgu da sonuç da günlüğe yazılmaz (seçicinin ve yöneticinin aramasının kuralı): açıklamadaki ve müşteri adındaki
     /// işaretler ve uzun sorgunun kırpılan kısmı (<see cref="BankTransferReader.SearchQueryMaxLength"/>) uygulamanın hiçbir günlük
     /// satırında yok.</summary>
