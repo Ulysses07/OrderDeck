@@ -1,0 +1,68 @@
+@page "/ret/{code?}"
+@model SmsOptOutModel
+@{
+    Layout = null;
+    const string IysUrl = "https://www.iys.org.tr";
+}
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    @* Kod URL'de bir sır: arama motoruna ve başka sitelere gitmesin. *@
+    <meta name="robots" content="noindex">
+    <meta name="referrer" content="no-referrer">
+    <title>SMS izni</title>
+    @* Dış kaynak yok: ana alan adının CSP'si 'self' dışını kapatıyor. *@
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            margin: 0; background: #f4f4f5; color: #18181b;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            line-height: 1.5;
+        }
+        .wrap { max-width: 480px; margin: 0 auto; padding: 24px 16px 48px; }
+        .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 16px; padding: 22px; }
+        h1 { font-size: 20px; font-weight: 800; margin: 0 0 12px; }
+        p { margin: 0 0 14px; }
+        button {
+            width: 100%; padding: 14px; border: 0; border-radius: 12px;
+            background: #b91400; color: #fff; font-size: 16px; font-weight: 700; cursor: pointer;
+        }
+        .note { color: #6b7280; font-size: 13px; margin: 16px 0 0; }
+        a { color: #b91400; }
+    </style>
+</head>
+<body>
+<div class="wrap">
+    <div class="card">
+        <h1>SMS izni</h1>
+        @switch (Model.State)
+        {
+            case SmsOptOutModel.PageState.Ready:
+                <p>@Model.Sender kampanya SMS'lerini almak istemiyorsanız aşağıdaki düğmeye basın.</p>
+                <form method="post">
+                    <button type="submit">SMS almak istemiyorum</button>
+                </form>
+                break;
+            case SmsOptOutModel.PageState.OptedOut:
+                <p>Tamam. @Model.Sender size artık kampanya SMS'i göndermeyecek. İsteğiniz en geç 3 iş günü içinde İleti Yönetim Sistemi'ne (İYS) de işlenecek.</p>
+                break;
+            case SmsOptOutModel.PageState.OptedOutNoBrand:
+                <p>Tamam. İsteğiniz kaydedildi. SMS izninizi İleti Yönetim Sistemi'nden (<a href="@IysUrl" rel="noreferrer">iys.org.tr</a>) de geri çekmenizi öneririz.</p>
+                break;
+            case SmsOptOutModel.PageState.AlreadyOptedOut:
+                <p>Bu numara için SMS izni zaten geri çekilmiş.</p>
+                break;
+            default:
+                <p>Bu bağlantı geçerli değil. SMS izninizi İleti Yönetim Sistemi'nden (<a href="@IysUrl" rel="noreferrer">iys.org.tr</a>) geri çekebilirsiniz.</p>
+                break;
+        }
+        @if (Model.State != SmsOptOutModel.PageState.Invalid)
+        {
+            <p class="note">Bu sayfa yalnız SMS reddi içindir. @Model.Sender SMS'lerini OrderDeck altyapısıyla gönderir.</p>
+        }
+    </div>
+</div>
+</body>
+</html>

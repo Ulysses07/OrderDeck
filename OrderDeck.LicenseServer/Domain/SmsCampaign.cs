@@ -44,6 +44,15 @@ public sealed class SmsCampaign
     /// </summary>
     public Guid? ClientRequestId { get; set; }
 
+    /// <summary>
+    /// Kampanya açılırken doğrulanmış hesabın gönderici başlığından
+    /// (<see cref="NetgsmAccount.Header"/>) kopyalanır; ret sayfası kişiye bu
+    /// adı gösterir. Canlı hesap satırı okunmaz: başlık değişebilir, hesap
+    /// satırı ayrılıştan 30 gün sonra silinir, alıcı satırı ve kodu ise 3 yıl
+    /// yaşar. Null: bu sütundan önce açılmış kampanya.
+    /// </summary>
+    public string? SenderHeader { get; set; }
+
     public Guid CreatedByCustomerId { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }

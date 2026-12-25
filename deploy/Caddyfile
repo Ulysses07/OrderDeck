@@ -147,10 +147,17 @@ license.orderdeckapp.com {
         # Referer silinir (R9-OPS01): /password-reset sayfasından yüklenen
         # varlıkların isteği, token'lı URL'yi Referer'da taşır — path/query
         # atlansa da başlıktan sızardı.
+        #
+        # SMS ret bağlantısının kodu (/ret/{kod}) maskelenir. Telefon şemasız
+        # bağlantıya http:// ekliyor; o istek sitenin route'larına değil
+        # otomatik https yönlendirme sunucusuna düşer, oradaki log_skip'e hiç
+        # uğramaz ama bu günlüğe yazar (caddy:2-alpine'da denendi: maskesiz
+        # "uri":"/ret/<kod>", 308). Maskeyi SİLME; log_skip ikinci kat.
         format filter {
             wrap json
             fields {
                 request>headers>Referer delete
+                request>uri regexp "(?i)^/ret/[^?]*" "/ret/-"
             }
         }
     }
@@ -177,6 +184,13 @@ license.orderdeckapp.com {
         method GET
     }
     log_skip @webhook_verify
+    # /ret/{kod}                    → kampanya SMS'indeki ret bağlantısı. Kod
+    #                                 URL'de bir sır: bilen, o kişinin SMS
+    #                                 iznini kapatabilir. SMS ana domaini
+    #                                 kullanır, elle girilen adres buraya da
+    #                                 düşer. log_skip'i SİLME.
+    @sms_optout path /ret/*
+    log_skip @sms_optout
 
     # Razor yüzeyi. Sayfalar Bootstrap 5.3.3'ü artık sunucunun kendi kopyasından
     # (/lib/bootstrap, 'self') yükler; jsdelivr izni yalnız deploy arası için
@@ -267,11 +281,13 @@ orderdeckapp.com {
             roll_keep 10
             roll_keep_for 720h
         }
-        # Referer silme gerekçesi license.* bloğundaki notta (R9-OPS01).
+        # Referer silme ve /ret/ maskesinin gerekçesi license.* bloğundaki
+        # notta (R9-OPS01; ret kodu http:// ile yönlendirme sunucusuna düşer).
         format filter {
             wrap json
             fields {
                 request>headers>Referer delete
+                request>uri regexp "(?i)^/ret/[^?]*" "/ret/-"
             }
         }
     }
@@ -326,6 +342,16 @@ orderdeckapp.com {
     # Eski /r/{slug} linkleri (WPF <0.4.3 ya da önceden paylaşılmış) de proxy'lenir
     # ki ana domainde 404 vermesin (license-server legacy route ile handle eder).
     handle /r/* {
+        reverse_proxy license-server:8080
+    }
+    # ─── SMS ret bağlantısı ────────────────────────────────────────────────
+    # Kampanya SMS'inin sonundaki "Ret: orderdeckapp.com/ret/{kod}" satırı
+    # (SmsOptOutLinks). Sayfa license-server'daki Razor sayfası (SmsOptOut);
+    # bu blok yalnız adı geçen yolları iletiyor, yoksa istek statik siteye
+    # düşer. Kod URL'de bir sır: /facebook/callback gibi log_skip handle'ın
+    # içinde. Sayfa dış kaynak yüklemiyor, yukarıdaki CSP yeterli. SİLME.
+    handle /ret/* {
+        log_skip
         reverse_proxy license-server:8080
     }
     handle /musteri-kayit/* {

@@ -198,6 +198,42 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
         body.TotalCredits.Should().Be(4);             // 2 alıcı × 2 segment
     }
 
+    /// <summary>Spec §6.1: önizleme gönderimde eklenecek ret satırını da sayar
+    /// (test adresiyle satır sonuyla 29 karakter). Satırsız 140 karakter 1 SMS,
+    /// satırla 169 karakter 2 SMS.</summary>
+    [Fact]
+    public async Task Preview_segment_ret_satirini_sayar()
+    {
+        var (client, licenseId) = await SetupAsync(iysOnly: 2);
+
+        var resp = await client.PostAsJsonAsync(
+            $"/api/v1/licenses/{licenseId}/sms-campaigns/preview", new { messageBody = new string('a', 140) });
+
+        var body = await resp.Content.ReadFromJsonAsync<PreviewResponse>();
+        body!.SegmentsPerMessage.Should().Be(2);
+        body.TotalCredits.Should().Be(4);
+    }
+
+    [Fact]
+    public async Task Create_baslik_kopyalar_ve_segmenti_satirla_yazar()
+    {
+        var (client, licenseId) = await SetupAsync(iysOnly: 1);
+
+        var resp = await client.PostAsJsonAsync(
+            $"/api/v1/licenses/{licenseId}/sms-campaigns", new { messageBody = new string('a', 140) });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        var created = await resp.Content.ReadFromJsonAsync<CreateResponse>();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var campaign = await db.SmsCampaigns.AsNoTracking().SingleAsync(c => c.Id == created!.CampaignId);
+        campaign.SegmentsPerMessage.Should().Be(2);
+        campaign.SenderHeader.Should().Be("ORDERDECK",
+            "ret sayfası başlığı kampanyadan okur; hesap satırı ayrılıştan 30 gün sonra silinir");
+        (await db.SmsCampaignRecipients.Where(r => r.CampaignId == campaign.Id).ToListAsync())
+            .Should().OnlyContain(r => r.OptOutCode == null, "kodu yalnız gönderim işi üretir");
+    }
+
     [Fact]
     public async Task Create_writes_campaign_and_recipients_without_credit_service()
     {
@@ -301,7 +337,9 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
         }
 
         _factory.TenantSms.Sent.Should().HaveCount(4);
-        _factory.TenantSms.Sent.Should().OnlyContain(m => m.Text == "Indirim!");
+        // Her ticari SMS gövde + alıcıya özel ret satırıyla gider (m.9/4;
+        // spec 2026-12-25 §6.1). Satırın kendisi SmsOptOutSendTests'te.
+        _factory.TenantSms.Sent.Should().OnlyContain(m => m.Text.StartsWith("Indirim!\nRet: test.local/ret/"));
 
         var status = await client.GetFromJsonAsync<StatusResponse>(
             $"/api/v1/licenses/{licenseId}/sms-campaigns/{create.CampaignId}");

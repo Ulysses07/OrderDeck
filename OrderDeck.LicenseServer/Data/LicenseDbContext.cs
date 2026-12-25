@@ -1245,6 +1245,8 @@ public class LicenseDbContext : DbContext
              .OnDelete(DeleteBehavior.Cascade);
             b.Property(c => c.MessageBody).HasMaxLength(2000).IsRequired();
             b.Property(c => c.Status).HasMaxLength(16).IsRequired();
+            // NetgsmAccount.Header ile aynı sınır: değer oradan kopyalanıyor.
+            b.Property(c => c.SenderHeader).HasMaxLength(11);
             // F08: iki job aynı kampanyayı aynı anda üstlenemesin — claim
             // yazımı CAS olur, kaybeden DbUpdateConcurrencyException alır.
             b.Property(c => c.ClaimedAt).IsConcurrencyToken();
@@ -1273,6 +1275,17 @@ public class LicenseDbContext : DbContext
             // gider (hem para hem 6563).
             b.Property(r => r.ClaimedAt).IsConcurrencyToken();
             b.HasIndex(r => r.CampaignId);
+            // Ret bağlantısının kodu (spec 2026-12-25 §6.2). base62: büyük ve
+            // küçük harf FARKLI kodlardır. SQL Server'ın varsayılan
+            // karşılaştırması harf duyarsız — ikili karşılaştırma olmadan arama
+            // ve tekillik "abcdefgh" ile "ABCDEFGH"yi aynı sayar. Filtreli:
+            // kodu henüz atanmamış (null) satırlar birbirine çarpmaz.
+            b.Property(r => r.OptOutCode)
+             .HasMaxLength(Services.Sms.SmsOptOutLinks.CodeLength)
+             .UseCollation("Latin1_General_100_BIN2");
+            b.HasIndex(r => r.OptOutCode)
+             .IsUnique()
+             .HasFilter("[OptOutCode] IS NOT NULL");
         });
 
         mb.Entity<WhatsAppAccount>(b =>

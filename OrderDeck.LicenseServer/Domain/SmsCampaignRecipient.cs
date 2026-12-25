@@ -61,4 +61,19 @@ public sealed class SmsCampaignRecipient
     public string? ProviderJobId { get; set; }
 
     public DateTimeOffset? SentAt { get; set; }
+
+    /// <summary>
+    /// SMS'in sonundaki ret bağlantısının kodu (<c>…/ret/{kod}</c>, 8 karakter
+    /// base62; bkz. <see cref="Services.Sms.SmsOptOutLinks"/>). Bağlantıyı
+    /// açan kişinin bu alıcı satırı olduğunun TEK kanıtı: tahmin edilemez ve
+    /// tekil. Gönderim işi alıcıyı talep ederken atar, talep yazımıyla diske
+    /// iner — kodu diskte olmayan alıcıya ticari SMS gitmez. Null: henüz
+    /// talep edilmemiş satır.
+    /// </summary>
+    public string? OptOutCode { get; set; }
+
+    /// <summary>Kişinin bu bağlantıdan ilk ret verdiği an. Doluysa sayfa "zaten
+    /// geri çekilmiş" der ve ikinci olay yazılmaz; ispatın kendisi
+    /// <see cref="IysConsentEvent"/>'te (SourceTable=SmsCampaignRecipient).</summary>
+    public DateTimeOffset? OptedOutAt { get; set; }
 }

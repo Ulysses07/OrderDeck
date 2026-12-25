@@ -27,6 +27,10 @@ namespace OrderDeck.LicenseServer.Services.Sms;
 /// <see cref="Domain.SmsCampaignRecipient.ClaimedAt"/> jetonuyla CAS'tan
 /// geçer; iki işçi aynı alıcıya asla gönderemez. <c>sending</c>'de takılı
 /// kalan satır BİLİNÇLİ olarak kurtarılmaz — gerekçe o alanın doc'unda.
+///
+/// Ret bağlantısı (spec 2026-12-25): her mesajın sonuna alıcıya özel
+/// <c>Ret: {adres}/ret/{kod}</c> satırı eklenir; kod talep anında atanır ve
+/// gönderimden önce diskte olur (<see cref="Domain.SmsCampaignRecipient.OptOutCode"/>).
 /// </summary>
 public sealed class SmsCampaignSendJob
 {
@@ -40,17 +44,20 @@ public sealed class SmsCampaignSendJob
     private readonly LicenseDbContext _db;
     private readonly ITenantSmsSender _tenantSms;
     private readonly NetgsmAccountService _accounts;
+    private readonly SmsOptOutLinks _links;
     private readonly ILogger<SmsCampaignSendJob> _log;
 
     public SmsCampaignSendJob(
         LicenseDbContext db,
         ITenantSmsSender tenantSms,
         NetgsmAccountService accounts,
+        SmsOptOutLinks links,
         ILogger<SmsCampaignSendJob> log)
     {
         _db = db;
         _tenantSms = tenantSms;
         _accounts = accounts;
+        _links = links;
         _log = log;
     }
 
@@ -329,6 +336,15 @@ public sealed class SmsCampaignSendJob
             // sahibi olduğumuzu bilmemiz gerekir.
             recipient.Status = "sending";
             recipient.ClaimedAt = NextClaimedAt(recipient.ClaimedAt);
+            // Ret bağlantısının kodu talep yazımıyla AYNI kayıtta diske iner:
+            // kodu diskte olmayan alıcıya ticari SMS gitmez, yoksa kişinin
+            // dokunduğu bağlantı hiçbir satırı bulamaz (m.9/4: ret imkânı her
+            // iletide). Kodu üreten TEK yer burası. Var olan kod korunur:
+            // temiz retle pending'e dönmüş satır yeniden talep edilebilir.
+            // Tekil indekse çarpan (62⁸'de pratikte olmayan) kod talep
+            // yazımını düşürür; satır diskte pending kalır, kurtarma işi koşuyu
+            // yeni kodla yeniden dener — ayrı bir yeniden deneme döngüsü yok.
+            var optOutCode = recipient.OptOutCode ??= SmsOptOutLinks.NewCode();
 
             if (!await ClaimRecipientAsync(recipient, ct)) continue;
 
@@ -352,8 +368,10 @@ public sealed class SmsCampaignSendJob
 
             try
             {
+                // Giden metin = kampanya metni + alıcıya özel ret satırı
+                // (SmsOptOutLinks, tek kurucu; önizleme aynı yeri sayar).
                 var jobId = await _tenantSms.SendAsync(
-                    creds, recipient.Phone, campaign.MessageBody, ct);
+                    creds, recipient.Phone, _links.Compose(campaign.MessageBody, optOutCode), ct);
 
                 recipient.Status = "sent";
                 recipient.SentAt = DateTimeOffset.UtcNow;
