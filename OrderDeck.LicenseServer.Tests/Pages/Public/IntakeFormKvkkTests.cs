@@ -678,9 +678,9 @@ public sealed class IntakeFormKvkkTests : IClassFixture<ApiFactory>
     public async Task Metin_degisirse_surum_de_degismeli()
     {
         const string ExpectedVersion = "kvkk-2026-12-25";
-        const string ExpectedFormSha256 = "B71F2A57B7CDD575B1DD11AC4C148CF78248F6CEBB885336776178747FE32685";
-        const string ExpectedPolicyBoxSha256 = "45F7E4311997E18A15F22D5B61A9D74B62C3F641C7EB63752D82B76E66ED028B";
-        const string ExpectedPolicySourceSha256 = "84269AFDDAD4F9139D925C88479A175F9F85C1EA11DA810334647287C1929EEE";
+        const string ExpectedFormSha256 = "C6B8EDEF580C9B591B7730597E4560685D14A28C29155AD9BC544F81FB42AE9E";
+        const string ExpectedPolicyBoxSha256 = "24B337CEDA08D6DAB9015CEFB065CA72F93AD69531A42351D690BBA9B0ADECEA";
+        const string ExpectedPolicySourceSha256 = "878E8A7B4FA620AE7E1BE4C3231A2370722D1BE7FEDBCC1FF0C31684D8E4CD0E";
 
         var (slug, _) = await SeedConfigAsync();
         var html = await (await NewClient().GetAsync($"/musteri-kayit/{slug}")).Content.ReadAsStringAsync();

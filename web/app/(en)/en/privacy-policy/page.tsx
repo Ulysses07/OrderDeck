@@ -35,7 +35,8 @@ export default function PrivacyEn() {
         the <strong>orderdeckapp.com</strong> website collect, use, store and share personal data. Bank-transfer
         processing in the broadcaster panel and the customer app is described in Section 1.4; notifications sent to
         these apps, files uploaded to the server and where the server is located are described in Section 1.5. The copy
-        of the broadcaster&apos;s customer records on the server is described in Section 1.6.
+        of the broadcaster&apos;s customer records on the server is described in Section 1.6, and the messages of
+        broadcasters who connect a WhatsApp line in Section 1.7.
       </p>
       <p>
         <strong>Data controller:</strong> {LEGAL_NAME}, a limited liability company registered in Türkiye. Postal
@@ -55,7 +56,11 @@ export default function PrivacyEn() {
         <li>Email address (for sign-up and license management)</li>
         <li>License key, machine fingerprint</li>
         <li>Payment amount, license and update-pack status</li>
-        <li>IP address and login timestamp (for security logs, deleted within 90 days)</li>
+        <li>
+          Records of sign-ins, session renewals and sign-outs (time, email address and IP address; for security and
+          audit). The IP address is deleted after 90 days. The audit record is kept for 24 months and the session record
+          until the account is deleted (Section 5)
+        </li>
         <li>
           The broadcaster&apos;s data controller details shown on the registration form and in the customer app (name or
           trade name, postal address, email address for KVKK requests, KEP address if any) and their earlier versions
@@ -107,7 +112,12 @@ export default function PrivacyEn() {
         fill out this form:
       </p>
       <ul>
-        <li>Platform usernames (Instagram, YouTube, Facebook, TikTok — as declared by the buyer)</li>
+        <li>
+          Platform usernames (Instagram, YouTube, Facebook, TikTok — as declared by the buyer). If a YouTube username or
+          channel address is entered, our server looks the channel up on YouTube (Section 1.5). If the channel is found
+          and the buyer confirms it, the channel ID is also recorded. If a channel address was entered, the
+          channel&apos;s username is also taken from YouTube and recorded
+        </li>
         <li>
           If the buyer chooses the optional &quot;YouTube ile bağlan&quot; (&quot;Connect with YouTube&quot;, signing in
           with a Google account) or &quot;Facebook ile devam et&quot; (&quot;Continue with Facebook&quot;) button on the
@@ -374,15 +384,16 @@ export default function PrivacyEn() {
           Cloudflare R2 (Cloudflare, Inc., USA), cloud storage. The encrypted nightly backups of the server database,
           the encrypted backups uploaded to the server by the desktop application and uploaded files are stored here.
           The uploaded files are product photos, the photos and videos of live-stream posts, and receipts uploaded by
-          customers. Retention periods are given in Section 5. The backups and files are stored in Cloudflare&apos;s
-          Eastern Europe (EEUR) region. Cloudflare&apos;s data processing addendum provides that data may also be
-          processed outside Europe, including in the USA. The broadcaster panel opens product photos and live-stream
-          posts, and the customer app opens live-stream posts, directly from Cloudflare R2. The panel also uploads
-          product photos and the files of live-stream posts directly there. The server receives receipts from the
-          customer app and stores them; receipts are only stored and are not opened in any app. The desktop application
-          also downloads the cover photos of catalog products directly from Cloudflare R2 through a signed address. In
-          doing so, the user&apos;s IP address goes to Cloudflare; in the panel and the customer app, browser
-          information goes there too. The purpose is backing up data and storing files.
+          customers. If the broadcaster connects a WhatsApp line, the files in its chats are also stored here and are
+          opened in the panel directly from R2 (Section 1.7). Retention periods are given in Section 5. The backups and
+          files are stored in Cloudflare&apos;s Eastern Europe (EEUR) region. Cloudflare&apos;s data processing addendum
+          provides that data may also be processed outside Europe, including in the USA. The broadcaster panel opens
+          product photos and live-stream posts, and the customer app opens live-stream posts, directly from Cloudflare
+          R2. The panel also uploads product photos and the files of live-stream posts directly there. The server
+          receives receipts from the customer app and stores them; receipts are only stored and are not opened in any
+          app. The desktop application also downloads the cover photos of catalog products directly from Cloudflare R2
+          through a signed address. In doing so, the user&apos;s IP address goes to Cloudflare; in the panel and the
+          customer app, browser information goes there too. The purpose is backing up data and storing files.
         </li>
         <li>
           Firebase Cloud Messaging (Google LLC, USA), notifications in the broadcaster panel and the customer app: the
@@ -402,12 +413,13 @@ export default function PrivacyEn() {
           include companies located in the USA. The purpose is delivering the email.
         </li>
         <li>
-          YouTube Data API (YouTube LLC, USA): the YouTube username entered in the registration form is looked up with
-          YouTube by our server to verify the channel; the &quot;YouTube ile bağlan&quot;
+          YouTube Data API (YouTube LLC, USA): the YouTube username or channel address entered in the registration form
+          is looked up with YouTube by our server to find and verify the channel. If the channel is found and the buyer
+          confirms it, the channel ID is recorded (Section 1.3); the &quot;YouTube ile bağlan&quot;
           (&quot;Connect with YouTube&quot;) flow is described in Section 2.2. If the channel is found, the
           channel&apos;s profile picture is loaded into the buyer&apos;s browser directly from Google&apos;s server. In
           doing so, the buyer&apos;s IP address and browser information go to Google. The purpose is for the buyer to
-          see that they have selected the right channel.
+          see that they have selected the right channel and for the record to be linked to the right channel.
         </li>
         <li>
           Instagram and Facebook Graph API (Meta Platforms Ireland Limited, Ireland, and Meta Platforms, Inc., USA).
@@ -420,6 +432,13 @@ export default function PrivacyEn() {
           data is processed in Meta&apos;s data centers abroad, including in the USA. The purpose is connecting the
           account and verifying the buyer&apos;s name.
         </li>
+        <li>
+          WhatsApp Business Platform (Meta Platforms Ireland Limited, Ireland), only for broadcasters who connect a
+          WhatsApp line. Messages and files received on or sent from that line, and the other party&apos;s phone number,
+          pass through Meta (Section 1.7). The data is processed in Meta&apos;s data centers abroad, including in the
+          USA. The purpose is to let the broadcaster correspond over this line. Without a connected line, this transfer
+          does not take place.
+        </li>
       </ul>
 
       <h3>1.6. The broadcaster&apos;s customer records (copy on the server)</h3>
@@ -427,11 +446,12 @@ export default function PrivacyEn() {
         A copy of the customer records in the broadcaster&apos;s desktop application is also kept on the {BRAND} server.
         The purpose is to keep the records the same on all of the broadcaster&apos;s computers and in the broadcaster
         panel (synchronisation). The copy is also used to link a customer app account to the broadcaster&apos;s record
-        and for bank-transfer matching (Section 1.4). When the broadcaster connects their SMS (Netgsm) account, and when
-        they ask for it in the panel, the SMS consent status of the phone numbers in the copy is looked up in the
-        Message Management System (İYS) through Netgsm. Numbers that have consent in İYS are added to the SMS consent
-        records (Section 5). Records are created, for example, in these ways: a comment converted into an order, a
-        giveaway, blacklisting from the chat, the registration form or the customer app.
+        and for bank-transfer matching (Section 1.4). The SMS consent status of the phone numbers in the copy that have
+        no SMS consent record is looked up in the Message Management System (İYS) through Netgsm. This happens once when
+        the broadcaster&apos;s SMS (Netgsm) account is verified, and then automatically every day. Numbers that have
+        consent in İYS are added to the SMS consent records (Section 5); numbers without consent are not recorded and
+        are looked up again the next day. Records are created, for example, in these ways: a comment converted into an
+        order, a giveaway, blacklisting from the chat, the registration form or the customer app.
       </p>
       <p>The copy contains:</p>
       <ul>
@@ -458,6 +478,33 @@ export default function PrivacyEn() {
         into one. The personal data of the merged record is deleted. Its username remains so that data later arriving
         for the old record is routed to the right record; the broadcaster&apos;s note and blacklist status are not
         deleted either. The retention period is given in Section 5.
+      </p>
+
+      <h3>1.7. WhatsApp messages (for broadcasters who connect a line)</h3>
+      <p>
+        A broadcaster can connect their own WhatsApp Business line to {BRAND} from the panel or through
+        an {BRAND} administrator. None of the data flows in this section take place unless a line is connected. If a
+        line is connected, messages received on or sent from that line pass through Meta&apos;s WhatsApp Business
+        Platform and are stored on the {BRAND} server (Section 1.5). This includes messages the broadcaster sends from
+        the panel, from the desktop application, through automatic notifications or from the WhatsApp Business app on
+        their phone. Stored: the other party&apos;s phone number and WhatsApp profile name, the text, time and delivery
+        status of messages, the labels the broadcaster gives the chat, and the person&apos;s marketing message
+        preference. Photos, videos, audio and documents in chats are stored in Cloudflare R2. Receipt details (sender
+        name, amount, date and reference number) are read from incoming PDF documents; they do not become a payment
+        record automatically. A message from a person whose phone number is not visible is not stored; only a counter
+        with the user ID given by Meta is kept.
+      </p>
+      <p>
+        If the line is connected so that it is also used with the WhatsApp Business app on the phone, Meta may also send
+        past chats and contact names from the phone&apos;s address book. Past messages are stored, but their files are
+        not downloaded; a name from the address book is only added to an existing chat whose profile name is not known.
+        When the line is connected from the panel, the broadcaster&apos;s browser loads Meta&apos;s script and opens its
+        sign-in window; in doing so, the IP address and browser information go to Meta. The data controller for this
+        data is the broadcaster who owns the line; {BRAND} processes it on the broadcaster&apos;s behalf. The messages
+        are seen by the broadcaster and the employees to whom the broadcaster has given access to the WhatsApp section.
+        An {BRAND} administrator can also see the chats read-only for support. The data is kept until the
+        broadcaster&apos;s account is deleted and is deleted with the account (Section 5). Disconnecting the line and a
+        deletion request from the customer app do not delete these messages.
       </p>
 
       <h2>2. YouTube API usage</h2>
@@ -604,15 +651,15 @@ export default function PrivacyEn() {
           personal data of a merged record is deleted when it is merged
         </li>
         <li>
-          SMS consent records (registration form and customer app; İYS): the current consent record (phone number and
-          consent status) is kept while the broadcaster&apos;s SMS account remains open. When the broadcaster&apos;s SMS
-          account is closed or the broadcaster&apos;s account is deleted (departure), this record is deleted 30 days
-          later. The proof records of consents, refusals and İYS notifications (phone number, time, IP address, browser
-          information and İYS&apos;s response) are kept until the departure and deleted 3 years after it. This period
-          comes from Article 13 of the Regulation on Commercial Communication and Commercial Electronic Messages. Proof
-          records whose broadcaster cannot be determined are not deleted automatically. A deletion request from the
-          customer app does not delete these records; it withdraws the consent (refusal) for each linked broadcaster and
-          records this too, with the same information
+          SMS consent records (registration form, customer app and İYS lookup; Section 1.6): the current consent record
+          (phone number and consent status) is kept while the broadcaster&apos;s SMS account remains open. When the
+          broadcaster&apos;s SMS account is closed or the broadcaster&apos;s account is deleted (departure), this record
+          is deleted 30 days later; if the account was deleted, it may be deleted earlier. The proof records of
+          consents, refusals and İYS notifications (phone number, time, IP address, browser information and İYS&apos;s
+          response) are kept until the departure and deleted 3 years after it. Old consent and proof records whose
+          broadcaster cannot be determined are not deleted automatically. A deletion request from the customer app does
+          not delete these records; it withdraws the consent (refusal) for each linked broadcaster and records this too,
+          with the same information
         </li>
         <li>
           Order and payment records (the copy on the server): until the broadcaster&apos;s account is deleted. When a
@@ -709,8 +756,10 @@ export default function PrivacyEn() {
           payment recipient, IBANs, amount, date and bank reference): until the customer&apos;s deletion request is
           carried out or the broadcaster&apos;s account is deleted. The files are stored in Cloudflare R2. The full text
           read from the receipt is deleted 30 days after submission. In the record of the submission, the IP address and
-          browser information are deleted after 90 days; the record itself (the submission time and outcome) remains
-          even if the broadcaster&apos;s account is deleted
+          browser information are deleted after 90 days. The rest of the record remains even if the broadcaster&apos;s
+          account is deleted. It contains the submission time and outcome, suspicion flags, the confidence level of the
+          receipt reading, and its link to the person&apos;s app account, to the broadcaster&apos;s license and to the
+          payment
         </li>
         <li>
           Product photos (uploaded by the broadcaster in the panel; Cloudflare R2): until the broadcaster deletes the
@@ -726,12 +775,24 @@ export default function PrivacyEn() {
           is deleted. The files are deleted at the latest when the broadcaster&apos;s account is deleted
         </li>
         <li>
+          WhatsApp messages (only for broadcasters who connect a line; Section 1.7): until the broadcaster&apos;s
+          account is deleted. Disconnecting the line and a deletion request from the customer app do not delete these
+          messages. Files in chats are stored in Cloudflare R2 and are deleted with the account
+        </li>
+        <li>
           Deletion requests from the customer app: the phone number in the request is deleted 30 days after the request
           is processed. The record of the request (its dates and a summary of the deletion carried out) is kept as proof
           that the request was handled
         </li>
         <li>Server access logs: 30 days</li>
-        <li>Security logs: 90 days</li>
+        <li>
+          Security and audit records (sign-in, session renewal and sign-out events; data exports; license, employee and
+          administrative actions): 24 months from the date of the record. The records may contain the broadcaster&apos;s
+          email address and the name and email address of an employee who was added or deleted. Audit records remain
+          until the 24 months are over, even if the broadcaster&apos;s account is deleted. Session records (when a
+          session was opened, renewed and closed) are kept until the account is deleted. The IP address in these records
+          is deleted after 90 days
+        </li>
         <li>
           Live-stream chat messages: only while the application is open
           (except the text of comments converted into an order/label — that

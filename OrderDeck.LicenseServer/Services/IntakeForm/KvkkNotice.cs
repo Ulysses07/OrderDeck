@@ -62,8 +62,13 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// siparişler eklendi; 1.2 sohbetten kara listeye alınan izleyicileri,
 /// Bölüm 3 eklentinin sunucudan indirdiği ayarları, Bölüm 6 KVKK m. 11'deki
 /// hakları tek tek yazıyor; buton adları formdakiyle aynı; formdaki ispat
-/// cümlesi Ticari İletişim Yönetmeliği m. 13'e dayanıyor ve kaydın içeriğini
-/// sayıyor.
+/// cümlesi kaydın içeriğini sayıyor, süreleri kodun saydığı gibi ayrılıştan
+/// yazıyor ve Yönetmeliği dayanak göstermiyor; 1.1 ve Bölüm 5 güvenlik ve
+/// denetim kayıtlarının 24 ay kaldığını, IP adresinin 90 günde silindiğini;
+/// 1.3 elle yazılan YouTube kullanıcı adında bulunan kanal kimliğini; 1.6 İYS
+/// sorgusunun hesap doğrulanınca ve sonra her gün yapıldığını; yeni 1.7 ile
+/// 1.5 WhatsApp hattının verilerini (yalnız hat bağlanırsa); Bölüm 5 dekont
+/// gönderim kaydında kalan alanları ve WhatsApp mesajlarını yazıyor.
 /// Tarih yer tutucu: birleşme günü gerçek tarihe çekilir (yürürlük
 /// tarihleriyle birlikte) ve bu cümle silinir.</para>
 /// </summary>

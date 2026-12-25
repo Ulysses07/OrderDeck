@@ -29,7 +29,8 @@ export default function PrivacyTr() {
         ve <strong>orderdeckapp.com</strong> web sitesinin kişisel verileri nasıl topladığını, işlediğini, sakladığını
         ve paylaştığını açıklar. Banka havalesiyle ilgili olarak yayıncı panelinde ve müşteri uygulamasında yapılan
         işlemler Bölüm 1.4'te; bu uygulamalara giden bildirimler, sunucuya yüklenen dosyalar ve sunucunun bulunduğu yer
-        Bölüm 1.5'te anlatılır. Yayıncının müşteri kayıtlarının sunucudaki kopyası Bölüm 1.6'da anlatılır.
+        Bölüm 1.5'te anlatılır. Yayıncının müşteri kayıtlarının sunucudaki kopyası Bölüm 1.6'da, WhatsApp hattı bağlayan
+        yayıncılardaki mesajlar Bölüm 1.7'de anlatılır.
       </p>
       <p>
         <strong>Veri sorumlusu:</strong> {LEGAL_NAME}. Posta adresi: Gazi Mah. Yeşilırmak Cad. No:172/A
@@ -50,7 +51,10 @@ export default function PrivacyTr() {
         <li>E-posta adresi (kayıt ve lisans yönetimi için)</li>
         <li>Lisans anahtarı, makine kimliği (parmak izi)</li>
         <li>Ödeme tutarı, lisans ve güncelleme paketi durumu</li>
-        <li>IP adresi ve giriş zamanı (güvenlik kayıtları için, 90 gün içinde silinir)</li>
+        <li>
+          Giriş, oturum yenileme ve çıkış kayıtları (zaman, e-posta adresi ve IP adresi; güvenlik ve denetim için). IP
+          adresi 90 gün sonra silinir. Denetim kaydı 24 ay, oturum kaydı hesap silinene kadar saklanır (Bölüm 5)
+        </li>
         <li>
           Yayıncının, kayıt formunda ve müşteri uygulamasında gösterilen veri sorumlusu bilgileri (ad ya da unvan, posta
           adresi, KVKK başvuru e-postası, varsa KEP adresi) ve bunların önceki sürümleri
@@ -100,7 +104,12 @@ export default function PrivacyTr() {
         bilgiler:
       </p>
       <ul>
-        <li>Platform kullanıcı adları (Instagram, YouTube, Facebook, TikTok — alıcının bildirdiği)</li>
+        <li>
+          Platform kullanıcı adları (Instagram, YouTube, Facebook, TikTok — alıcının bildirdiği). YouTube için kullanıcı
+          adı ya da kanal adresi yazılırsa sunucumuz kanalı YouTube'da arar (Bölüm 1.5). Kanal bulunur ve alıcı
+          onaylarsa kanal kimliği de kayda girer; kanal adresi yazıldıysa kanalın kullanıcı adı da YouTube'dan alınıp
+          kayda girer
+        </li>
         <li>
           Alıcı formdaki opsiyonel &quot;YouTube ile bağlan&quot; (Google hesabıyla giriş) ya da
           &quot;Facebook ile devam et&quot; butonunu kullanırsa: kendi hesabının doğrulanmış kimliği. YouTube'da kanalın
@@ -346,14 +355,15 @@ export default function PrivacyTr() {
           Cloudflare R2 (Cloudflare, Inc., ABD), bulut depolama. Burada sunucu veritabanının şifrelenmiş gecelik
           yedekleri, masaüstü uygulamasının sunucuya yüklediği şifreli yedekler ve yüklenen dosyalar saklanır. Yüklenen
           dosyalar ürün fotoğrafları, yayın paylaşımlarının fotoğraf ve videoları ve müşterilerin yüklediği
-          dekontlardır. Saklama süreleri Bölüm 5'te yazar. Yedekler ve dosyalar Cloudflare'in Doğu Avrupa (EEUR)
-          bölgesinde saklanır. Cloudflare'in veri işleme eki, verilerin ABD dahil Avrupa dışında da işlenebileceğini
-          öngörür. Yayıncı paneli ürün fotoğraflarını ve yayın paylaşımlarını, müşteri uygulaması yayın paylaşımlarını
-          doğrudan Cloudflare R2'den açar. Panel ürün fotoğraflarını ve yayın paylaşımlarının dosyalarını da doğrudan
-          oraya yükler. Dekontları sunucu, müşteri uygulamasından alıp kaydeder; dekontlar yalnızca saklanır, hiçbir
-          uygulamada açılmaz. Masaüstü uygulaması da katalogdaki ürünlerin kapak fotoğraflarını imzalı bir adresle
-          doğrudan Cloudflare R2'den indirir. Bu sırada kullanıcının IP adresi Cloudflare'e gider; panelde ve müşteri
-          uygulamasında tarayıcı bilgisi de gider. Amaç verilerin yedeklenmesi ve dosyaların saklanmasıdır.
+          dekontlardır. Yayıncı WhatsApp hattı bağladıysa sohbetlerdeki dosyalar da burada saklanır ve panelde doğrudan
+          R2'den açılır (Bölüm 1.7). Saklama süreleri Bölüm 5'te yazar. Yedekler ve dosyalar Cloudflare'in Doğu Avrupa
+          (EEUR) bölgesinde saklanır. Cloudflare'in veri işleme eki, verilerin ABD dahil Avrupa dışında da
+          işlenebileceğini öngörür. Yayıncı paneli ürün fotoğraflarını ve yayın paylaşımlarını, müşteri uygulaması yayın
+          paylaşımlarını doğrudan Cloudflare R2'den açar. Panel ürün fotoğraflarını ve yayın paylaşımlarının dosyalarını
+          da doğrudan oraya yükler. Dekontları sunucu, müşteri uygulamasından alıp kaydeder; dekontlar yalnızca
+          saklanır, hiçbir uygulamada açılmaz. Masaüstü uygulaması da katalogdaki ürünlerin kapak fotoğraflarını imzalı
+          bir adresle doğrudan Cloudflare R2'den indirir. Bu sırada kullanıcının IP adresi Cloudflare'e gider; panelde
+          ve müşteri uygulamasında tarayıcı bilgisi de gider. Amaç verilerin yedeklenmesi ve dosyaların saklanmasıdır.
         </li>
         <li>
           Firebase Cloud Messaging (Google LLC, ABD), yayıncı paneli ve müşteri uygulaması bildirimleri: bildirimin
@@ -371,10 +381,12 @@ export default function PrivacyTr() {
           arasında ABD'de bulunan şirketler de vardır. Amaç e-postanın iletilmesidir.
         </li>
         <li>
-          YouTube Data API (YouTube LLC, ABD): kayıt formunda yazılan YouTube kullanıcı adı, kanalın doğrulanması için
-          sunucumuz tarafından YouTube'a sorulur; &quot;YouTube ile bağlan&quot; akışı Bölüm 2.2'de anlatılır. Kanal
-          bulunursa kanalın profil resmi alıcının tarayıcısına doğrudan Google'ın sunucusundan yüklenir. Bu sırada
-          alıcının IP adresi ve tarayıcı bilgisi Google'a gider. Amaç alıcının doğru kanalı seçtiğini görmesidir.
+          YouTube Data API (YouTube LLC, ABD): kayıt formunda yazılan YouTube kullanıcı adı ya da kanal adresi, kanalın
+          bulunması ve doğrulanması için sunucumuz tarafından YouTube'a sorulur. Kanal bulunur ve alıcı onaylarsa kanal
+          kimliği kayda girer (Bölüm 1.3); &quot;YouTube ile bağlan&quot; akışı Bölüm 2.2'de anlatılır. Kanal bulunursa
+          kanalın profil resmi alıcının tarayıcısına doğrudan Google'ın sunucusundan yüklenir. Bu sırada alıcının IP
+          adresi ve tarayıcı bilgisi Google'a gider. Amaç alıcının doğru kanalı seçtiğini görmesi ve kaydın doğru kanala
+          bağlanmasıdır.
         </li>
         <li>
           Instagram ve Facebook Graph API (Meta Platforms Ireland Limited, İrlanda, ve Meta Platforms, Inc., ABD).
@@ -385,6 +397,12 @@ export default function PrivacyTr() {
           kimliği ve görünen adı alınır; yalnızca ad kayda girer, erişim anahtarı hemen atılır. Veriler Meta'nın veri
           merkezlerinde, ABD dahil yurt dışında işlenir. Amaç hesabın bağlanması ve alıcının adının doğrulanmasıdır.
         </li>
+        <li>
+          WhatsApp Business Platform (Meta Platforms Ireland Limited, İrlanda), yalnızca WhatsApp hattı bağlayan
+          yayıncılarda. O hatta gelen ve o hattan giden mesajlar, dosyalar ve karşı tarafın telefon numarası Meta
+          üzerinden geçer (Bölüm 1.7). Veriler Meta'nın veri merkezlerinde, ABD dahil yurt dışında işlenir. Amaç
+          yayıncının bu hattan yazışabilmesidir. Hat bağlanmadıkça bu aktarım olmaz.
+        </li>
       </ul>
 
       <h3>1.6. Yayıncının müşteri kayıtları (sunucudaki kopya)</h3>
@@ -392,9 +410,10 @@ export default function PrivacyTr() {
         Yayıncının masaüstü uygulamasındaki müşteri kayıtlarının bir kopyası {BRAND} sunucusunda da tutulur. Amaç,
         kayıtların yayıncının bütün bilgisayarlarında ve yayıncı panelinde aynı olmasıdır (eşitleme). Kopya, müşteri
         uygulaması hesabının yayıncıdaki kayda bağlanmasında ve havale eşleştirmesinde (Bölüm 1.4) de kullanılır.
-        Yayıncı SMS (Netgsm) hesabını bağladığında ve panelden istediğinde, kopyadaki telefon numaralarının SMS izin
-        durumu Netgsm aracılığıyla İleti Yönetim Sistemi'nde (İYS) sorgulanır. İYS'de izni görünen numaralar SMS izin
-        kayıtlarına eklenir (Bölüm 5). Kayıtlar örneğin şu yollarla açılır: siparişe dönüşen bir yorum, çekiliş,
+        Yayıncının SMS (Netgsm) hesabı doğrulandığında bir kez ve sonra her gün kendiliğinden, kopyadaki telefon
+        numaralarından SMS izin kaydı olmayanların izin durumu Netgsm aracılığıyla İleti Yönetim Sistemi'nde (İYS)
+        sorgulanır. İYS'de izni görünen numaralar SMS izin kayıtlarına eklenir (Bölüm 5); izni görünmeyenler kaydedilmez
+        ve ertesi gün yeniden sorulur. Kayıtlar örneğin şu yollarla açılır: siparişe dönüşen bir yorum, çekiliş,
         sohbetten kara listeye alma, kayıt formu ya da müşteri uygulaması.
       </p>
       <p>Kopyada şunlar bulunur:</p>
@@ -417,6 +436,30 @@ export default function PrivacyTr() {
         Aynı kişi için birden çok kayıt oluşursa (örneğin iki bilgisayarda) kayıtlar tek kayıtta birleştirilir. Birleşen
         kaydın kişisel bilgileri silinir. Kullanıcı adı, eski kayda sonradan gelen bilgilerin doğru kayda
         yönlendirilmesi için kalır; yayıncının notu ve kara liste bilgisi de silinmez. Saklama süresi Bölüm 5'te yazar.
+      </p>
+
+      <h3>1.7. WhatsApp mesajları (hat bağlayan yayıncılarda)</h3>
+      <p>
+        Yayıncı kendi WhatsApp Business hattını panelden ya da {BRAND} yöneticisi aracılığıyla {BRAND}'e bağlayabilir;
+        hat bağlanmadıkça bu bölümdeki veri akışlarının hiçbiri olmaz. Hat bağlıysa o hatta gelen ve o hattan giden
+        mesajlar Meta'nın WhatsApp Business Platform'u üzerinden geçer ve {BRAND} sunucusunda saklanır (Bölüm 1.5).
+        Yayıncının panelden, masaüstü uygulamasından, otomatik bildirimlerle ya da telefonundaki WhatsApp Business
+        uygulamasından gönderdiği mesajlar da buna dahildir. Saklananlar: karşı tarafın telefon numarası ve WhatsApp
+        profil adı, mesajların metni, zamanı ve iletim durumu, yayıncının sohbete verdiği etiketler ve kişinin pazarlama
+        mesajı tercihi. Sohbetlerdeki fotoğraf, video, ses ve belgeler Cloudflare R2'de saklanır. Gelen PDF belgelerden
+        dekont bilgileri (gönderen adı, tutar, tarih ve referans numarası) okunur; bunlar kendiliğinden ödeme kaydına
+        dönüşmez. Telefon numarası görünmeyen bir kişiden gelen mesaj saklanmaz; yalnızca Meta'nın verdiği kullanıcı
+        kimliğiyle bir sayaç tutulur.
+      </p>
+      <p>
+        Hat, telefondaki WhatsApp Business uygulamasıyla birlikte kullanılacak biçimde bağlanırsa Meta geçmiş sohbetleri
+        ve rehberdeki kişi adlarını da gönderebilir. Geçmiş mesajlar saklanır ama dosyaları indirilmez; rehberden gelen
+        ad yalnızca profil adı bilinmeyen, var olan bir sohbete işlenir. Hat panelden bağlanırken yayıncının tarayıcısı
+        Meta'nın betiğini yükleyip giriş penceresini açar; bu sırada IP adresi ve tarayıcı bilgisi Meta'ya gider. Bu
+        verilerin veri sorumlusu hattın sahibi olan yayıncıdır; {BRAND} bunları yayıncı adına işler. Mesajları yayıncı
+        ve WhatsApp bölümüne erişim verdiği çalışanları görür; {BRAND} yöneticisi de destek için sohbetleri salt okunur
+        görebilir. Veriler yayıncının hesabı silinene kadar saklanır ve hesapla birlikte silinir (Bölüm 5). Hattın
+        bağlantısının kesilmesi ve müşteri uygulamasından gelen silme talebi bu mesajları silmez.
       </p>
 
       <h2>2. YouTube API kullanımı</h2>
@@ -556,13 +599,13 @@ export default function PrivacyTr() {
           iletilir. Birleştirilen kaydın kişisel bilgileri birleştirmede silinir
         </li>
         <li>
-          SMS izin kayıtları (kayıt formu ve müşteri uygulaması; İYS): güncel izin kaydı (telefon numarası ve izin
-          durumu) yayıncının SMS hesabı açık kaldıkça saklanır. Yayıncının SMS hesabı kapatılınca ya da yayıncının
-          hesabı silinince (ayrılış) bu kayıt 30 gün sonra silinir. İzin, ret ve İYS bildirimlerinin ispat kayıtları
-          (telefon numarası, zaman, IP adresi, tarayıcı bilgisi ve İYS'nin yanıtı) ayrılışa kadar saklanır ve ayrılıştan
-          3 yıl sonra silinir. Bu süre Ticari İletişim ve Ticari Elektronik İletiler Hakkında Yönetmelik m. 13'ten
-          gelir. Yayıncısı belirlenemeyen ispat kayıtları kendiliğinden silinmez. Müşteri uygulamasından gelen silme
-          talebi bu kayıtları silmez; bağlı her yayıncı için izni geri çeker (ret) ve bunu da aynı bilgilerle kaydeder
+          SMS izin kayıtları (kayıt formu, müşteri uygulaması ve İYS sorgusu; Bölüm 1.6): güncel izin kaydı (telefon
+          numarası ve izin durumu) yayıncının SMS hesabı açık kaldıkça saklanır. Yayıncının SMS hesabı kapatılınca ya da
+          yayıncının hesabı silinince (ayrılış) bu kayıt 30 gün sonra silinir; hesap silindiyse daha erken de
+          silinebilir. İzin, ret ve İYS bildirimlerinin ispat kayıtları (telefon numarası, zaman, IP adresi, tarayıcı
+          bilgisi ve İYS'nin yanıtı) ayrılışa kadar saklanır ve ayrılıştan 3 yıl sonra silinir. Yayıncısı belirlenemeyen
+          eski izin ve ispat kayıtları kendiliğinden silinmez. Müşteri uygulamasından gelen silme talebi bu kayıtları
+          silmez; bağlı her yayıncı için izni geri çeker (ret) ve bunu da aynı bilgilerle kaydeder
         </li>
         <li>
           Sipariş ve ödeme kayıtları (sunucudaki kopya): yayıncının hesabı silinene kadar. Müşteri uygulamasından gelen
@@ -647,8 +690,9 @@ export default function PrivacyTr() {
           Müşterilerin müşteri uygulamasından yüklediği dekontlar (PDF dosyası; ödeyenin ve ödeme alıcısının adı,
           IBAN'lar, tutar, tarih ve banka referansı içerebilir): müşterinin silme talebi uygulanana ya da yayıncının
           hesabı silinene kadar. Dosyalar Cloudflare R2'de saklanır. Dekonttan okunan metnin tamamı, gönderimden 30 gün
-          sonra silinir. Gönderimin kaydında IP adresi ve tarayıcı bilgisi 90 gün sonra silinir; kaydın kendisi
-          (gönderim zamanı ve sonucu) yayıncının hesabı silinse de kalır
+          sonra silinir. Gönderimin kaydında IP adresi ve tarayıcı bilgisi 90 gün sonra silinir. Kaydın geri kalanı
+          yayıncının hesabı silinse de kalır: gönderim zamanı ve sonucu, şüphe işaretleri, dekont okumasının güven
+          düzeyi ile kişinin uygulama hesabına, yayıncının lisansına ve ödemeye bağı
         </li>
         <li>
           Ürün fotoğrafları (yayıncının panelden yüklediği; Cloudflare R2): yayıncı fotoğrafı ya da ürünü silene kadar.
@@ -663,11 +707,22 @@ export default function PrivacyTr() {
           silinir
         </li>
         <li>
+          WhatsApp mesajları (yalnızca hat bağlayan yayıncılarda; Bölüm 1.7): yayıncının hesabı silinene kadar. Hattın
+          bağlantısının kesilmesi ve müşteri uygulamasından gelen silme talebi bu mesajları silmez. Sohbetlerdeki
+          dosyalar Cloudflare R2'de saklanır ve hesapla birlikte silinir
+        </li>
+        <li>
           Müşteri uygulamasından gelen silme talepleri: talepteki telefon numarası, talep işlendikten 30 gün sonra
           silinir. Talebin kaydı (tarihleri ve yapılan silmenin özeti), talebin karşılandığının belgesi olarak saklanır
         </li>
         <li>Sunucu erişim logları: 30 gün</li>
-        <li>Güvenlik kayıtları: 90 gün</li>
+        <li>
+          Güvenlik ve denetim kayıtları (giriş, oturum yenileme ve çıkış olayları; veri dışa aktarma; lisans, çalışan ve
+          yönetim işlemleri): kayıt tarihinden 24 ay. Kayıtlarda yayıncının e-posta adresi ile eklenen ya da silinen
+          çalışanın adı ve e-postası bulunabilir. Denetim kayıtları yayıncının hesabı silinse de 24 ay dolana kadar
+          kalır. Oturum kayıtları (oturumun açılma, yenilenme ve kapanma zamanı) hesap silinene kadar saklanır. Bu
+          kayıtlardaki IP adresi 90 gün sonra silinir
+        </li>
         <li>
           Canlı yayın chat mesajları: yalnızca uygulama açık kaldığı sürece
           (siparişe/etikete dönüştürülen yorumların metni hariç — o metin,
