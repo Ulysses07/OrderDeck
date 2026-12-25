@@ -41,7 +41,8 @@ internal static class SmsOptOutSeed
         var license = new License
         {
             Id = Guid.NewGuid(),
-            LicenseKey = $"LDK-OPTOUT-{Guid.NewGuid():N}",
+            // Sütun sınırı 40: önek + 32 hane sığmalı (InMemory sınırı uygulamaz).
+            LicenseKey = $"LDK-OO-{Guid.NewGuid():N}",
             CustomerId = customer.Id,
             SkuCode = "STD",
             ActivationSlots = 1,
@@ -58,7 +59,7 @@ internal static class SmsOptOutSeed
             {
                 Id = Guid.NewGuid(),
                 LicenseId = license.Id,
-                UserCode = $"user-{Guid.NewGuid():N}",
+                UserCode = $"user-{Guid.NewGuid():N}"[..32], // sütun sınırı 32
                 PasswordProtected = accounts.ProtectPassword($"pw-{Guid.NewGuid():N}"),
                 Header = header,
                 BrandCode = brandCode,
