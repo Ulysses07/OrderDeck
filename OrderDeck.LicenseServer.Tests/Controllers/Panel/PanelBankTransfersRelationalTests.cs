@@ -583,14 +583,16 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
             r.BanklessLicenseCount.Should().BeNull("bağlantısız ve Since'siz lisans");
             r.OwnLicenseCount.Should().Be(expectedCount);
 
+            // En yeniden (sahibin kararı 25.12): eşit anlı iki soru sağlayıcının Guid sırasında azalan, sayfa sınırı aralarında.
             r.Awaiting.Select(p => p.Items.Select(i => i.Id)).Should().BeEquivalentTo(
-                new[] { new[] { _proposed, _conflict }, new[] { _purged } }, o => o.WithStrictOrdering());
+                new[] { new[] { _purged, _conflict }, new[] { _proposed } }, o => o.WithStrictOrdering());
             r.Awaiting[0].NextCursor.Should().Be(TickCursor.Encode(TieAt, _conflict));
             r.Awaiting[1].NextCursor.Should().BeNull();
             var refA = new BankCustomerRef(_a.ToString("N"), _usernameA, "instagram");
             var refB = new BankCustomerRef(_b.ToString("N"), _usernameB, "tiktok");
+            var awaiting = r.Awaiting.SelectMany(p => p.Items).ToDictionary(i => i.Id);
 
-            var proposed = r.Awaiting[0].Items[0];
+            var proposed = awaiting[_proposed];
             proposed.Description.Should().Be(BankDescriptionMasker.Mask($"HAVALE {_usernameA} {_iban}")).And.NotContain(_iban);
             proposed.IbanMasked.Should().Be(BankHasher.MaskIban(_iban));
             proposed.Proposal.Should().Be(refA);
@@ -604,14 +606,14 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
             proposed.Requests.Receipts.Select(x => (x.PaymentId, x.Status, x.Customer)).Should().Equal(
                 (_othersApproved, "approved", refB), (_aPending, "pending", refA));
 
-            var conflict = r.Awaiting[0].Items[1];
+            var conflict = awaiting[_conflict];
             conflict.Proposal.Should().BeNull();
             conflict.Candidates.Should().Equal(refA, refB);
             conflict.Requests!.Rows.Should().BeEmpty();
             conflict.Requests.Receipts.Select(x => (x.PaymentId, x.Customer))
                 .Should().Equal((_unknownForConflict, (BankCustomerRef?)null));
 
-            var purged = r.Awaiting[1].Items[0];
+            var purged = awaiting[_purged];
             (purged.Description, purged.DescriptionPurged).Should().Be(((string?)null, true));
 
             var declined = r.Unmatched.Items.Should().ContainSingle().Subject;
@@ -633,7 +635,7 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
                 ("unmatched", BankDecisionActorKind.Owner, null), ("dismissed", BankDecisionActorKind.Owner, null),
                 ("dismissed", BankDecisionActorKind.Owner, null), ("approved", BankDecisionActorKind.Owner, null),
                 ("approved", BankDecisionActorKind.Owner, null), ("approved", BankDecisionActorKind.Staff, _operator));
-            r.Viewed[0].TxIds.Should().Equal(_proposed, _conflict);
+            r.Viewed[0].TxIds.Should().Equal(_purged, _conflict);
             r.Viewed[7].TxIds.Should().Equal(_h47);
 
             // S3b (Görev 15): panel lisansının banka ödemesi kolu, Onaylananlar'ın sayacı.

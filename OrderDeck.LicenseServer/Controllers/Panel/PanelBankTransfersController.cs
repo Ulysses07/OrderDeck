@@ -20,12 +20,12 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// Bearer-Customer jetonuyla çağırır. Okumayı <see cref="BankTransferReader"/>, müşteri aramasını <see cref="BankCustomerSearch"/>,
 /// kararları ve geri almayı <see cref="BankPaymentDecisionService"/> yapar.
 /// <list type="bullet">
-///   <item><c>GET ?state=awaiting|unmatched|approved|dismissed&amp;cursor=&amp;take=50</c> — <c>awaiting</c> ve <c>unmatched</c>
-///   en eskiden (<c>OccurredAt</c>), <c>dismissed</c> en yeniden, <c>approved</c> onay anı en yeniden (banka ödemesinde
-///   <c>ApprovedAt</c>, <c>ClosedByReceipt</c>'te <c>DecidedAt</c>; S3b Karar 18); eşitlikte hareket Id'si, <c>TickCursor</c> imleci
-///   (Karar 19; S3a'nın biçimi). <c>take</c> 1-50'ye kırpılır: §6 yalnız varsayılan 50'yi verir, sayfanın her
-///   satırı önerinin istekleri, izleri ve adayları için ayrı okumalar ister; daha büyük sayfa yalnız yanıtı uzatırdı. Geçersiz ya da
-///   eksik <c>state</c> 400 <c>invalid-state</c>.</item>
+///   <item><c>GET ?state=awaiting|unmatched|approved|dismissed&amp;cursor=&amp;take=50</c> — dört liste de en yeniden:
+///   <c>awaiting</c>, <c>unmatched</c> ve <c>dismissed</c> <c>OccurredAt</c>'e göre (sahibin kararı 25.12), <c>approved</c> onay
+///   anına göre (banka ödemesinde <c>ApprovedAt</c>, <c>ClosedByReceipt</c>'te <c>DecidedAt</c>; S3b Karar 18); eşitlikte hareket
+///   Id'si azalan, <c>TickCursor</c> imleci (Karar 19; S3a'nın biçimi). <c>take</c> 1-50'ye kırpılır: §6 yalnız varsayılan 50'yi
+///   verir, sayfanın her satırı önerinin istekleri, izleri ve adayları için ayrı okumalar ister; daha büyük sayfa yalnız yanıtı
+///   uzatırdı. Geçersiz ya da eksik <c>state</c> 400 <c>invalid-state</c>.</item>
 ///   <item><c>GET count</c> — sayaç (§6): her hâlde döner, okuma denetimi yazmaz.</item>
 ///   <item><c>POST customers {q}</c> — "Başka müşteri" seçicisi (§6): banka lisansının asıl, silinmemiş kayıtlarında kullanıcı
 ///   adı, ad soyad ve görünen ad araması, yöneticinin elle eşle kutusuyla aynı gövde; en çok <see cref="CustomerSearchMaxResults"/>

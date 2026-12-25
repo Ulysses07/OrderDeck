@@ -45,10 +45,12 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// satırı sol birleşimle: hareketi silinmişse yalnız ödeme alanları ve "banka hareketi silindi") ve <c>ClosedByReceipt</c> satırları.
 /// Onay anı banka ödemesinde <c>ApprovedAt</c>, <c>ClosedByReceipt</c>'te <c>DecidedAt</c> (dekont ya da elle bağın anı, Karar 5); son
 /// 30 günde, personelde son 48 saatte (§7; pencere <see cref="ApprovedWindowStart"/>, geri alma ucunun personel penceresiyle tek
-/// kural). Sıralar: <c>awaiting</c>/<c>unmatched</c> <c>OccurredAt</c> artan, <c>dismissed</c> <c>OccurredAt</c> azalan,
-/// <c>approved</c> onay anı azalan; eşitlikte hareket Id'si, imleç <see cref="TickCursor"/> (an, hareket Id'si; S3a'nın biçimi, açık
-/// panelin eski imleci aynı sırayı sürdürür; <c>UpdatedAt</c> saklama işiyle ilerler, sıra anahtarı olamaz). Onaylananlar'ın iki
-/// kaynağı ayrı sorgularda sayfa boyu + 1 okunur ve bellekte sağlayıcının Guid sırasıyla birleşir (<see cref="GuidOrder"/>:
+/// kural). Sıralar en yenidendir: üç soru listesi (<c>awaiting</c>, <c>unmatched</c>, <c>dismissed</c>) <c>OccurredAt</c> azalan
+/// (sahibin kararı 25.12: <c>awaiting</c> ve <c>unmatched</c> önceden artandı, en yeniyi görmek için listenin sonuna inmek
+/// gerekiyordu), <c>approved</c> onay anı azalan; eşitlikte hareket Id'si azalan, imleç <see cref="TickCursor"/> (an, hareket Id'si;
+/// S3a'nın biçimi; yön imlece yazılmaz: sıra değişikliğinden önce alınmış artan imleç bir kez yanlış sayfa getirir, istemciler
+/// satırı Id'yle tekilleştirir ve ilk sayfadan yeniden okur; <c>UpdatedAt</c> saklama işiyle ilerler, sıra anahtarı olamaz).
+/// Onaylananlar'ın iki kaynağı ayrı sorgularda sayfa boyu + 1 okunur ve bellekte sağlayıcının Guid sırasıyla birleşir (<see cref="GuidOrder"/>:
 /// ilişkiselde SQL Server'ın <c>uniqueidentifier</c> sırası, InMemory'de <see cref="Guid.CompareTo(Guid)"/>): kaynakların kendi sırası
 /// ve imleç süzgeci sağlayıcınınkidir, başka sırayla birleşen sayfa sınırında öğe kaybeder ya da yineler. <c>enabled</c> değilken
 /// Onaylananlar yalnız ödeme alanlarıyla döner: hareket metni, maskeli IBAN, öneri, nedenler, adaylar ve istekler yoktur (§2.7);
@@ -349,17 +351,12 @@ public sealed class BankTransferReader(
                      join t in db.BankTransactions.AsNoTracking() on m.BankTransactionId equals t.Id
                      where t.LicenseId == license
                      select new { Match = m, Tx = t };
-        var ordered = state == DismissedState
-            ? (hasCursor
-                    ? joined.Where(x => x.Tx.OccurredAt < at
-                                        || (x.Tx.OccurredAt == at && x.Match.BankTransactionId.CompareTo(after) < 0))
-                    : joined)
-                .OrderByDescending(x => x.Tx.OccurredAt).ThenByDescending(x => x.Match.BankTransactionId)
-            : (hasCursor
-                    ? joined.Where(x => x.Tx.OccurredAt > at
-                                        || (x.Tx.OccurredAt == at && x.Match.BankTransactionId.CompareTo(after) > 0))
-                    : joined)
-                .OrderBy(x => x.Tx.OccurredAt).ThenBy(x => x.Match.BankTransactionId);
+        // Üç soru listesi de en yeniden (sınıf özeti, "Liste"; sahibin kararı 25.12): sıralayan ve süzen aynı sorgudur.
+        var ordered = (hasCursor
+                ? joined.Where(x => x.Tx.OccurredAt < at
+                                    || (x.Tx.OccurredAt == at && x.Match.BankTransactionId.CompareTo(after) < 0))
+                : joined)
+            .OrderByDescending(x => x.Tx.OccurredAt).ThenByDescending(x => x.Match.BankTransactionId);
         return await ordered
             .Take(take)
             .Select(x => new PageRow(x.Match.BankTransactionId, x.Match.DecisionRevision, x.Match.Decision,

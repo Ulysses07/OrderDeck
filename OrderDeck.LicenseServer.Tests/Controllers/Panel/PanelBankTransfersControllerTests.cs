@@ -17,6 +17,7 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Pagination;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.Services.Bank;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
@@ -292,15 +293,20 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             Awaiting: 0, Unmatched: 0, LastBankDataAt: null, StuckCount: 0, ShippingPending: 0, FeedStale: false));
     }
 
-    /// <summary><c>awaiting</c> en eskiden (<c>OccurredAt</c> artan, eşitlikte hareket Id'si) <c>TickCursor</c> imleciyle
-    /// sayfalanır; başka hâlin ve başka kiracının satırı gelmez. Alanlar §6'nın listesidir: gönderen adı, IBAN ve vergi özeti ve
-    /// RawJson yanıtta yoktur (ne alan adı ne değer), açıklama maskeli, IBAN yalnız maske. Silinmiş müşteriyi gösteren önerinin
-    /// kullanıcı adı dönmez, Id'si ve platformu döner: silme projeksiyonda kullanıcı adını korur (tasarım §12; plan dışı kol,
-    /// koruma). Çözülemeyen imleç (biçimi bozuk ya da anı <c>DateTimeOffset</c> aralığı dışında, ör. <c>-1|…</c>) baştan başlar,
-    /// 500 değil. Geçersiz ya da eksik <c>state</c> 400 <c>invalid-state</c>.</summary>
-    [Fact]
-    public async Task Awaiting_en_eskiden_imlecle_sayfalanir_hash_RawJson_ad_donmez()
+    /// <summary>Soru listeleri (<c>awaiting</c>, <c>unmatched</c>, <c>dismissed</c>) en yeniden (<c>OccurredAt</c> azalan, eşitlikte
+    /// hareket Id'si azalan; sahibin kararı 25.12) <c>TickCursor</c> imleciyle sayfalanır: sayfa sınırı eşit anlı iki havalenin
+    /// arasına düşer, kayıp ve tekrar yok. Başka hâlin ve başka kiracının satırı, en yenilerin arasına düşse de gelmez. Alanlar §6'nın
+    /// listesidir: gönderen adı, IBAN ve vergi özeti ve RawJson yanıtta yoktur (ne alan adı ne değer), açıklama maskeli, IBAN yalnız
+    /// maske. Silinmiş müşteriyi gösteren önerinin kullanıcı adı dönmez, Id'si ve platformu döner: silme projeksiyonda kullanıcı adını
+    /// korur (tasarım §12; plan dışı kol, koruma). Çözülemeyen imleç (biçimi bozuk ya da anı <c>DateTimeOffset</c> aralığı dışında, ör.
+    /// <c>-1|…</c>) baştan başlar, 500 değil. Geçersiz ya da eksik <c>state</c> 400 <c>invalid-state</c>.</summary>
+    [Theory]
+    [InlineData("awaiting")]
+    [InlineData("unmatched")]
+    [InlineData("dismissed")]
+    public async Task Soru_listeleri_en_yeniden_imlecle_sayfalanir_hash_RawJson_ad_donmez(string state)
     {
+        var decision = Enum.Parse<PaymentMatchDecision>(state, ignoreCase: true);
         var tenant = await TenantAsync();
         var license = await AddLicenseAsync(tenant.CustomerId);
         (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
@@ -322,7 +328,7 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             (projection.PurgedAt, projection.Username).Should().Be(((DateTimeOffset?)now, purgedUsername),
                 "ön koşul: silme kullanıcı adını korur");
         });
-        var oldest = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-5), tx: t =>
+        var newest = await AddTransferAsync(license, decision, now.AddHours(-1), tx: t =>
         {
             t.Description = description;
             t.CounterpartyIbanMasked = BankHasher.MaskIban(iban);
@@ -339,31 +345,33 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         var tieAt = now.AddHours(-3);
         var tied = new[]
         {
-            await AddTransferAsync(license, PaymentMatchDecision.Awaiting, tieAt),
-            await AddTransferAsync(license, PaymentMatchDecision.Awaiting, tieAt),
-        }.OrderBy(t => t.Id).ToList();
-        var newest = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-1));
-        await AddTransferAsync(license, PaymentMatchDecision.Unmatched, now.AddHours(-4));
-        await AddTransferAsync(license, PaymentMatchDecision.Dismissed, now.AddHours(-4));
+            await AddTransferAsync(license, decision, tieAt),
+            await AddTransferAsync(license, decision, tieAt),
+        }.OrderByDescending(t => t.Id).ToList();
+        var oldest = await AddTransferAsync(license, decision, now.AddHours(-5));
+        // Başka hâlin ve başka kiracının satırları en yenilerin arasında: süzgeç tutmasaydı ilk sayfaya girerlerdi.
+        foreach (var other in new[] { PaymentMatchDecision.Awaiting, PaymentMatchDecision.Unmatched, PaymentMatchDecision.Dismissed }
+                     .Where(d => d != decision))
+            await AddTransferAsync(license, other, now.AddMinutes(-30));
         var stranger = await AddLicenseAsync((await TenantAsync()).CustomerId);
-        await AddTransferAsync(stranger, PaymentMatchDecision.Awaiting, now.AddHours(-6));
+        await AddTransferAsync(stranger, decision, now.AddMinutes(-20));
 
-        var firstResponse = await SendAsync(tenant.Client, $"{Route}?state=awaiting&take=2");
+        var firstResponse = await SendAsync(tenant.Client, $"{Route}?state={state}&take=2");
         var body = await firstResponse.Content.ReadAsStringAsync();
         firstResponse.StatusCode.Should().Be(HttpStatusCode.OK, body);
         var first = JsonSerializer.Deserialize<BankTransferPage>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
-        first.Items.Select(i => i.Id).Should().Equal(oldest.Id, tied[0].Id);
-        first.NextCursor.Should().NotBeNull("sonraki sayfa var");
-        var second = await ListAsync(tenant.Client, "awaiting", cursor: first.NextCursor, take: 2);
-        second.Items.Select(i => i.Id).Should().Equal(tied[1].Id, newest.Id);
+        first.Items.Select(i => i.Id).Should().Equal(newest.Id, tied[0].Id);
+        first.NextCursor.Should().Be(TickCursor.Encode(tieAt, tied[0].Id), "imleç sayfanın son satırının anı ve Id'si");
+        var second = await ListAsync(tenant.Client, state, cursor: first.NextCursor, take: 2);
+        second.Items.Select(i => i.Id).Should().Equal(tied[1].Id, oldest.Id);
         second.NextCursor.Should().BeNull("son sayfa");
         foreach (var unreadable in new[] { $"-1|{Guid.NewGuid():N}", $"{long.MaxValue}|{Guid.NewGuid():N}", "bogus" })
-            (await ListAsync(tenant.Client, "awaiting", cursor: unreadable, take: 2)).Items.Select(i => i.Id)
-                .Should().Equal(new[] { oldest.Id, tied[0].Id }, "çözülemeyen imleç ({0}) baştan başlar", unreadable);
+            (await ListAsync(tenant.Client, state, cursor: unreadable, take: 2)).Items.Select(i => i.Id)
+                .Should().Equal(new[] { newest.Id, tied[0].Id }, "çözülemeyen imleç ({0}) baştan başlar", unreadable);
 
         var item = first.Items[0];
         (item.Decision, item.DecisionRevision, item.Amount, item.OccurredAt)
-            .Should().Be(("awaiting", (int?)1, oldest.Amount, oldest.OccurredAt));
+            .Should().Be((state, (int?)1, newest.Amount, newest.OccurredAt));
         item.Description.Should().Be(BankDescriptionMasker.Mask(description)).And.NotContain(iban, "açıklama maskeli döner");
         item.IbanMasked.Should().Be(BankHasher.MaskIban(iban));
         item.DescriptionPurged.Should().BeFalse();
@@ -497,15 +505,15 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         }
 
         var items = (await ListAsync(tenant.Client, "awaiting")).Items;
-        items.Select(i => i.Id).Should().Equal(planned.Id, linked.Id);
+        items.Select(i => i.Id).Should().Equal(linked.Id, planned.Id);
         var otherRef = new BankCustomerRef(other.ToString("N"), otherUsername, Platform);
         var namedRef = new BankCustomerRef(named.ToString("N"), namedUsername, Platform);
-        items[0].Requests!.Receipts.Should().Equal(
+        items[1].Requests!.Receipts.Should().Equal(
             new BankReceiptDto(othersReceipt.Id, "approved", 480m, othersReceipt.PaidAt, otherRef),
             new BankReceiptDto(namedPending.Id, "pending", 480m, namedPending.PaidAt, namedRef));
-        items[0].AskReasons.Should().Contain(
+        items[1].AskReasons.Should().Contain(
             new BankAskReasonDto("receiptothercustomer", $"{otherUsername} adlı müşterinin dekontuyla aynı tutar"));
-        items[1].Requests!.Receipts.Should().Equal(
+        items[0].Requests!.Receipts.Should().Equal(
             new BankReceiptDto(unlinkedReceipt.Id, "approved", 470m, unlinkedReceipt.PaidAt, otherRef));
 
         // Dekontun kişisinin aynı tutarlı havalesi gelir: gap'in tek adayı o, bağ doğrulanmış (öneri dekontun kişisi), dekont ona
@@ -516,8 +524,8 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         Details(await LastEvaluationAsync(planned.Id)).GetProperty("receiptPaymentId").GetGuid()
             .Should().Be(othersReceipt.Id, "ön koşul: ilk sorunun son olayı dekontu hâlâ gösterir");
         var afterClaim = (await ListAsync(tenant.Client, "awaiting")).Items;
-        afterClaim.Select(i => i.Id).Should().Equal(planned.Id, linked.Id);
-        afterClaim[0].Requests!.Receipts.Should().Equal(
+        afterClaim.Select(i => i.Id).Should().Equal(linked.Id, planned.Id);
+        afterClaim[1].Requests!.Receipts.Should().Equal(
             new BankReceiptDto(namedPending.Id, "pending", 480m, namedPending.PaidAt, namedRef));
     }
 
@@ -593,8 +601,8 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
         var staff = await OperatorClientAsync(tenant.Client, OperatorRoles.Staff);
         var now = DateTimeOffset.UtcNow;
-        var first = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-2));
-        var second = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-1));
+        var older = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-2));
+        var newer = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-1));
 
         (await CountAsync(tenant.Client)).Awaiting.Should().Be(2);
         (await CountAsync(staff.Client)).Awaiting.Should().Be(2);
@@ -624,9 +632,10 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             ExpectationId = (Guid?)null,
             PaymentId = (Guid?)null,
         }));
-        TxIdsOf(events[0]).Should().Equal(first.Id, second.Id);
-        TxIdsOf(events[1]).Should().Equal(first.Id);
-        TxIdsOf(events[2]).Should().Equal(first.Id, second.Id);
+        // Liste en yeniden: personelin tek satırlık sayfası en yeni havaledir.
+        TxIdsOf(events[0]).Should().Equal(newer.Id, older.Id);
+        TxIdsOf(events[1]).Should().Equal(newer.Id);
+        TxIdsOf(events[2]).Should().Equal(newer.Id, older.Id);
     }
 
     /// <summary>Onaylananlar (S3a'da yalnız <c>ClosedByReceipt</c>, Karar 19): <c>DecidedAt</c> azalan, imleçli; personel son 48 saati,
@@ -1779,13 +1788,13 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         });
 
         var items = (await ListAsync(tenant.Client, "unmatched")).Items;
-        items.Select(i => i.Id).Should().Equal(manualRow.Id, purgedRow.Id, scrubbedRow.Id, undecidedRow.Id);
+        items.Select(i => i.Id).Should().Equal(undecidedRow.Id, scrubbedRow.Id, purgedRow.Id, manualRow.Id);
         var proposalRef = new BankCustomerRef(proposed.ToString("N"), proposedUsername, Platform);
         items.Select(i => (i.Proposal, i.ManualCustomer)).Should().Equal(
-            ((BankCustomerRef?)proposalRef, (BankCustomerRef?)new BankCustomerRef(manual.ToString("N"), manualUsername, "tiktok")),
-            (proposalRef, new BankCustomerRef(purgedManual.ToString("N"), null, "youtube")),
+            ((BankCustomerRef?)proposalRef, (BankCustomerRef?)null),
             (proposalRef, null),
-            (proposalRef, null));
+            (proposalRef, new BankCustomerRef(purgedManual.ToString("N"), null, "youtube")),
+            (proposalRef, new BankCustomerRef(manual.ToString("N"), manualUsername, "tiktok")));
         items[0].Layer.Should().Be("usernameindescription", "öneri ve katmanı yerinde kalır");
         (await ListAsync(tenant.Client, "dismissed")).Items.Should().ContainSingle()
             .Which.ManualCustomer.Should().BeNull("kapatılanlarda alan boş");
@@ -1852,8 +1861,9 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         var body = await response.Content.ReadAsStringAsync();
         response.StatusCode.Should().Be(HttpStatusCode.OK, body);
         var items = JsonSerializer.Deserialize<BankTransferPage>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!.Items;
-        items.Select(i => i.Id).Should().Equal(transfers);
-        items.Select(i => i.Proposal).Should().Equal(expected,
+        // Liste en yeniden: havaleler eklenişlerinin tersi sırada.
+        items.Select(i => i.Id).Should().Equal(Enumerable.Reverse(transfers));
+        items.Select(i => i.Proposal).Should().Equal(Enumerable.Reverse(expected),
             "kanal kimliğinde görünen ad, boşsa ad soyad, o da yoksa son dört karakterli etiket; öbürleri aynen; silinmişte boş");
         foreach (var channelId in cases.Where(c => c.Platform == YouTube && c.Username != handleUsername).Select(c => c.Username)
                      .Append(purgedChannelId))
