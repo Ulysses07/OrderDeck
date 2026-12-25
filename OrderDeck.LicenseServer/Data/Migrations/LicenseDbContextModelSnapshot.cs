@@ -1791,6 +1791,11 @@ namespace OrderDeck.LicenseServer.Data.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("LicenseId", "SourceId")
+                        .IsUnique()
+                        .HasDatabaseName("IX_IysConsentEvents_DesktopSmsRevocation")
+                        .HasFilter("[SourceTable] = N'DesktopSmsRevocation'");
+
                     b.HasIndex("Recipient", "OccurredAt");
 
                     b.HasIndex("LicenseId", "Recipient", "OccurredAt");

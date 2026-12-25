@@ -32,6 +32,24 @@ public static class IysConsentGate
 }
 
 /// <summary>
+/// <see cref="IysConsentCollector.RecordAsync"/>'in sonucu. Olay her üç durumda da yazılır;
+/// fark, markanın durum satırına uygulanıp uygulanmadığıdır.
+/// </summary>
+public enum IysRecordOutcome
+{
+    /// <summary>Olay markanın durum satırına uygulandı. Sıra damgası daha yeni bir olayın
+    /// gerisinde kalan olayı yine atlamış olabilir (kural 1) — bu da "uygulandı" sayılır.</summary>
+    Applied,
+
+    /// <summary>Numara E.164'e çevrilemedi: satır yok, olay <c>invalid-phone</c>.</summary>
+    InvalidPhone,
+
+    /// <summary>Lisansın doğrulanmış markası yok: satır yok, olay <c>no-brand</c>. Hesap
+    /// doğrulanınca <see cref="IysConsentCollector.StageReplayNoBrandEventsAsync"/> oynatır.</summary>
+    NoBrand,
+}
+
+/// <summary>
 /// Kaynak tablolardaki onay/ret olaylarını <see cref="IysConsent"/> durumuna ve
 /// <see cref="IysConsentEvent"/> geçmişine çevirir.
 ///
@@ -71,7 +89,7 @@ public sealed class IysConsentCollector
 
     /// <param name="licenseId">Onayın ait olduğu yayıncı. Marka BUNDAN çözülür;
     /// çözülemezse satır açılmaz (spec §5.1).</param>
-    public async Task RecordAsync(
+    public async Task<IysRecordOutcome> RecordAsync(
         Guid licenseId, string? rawPhone, bool consented, DateTimeOffset occurredAt,
         string sourceTable, Guid sourceId,
         string? ip, string? userAgent, CancellationToken ct = default)
@@ -111,7 +129,7 @@ public sealed class IysConsentCollector
             _log.LogWarning(
                 "İYS: normalize edilemeyen numara, kayıt açılmadı ({Phone}, kaynak={Source})",
                 PiiMasker.MaskPhone(rawPhone ?? ""), sourceTable);
-            return;
+            return IysRecordOutcome.InvalidPhone;
         }
 
         // Marka artık global ayardan değil yayıncının hesabından geliyor.
@@ -144,7 +162,7 @@ public sealed class IysConsentCollector
             _log.LogWarning(
                 "İYS: lisans {LicenseId} için doğrulanmış marka yok, kayıt açılmadı (kaynak={Source})",
                 licenseId, sourceTable);
-            return;
+            return IysRecordOutcome.NoBrand;
         }
 
         var row = await ApplyToRowAsync(brandCode, phone, status, occurredAt, ct);
@@ -152,6 +170,7 @@ public sealed class IysConsentCollector
         // Olay hangi satıra ait — denetimde ONAY/RET karışmasın diye.
         // Tekrar oynatma bunu YAPMAZ: olay tablosu ekle-only.
         ev.IysConsentId = row.Id;
+        return IysRecordOutcome.Applied;
     }
 
     /// <summary>

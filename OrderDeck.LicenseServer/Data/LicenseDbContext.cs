@@ -971,6 +971,15 @@ public class LicenseDbContext : DbContext
             // Not: alıcısız kiracı taraması (WHERE LicenseId=@l ORDER BY OccurredAt)
             // kolon sırası yüzünden yine sort yer — o sorgu gerekirse ayrı index ister.
             b.HasIndex(e => new { e.LicenseId, e.Recipient, e.OccurredAt });
+
+            // Masaüstünden bildirilen SMS reddinin tekrar anahtarı: aynı istek kimliğiyle ikinci olay
+            // yazılamaz (LicensesSmsRevocationsController). Ön denetim sıralı tekrarı yakalar; ilk istek
+            // sürerken gelen tekrarı yalnız bu indeks yakalar. Filtre ŞART: uygulama profili ve form
+            // olayları aynı SourceId'yi (shopper / gönderim kimliği) her kayıtta yeniden taşır.
+            b.HasIndex(e => new { e.LicenseId, e.SourceId })
+                .HasDatabaseName("IX_IysConsentEvents_DesktopSmsRevocation")
+                .HasFilter($"[SourceTable] = N'{IysConsentEvent.DesktopRevocationSource}'")
+                .IsUnique();
         });
 
         mb.Entity<ShopperBroadcasterLink>(b =>
