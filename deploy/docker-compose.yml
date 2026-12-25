@@ -257,6 +257,34 @@ services:
       # reddedilir, açılmamış lisans etkilenmez. `:?` DEĞİL `:-`: eksik satır
       # `config -q` kapısını düşürüp deploy'u kilitlemesin.
       OrderReturns__MinClientVersion: "${OrderReturns__MinClientVersion:-}"
+      # Yanlış yazılmış adı düzelt (spec 2026-12-22 §17): kapatma anahtarı.
+      # Kapalıyken panelin aday arama, önizleme ve uygulama uçları 404 döner,
+      # kartta düzeltme girişi çıkmaz. Takma ad bakışı (form, senkron itişi,
+      # Shopper), kartın "eski yazım" satırı, Kaldır ve kimlik kuralı
+      # anahtardan bağımsızdır; yapılmış düzeltmeler kalır. Varsayılan "false"
+      # ZORUNLU, boş string DEĞİL: bool binder'ı boşu çeviremez (IntakeLogin
+      # dersi). `:-` boş .env satırını da "false" yapar.
+      # ÖN KOŞUL: anahtar genel bir anahtardır; BÜTÜN lisansların bütün
+      # masaüstleri 055'i taşıyan masaüstü sürümünde (ilk sürüm 0.9.16) olmadan
+      # true yapma. Eski sürümdeki bilgisayar, hedefi yerelde olmayan
+      # yönlendirmeyi kaybeder: yanlış yazılmış satır (T) orada öksüz kalır,
+      # gerçek hesabın (R) KVKK silmesi ona ulaşmaz, aynı yazımlı başka bir
+      # kayıt inerse T ona karışabilir. Açmadan önce her lisansta:
+      # (1) Admin → Müşteriler → müşteri → lisansın "Detay"ı → Aktivasyonlar
+      # bölümünde "Tümünü gör + yönet" (Sürüm ve Durum sütunları o sayfada):
+      # Durum'u Aktif olan her cihazın Sürüm'ü 0.9.16 ya da üstü (sürüm her
+      # lisans doğrulamasında güncellenir).
+      # (2) `sales-sync off-broadcast status --license <id>` son 14 günde
+      # görülmüş ve bilgisayarı iptal edilmemiş kopyaları sürümleriyle
+      # listeler, iptal edilenleri yalnız sayar; listede 0.9.16'dan eski kopya
+      # yok (satırlardaki "güncel"/"ESKİ" hükmü, "eski, boş ya da bozuk sürümlü"
+      # sayısı ve "Açılış koşulları tutuyor." / "Açılış koşulu tutmuyor: …"
+      # satırı OffBroadcast:MinClientVersion'a göredir, bu kararı VERMEZ: her
+      # kopyanın `sürüm=` değerine bak; `sürüm=boş` ya da ayrıştırılamayan
+      # sürüm eski sayılır). `sales-sync status` bütün kopyaları basar ama
+      # iptal edilmiş bilgisayarı ayırmaz, bu karar için tek başına yetmez.
+      # Şüphe kalırsa anahtar açılmaz. Geri dönüşte false güvenlidir.
+      CustomerUsernameFix__Enabled: "${CustomerUsernameFix__Enabled:-false}"
       # Eleman başına bölüm yetkisi (spec 2026-12-17). MinClientVersion = ilk
       # kutucuklu web ve Android panel paketinin ortak sürümü (masaüstü değil).
       # Kutucukları açılmış lisansın elemanı X-OrderDeck-Panel-Version başlığı

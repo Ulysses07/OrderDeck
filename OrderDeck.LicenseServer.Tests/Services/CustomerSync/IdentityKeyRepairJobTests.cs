@@ -4,6 +4,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
@@ -19,7 +20,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync;
 /// ayrıştığı satırları (rollback NEWID varsayılanı, kenar boşlukları,
 /// "exotic" harfler) .NET tarafında yeniden hesaplayıp düzeltir; B1 tekil
 /// indeksiyle bir ÇAKIŞMA olursa satırı atlayıp devam eder, geçişin sonunda o
-/// lisansı birleştirip onarımı bir kez daha yapar.
+/// lisansı birleştirip onarımı bir kez daha yapar. Yazım düzeltmesinin takma
+/// adlarının anahtarı da aynı koşuda, ilk geçişin ardından bir kez onarılır
+/// (spec 2026-12-22 §9 #10).
 ///
 /// <para>Gerçek SQL Server gerekir: satır başına CAS <c>ExecuteUpdateAsync</c>
 /// kullanıyor — InMemory sağlayıcıda desteklenmiyor (bkz.
@@ -487,5 +490,283 @@ public sealed class IdentityKeyRepairJobTests : IAsyncLifetime
         job.Should().NotBeNull();
 
         (await job.RunAsync(CancellationToken.None)).Should().Be(0, "bu testin veritabanı boş");
+    }
+
+    /// <summary>Ham SQL'le takma adın satırını zorla değiştirir: <c>Username</c> setter'ı anahtarı her zaman türetir
+    /// (projeksiyondaki gibi), "yanlış" bir anahtar ancak böyle yazılır. <paramref name="username"/> null ise ad kalır.</summary>
+    private static async Task ForceAliasAsync(string cs, Guid aliasId, string key, string? username = null)
+    {
+        await using var conn = new SqlConnection(cs);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE CustomerUsernameAliases SET IdentityKey = @key, Username = COALESCE(@username, Username) "
+            + "WHERE Id = @id";
+        cmd.Parameters.AddWithValue("@key", key);
+        cmd.Parameters.AddWithValue("@username", (object?)username ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@id", aliasId);
+        (await cmd.ExecuteNonQueryAsync()).Should().Be(1);
+    }
+
+    private static CustomerUsernameAlias AliasOf(WpfCustomerProjection wrong, Guid targetId, string? username = null) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = wrong.LicenseId, Platform = wrong.Platform, Username = username ?? wrong.Username,
+        SourceCustomerId = wrong.Id, TargetCustomerId = targetId, CreatedAt = DateTimeOffset.UtcNow,
+        CreatedByCustomerId = Guid.NewGuid(),
+    };
+
+    private async Task<CustomerUsernameAlias> ReadAliasAsync(Guid id)
+    {
+        using var scope = _factory.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().CustomerUsernameAliases.AsNoTracking()
+            .SingleAsync(a => a.Id == id);
+    }
+
+    /// <summary>
+    /// Yazım düzeltmesi (spec 2026-12-22 §9 #10): anahtar kuralı değişirse takma adın anahtarı da aynı koşuda, ilk geçişin
+    /// ardından bir kez kuralla (<see cref="WpfCustomerProjection.IdentityKeyOf"/>) yeniden hesaplanır; CAS ile, projeksiyon
+    /// satırlarının deseniyle.
+    /// T (R'nin kopyası) kendi adını ve anahtarını korur: onarım takma adı T'den kopyalamaz, T'ye de yazmaz (§4 ters hedef).
+    /// <see cref="IdentityKeyRepairJob.RunAsync"/>'in dönüşü yalnız projeksiyon satırlarını sayar; takma ad kendi sayacıyla
+    /// günlüğe yazılır.
+    /// </summary>
+    [Fact]
+    public async Task Bozuk_takma_ad_anahtari_onarilir_T_nin_anahtari_ve_adi_degismez()
+    {
+        Guid wrongId, aliasId;
+        long wrongSeq;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var licenseId = await SeedLicenseAsync(db);
+            var real = new WpfCustomerProjection
+            { Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "ornek_hesap", UpdatedAt = DateTimeOffset.UtcNow };
+            var wrong = new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "OrnekHesap", MergedIntoId = real.Id,
+                UpdatedAt = DateTimeOffset.UtcNow,
+            };
+            db.WpfCustomerProjections.AddRange(real, wrong);
+            await db.SaveChangesAsync();
+            var alias = AliasOf(wrong, real.Id);
+            db.CustomerUsernameAliases.Add(alias);
+            await db.SaveChangesAsync();
+            (wrongId, aliasId, wrongSeq) = (wrong.Id, alias.Id, wrong.ChangeSeq);
+        }
+        // Eski kuralın anahtarı (ör. küçük harfe indirmeyen bir sürüm): ham ad.
+        await ForceAliasAsync(_cs, aliasId, "OrnekHesap");
+
+        var log = new LogRecorder<IdentityKeyRepairJob>();
+        int fixedCount;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            fixedCount = await new IdentityKeyRepairJob(db, scope.ServiceProvider.GetRequiredService<CustomerIdentityMergeJob>(), log)
+                .RunAsync(CancellationToken.None);
+        }
+
+        fixedCount.Should().Be(0, "dönüş yalnız projeksiyon satırlarını sayar; T'nin anahtarı zaten doğruydu");
+        var repaired = await ReadAliasAsync(aliasId);
+        repaired.IdentityKey.Should().Be(WpfCustomerProjection.IdentityKeyOf("OrnekHesap")).And.Be("ornekhesap");
+        repaired.Username.Should().Be("OrnekHesap", "ad kartta eski yazım olarak gösterilir, onarım ona yazmaz");
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var wrong = await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().WpfCustomerProjections
+                .IgnoreQueryFilters().AsNoTracking().SingleAsync(p => p.Id == wrongId);
+            (wrong.Username, wrong.IdentityKey).Should().Be(("OrnekHesap", "ornekhesap"), "T'nin adı ve anahtarı yeniden yazılmaz");
+            wrong.ChangeSeq.Should().Be(wrongSeq, "T'ye hiç yazılmadı");
+        }
+        log.Entries.Should().Contain(e => e.Level == LogLevel.Information && e.Message == "Kimlik anahtarı onarımı: 1 takma ad düzeltildi");
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            (await scope.ServiceProvider.GetRequiredService<IdentityKeyRepairJob>().RunAsync(CancellationToken.None))
+                .Should().Be(0, "idempotent");
+        }
+        (await ReadAliasAsync(aliasId)).IdentityKey.Should().Be("ornekhesap");
+    }
+
+    /// <summary>
+    /// Onarılan anahtar lisansta etkin başka bir takma adın anahtarına düşerse (eski kuralla iki ayrı anahtar, yenisiyle aynı)
+    /// takma ad indeksi (<c>UX_CustomerUsernameAliases_Identity</c>) yazımı reddeder: satır atlanır, Id'siyle günlüğe yazılır,
+    /// koşu düşmez. Lisans birleştirmeye girmez: birleştirme işi projeksiyonları gruplar, takma adı çözmez; onarım da ikinci
+    /// kez geçmez (B1 çakışmasının yolu değil).
+    /// </summary>
+    [Fact]
+    public async Task Takma_ad_cakismasi_atlanir_birlestirme_kosmaz()
+    {
+        Guid licenseId, firstId, secondId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            licenseId = await SeedLicenseAsync(db);
+            var now = DateTimeOffset.UtcNow;
+            var firstReal = new WpfCustomerProjection
+            { Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "ornek_hesap", UpdatedAt = now };
+            var secondReal = new WpfCustomerProjection
+            { Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "ornek_hesap2", UpdatedAt = now };
+            var firstWrong = new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "ornekhesap", MergedIntoId = firstReal.Id,
+                UpdatedAt = now,
+            };
+            var secondWrong = new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "OrnekHesap", MergedIntoId = secondReal.Id,
+                UpdatedAt = now,
+            };
+            db.WpfCustomerProjections.AddRange(firstReal, secondReal, firstWrong, secondWrong);
+            await db.SaveChangesAsync();
+            // İkinci takma ad bugünkü kuralla birinciyle aynı anahtara düşer: geçici adla eklenir, eski kuralın anahtarı ham SQL'le.
+            var first = AliasOf(firstWrong, firstReal.Id);
+            var second = AliasOf(secondWrong, secondReal.Id, username: $"gecici-{Guid.NewGuid():N}");
+            db.CustomerUsernameAliases.AddRange(first, second);
+            await db.SaveChangesAsync();
+            (firstId, secondId) = (first.Id, second.Id);
+        }
+        await ForceAliasAsync(_cs, secondId, "OrnekHesap", username: "OrnekHesap");
+
+        var log = new LogRecorder<IdentityKeyRepairJob>();
+        var fixedCount = -1;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var job = new IdentityKeyRepairJob(db, scope.ServiceProvider.GetRequiredService<CustomerIdentityMergeJob>(), log);
+            var act = async () => fixedCount = await job.RunAsync(CancellationToken.None);
+            await act.Should().NotThrowAsync("çakışan takma ad koşuyu düşürmez");
+        }
+
+        fixedCount.Should().Be(0);
+        (await ReadAliasAsync(secondId)).IdentityKey.Should().Be("OrnekHesap", "çakışan satır atlanır, yazılmaz");
+        (await ReadAliasAsync(firstId)).IdentityKey.Should().Be("ornekhesap");
+        log.Entries.Should().Contain(e => e.Level == LogLevel.Warning && e.Message.Contains("takma ad")
+            && e.Message.Contains(secondId.ToString()), "atlanan takma ad Id'siyle günlükte");
+        log.Entries.Should().NotContain(e => e.Message.Contains("birleştirme koştu"), "takma ad çakışması lisansı birleştirmeye sokmaz");
+        log.Entries.Count(e => e.Message.EndsWith(" satır düzeltildi", StringComparison.Ordinal))
+            .Should().Be(1, "onarım bir kez geçti");
+        log.Entries.Should().NotContain(e => e.Message.Contains(licenseId.ToString()), "lisans çakışan lisanslar arasında değil");
+        log.Entries.Should().NotContain(e => e.Message.Contains("ornekhesap", StringComparison.OrdinalIgnoreCase),
+            "günlükte yalnız sayılar ve Id'ler; indeks iletisi anahtarın değerini taşır, yazılmaz");
+    }
+
+    /// <summary>
+    /// Takma adlar koşu başına BİR kez taranır: B1 çakışması onarımı birleştirmeden sonra ikinci kez geçirdiğinde takma adlar
+    /// yeniden taranmaz (anahtarları kendi adlarından türer, birleştirme onlara dokunmaz). Taransalardı aynı çakışma uyarısı aynı
+    /// Id'lerle ikinci kez ve fazladan bir "0 takma ad düzeltildi" satırı yazılırdı; günlük satırı deploy doğrulamasının
+    /// kanıtıdır (sınıf dokümanı).
+    /// </summary>
+    [Fact]
+    public async Task B1_ikinci_gecisinde_takma_adlar_yeniden_taranmaz()
+    {
+        Guid licenseId, collidingId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            licenseId = await SeedLicenseAsync(db);
+            var now = DateTimeOffset.UtcNow;
+            // B1: asıl kayıt doğru anahtarda; aynı kişinin eski imaj satırı aşağıda NEWID anahtarıyla eklenir.
+            var canonical = new WpfCustomerProjection
+            { Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "tiktok", Username = "kullanici", UpdatedAt = now };
+            // Takma ad çakışması (Takma_ad_cakismasi_atlanir_birlestirme_kosmaz'ın kurgusu).
+            var firstReal = new WpfCustomerProjection
+            { Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "ornek_hesap", UpdatedAt = now };
+            var secondReal = new WpfCustomerProjection
+            { Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "ornek_hesap2", UpdatedAt = now };
+            var firstWrong = new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "ornekhesap", MergedIntoId = firstReal.Id,
+                UpdatedAt = now,
+            };
+            var secondWrong = new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "OrnekHesap", MergedIntoId = secondReal.Id,
+                UpdatedAt = now,
+            };
+            db.WpfCustomerProjections.AddRange(canonical, firstReal, secondReal, firstWrong, secondWrong);
+            await db.SaveChangesAsync();
+            var first = AliasOf(firstWrong, firstReal.Id);
+            var second = AliasOf(secondWrong, secondReal.Id, username: $"gecici-{Guid.NewGuid():N}");
+            db.CustomerUsernameAliases.AddRange(first, second);
+            await db.SaveChangesAsync();
+            collidingId = second.Id;
+        }
+        await InsertWithoutIdentityKeyAsync(_cs, Guid.NewGuid(), licenseId, "tiktok", "Kullanici", DateTimeOffset.UtcNow);
+        await ForceAliasAsync(_cs, collidingId, "OrnekHesap", username: "OrnekHesap");
+
+        var log = new LogRecorder<IdentityKeyRepairJob>();
+        int fixedCount;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            fixedCount = await new IdentityKeyRepairJob(db, scope.ServiceProvider.GetRequiredService<CustomerIdentityMergeJob>(), log)
+                .RunAsync(CancellationToken.None);
+        }
+
+        fixedCount.Should().Be(1, "eski imaj satırı birleştirmeden sonraki geçişte düzelir");
+        log.Entries.Should().Contain(e => e.Message.Contains("birleştirme koştu"), "sınanan durum: onarım ikinci kez geçti");
+        log.Entries.Count(e => e.Message.EndsWith(" satır düzeltildi", StringComparison.Ordinal))
+            .Should().Be(2, "projeksiyon geçişi iki kez");
+        log.Entries.Count(e => e.Message.EndsWith(" takma ad düzeltildi", StringComparison.Ordinal))
+            .Should().Be(1, "takma adlar koşu başına bir kez");
+        log.Entries.Count(e => e.Level == LogLevel.Warning && e.Message.Contains(collidingId.ToString()))
+            .Should().Be(1, "çakışma uyarısı bir kez");
+        (await ReadAliasAsync(collidingId)).IdentityKey.Should().Be("OrnekHesap", "çakışan satır atlanır, yazılmaz");
+    }
+
+    /// <summary>
+    /// "Kaldır" satırı silmez (S4): kaldırılmış takma adın anahtarı da onarılır. Takma ad indeksi yalnız kaldırılmamış satırları
+    /// tutar (<c>[RemovedAt] IS NULL</c>): aynı anahtarda etkin bir takma ad varken onarılan kaldırılmış satır indekse çarpmaz,
+    /// çakışma uyarısı yazılmaz.
+    /// </summary>
+    [Fact]
+    public async Task Kaldirilmis_takma_adin_anahtari_da_onarilir_etkin_esine_carpmaz()
+    {
+        Guid removedId, activeId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var licenseId = await SeedLicenseAsync(db);
+            var now = DateTimeOffset.UtcNow;
+            var firstReal = new WpfCustomerProjection
+            { Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "ornek_hesap", UpdatedAt = now };
+            var secondReal = new WpfCustomerProjection
+            { Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "ornek_hesap2", UpdatedAt = now };
+            // İlk düzeltmenin T'si; takma adı Kaldır'ıldı, aynı yazım sonra ikinci düzeltmeyle başka bir kayda bağlandı.
+            var firstWrong = new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "OrnekHesap", MergedIntoId = firstReal.Id,
+                UpdatedAt = now,
+            };
+            var secondWrong = new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = "ornekhesap", MergedIntoId = secondReal.Id,
+                UpdatedAt = now,
+            };
+            db.WpfCustomerProjections.AddRange(firstReal, secondReal, firstWrong, secondWrong);
+            await db.SaveChangesAsync();
+            var removed = AliasOf(firstWrong, firstReal.Id);
+            removed.RemovedAt = now;
+            var active = AliasOf(secondWrong, secondReal.Id);
+            db.CustomerUsernameAliases.AddRange(removed, active);
+            await db.SaveChangesAsync();
+            (removedId, activeId) = (removed.Id, active.Id);
+        }
+        // Eski kuralın anahtarı (ham ad): bugünkü kuralla etkin takma adınkine düşer.
+        await ForceAliasAsync(_cs, removedId, "OrnekHesap");
+
+        var log = new LogRecorder<IdentityKeyRepairJob>();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await new IdentityKeyRepairJob(db, scope.ServiceProvider.GetRequiredService<CustomerIdentityMergeJob>(), log)
+                .RunAsync(CancellationToken.None)).Should().Be(0, "dönüş yalnız projeksiyon satırlarını sayar");
+        }
+
+        var repaired = await ReadAliasAsync(removedId);
+        repaired.IdentityKey.Should().Be("ornekhesap", "kaldırılmış takma ad da kuralla tutulur");
+        repaired.RemovedAt.Should().NotBeNull("onarım Kaldır'ı geri almaz");
+        (await ReadAliasAsync(activeId)).IdentityKey.Should().Be("ornekhesap");
+        log.Entries.Should().Contain(e => e.Level == LogLevel.Information && e.Message == "Kimlik anahtarı onarımı: 1 takma ad düzeltildi");
+        log.Entries.Should().NotContain(e => e.Level == LogLevel.Warning && e.Message.Contains("takma ad"),
+            "kaldırılmış satır indeksin dışında: çakışma da ıskalama da yok");
     }
 }

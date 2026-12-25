@@ -221,7 +221,17 @@ public sealed record PersonExpectations(
     IReadOnlyList<AllocationRow> Allocation,
     IReadOnlyDictionary<string, IReadOnlyList<RecordToken>> Tokens,
     IReadOnlyList<ReversibleAllocation> Closed,
-    IReadOnlyDictionary<Guid, RecordFacts> Facts);
+    IReadOnlyDictionary<Guid, RecordFacts> Facts)
+{
+    /// <summary>
+    /// Kişinin açık isteklerinin kayıtları (yazım hatası düzeltme spec'i 2026-12-22 §6, §8; açık istek tanımı budur): okumanın açık
+    /// ve süresi geçmemiş değerlendirmeleri (<see cref="AnyOpenUnreliable"/>'ın kümesi: kalanı 0'ın üstünde ya da bilinmiyor,
+    /// siparişleri kargoya bağlanmamış), istek anı (eşitlikte kayıt Id'si) sırasıyla, ardından canlı kiraların kayıtları
+    /// (<see cref="LiveLease"/>). Canlı kira değerlendirilmez (etkin hâli <c>Sending</c>), iki küme ayrıktır. Okunacak kapsamı
+    /// olmayan kişide yalnız canlı kiralar.
+    /// </summary>
+    public IReadOnlyList<Guid> OpenRecordIds { get; init; } = [];
+}
 
 /// <summary>
 /// Kişinin istek kayıtlarından beklentiler, kalanlar, "Evet" listesi ve havaleye göre varsayılan seçim (banka havalesi spec'i
@@ -371,8 +381,12 @@ public sealed class PaymentExpectationReader(
     {
         var person = await PersonOfAsync(licenseId, canonicalCustomerId, ct);
         var records = await RecordsOfAsync(licenseId, person, ct);
-        var liveLease = records.Any(r => r.State == PaymentRequestState.Sending
-                                         && !PaymentRequestRules.IsExpiredLease(r.State, r.LeaseUntil, now));
+        var liveLeases = records
+            .Where(r => r.State == PaymentRequestState.Sending
+                        && !PaymentRequestRules.IsExpiredLease(r.State, r.LeaseUntil, now))
+            .Select(r => r.Id)
+            .ToList();
+        var liveLease = liveLeases.Count > 0;
         var ttlDays = bank.Value.ExpectationTtlDays;
 
         // Liste en yeni MaxScopes kapsamdır (Karar 8j). Kişinin bayrakları için bunların dışındaki
@@ -380,7 +394,7 @@ public sealed class PaymentExpectationReader(
         var scopes = EffectiveScopes(records, now)
             .Where((g, i) => i < MaxScopes || !IsExpired(g[^1].Record.StartedAt, now, ttlDays))
             .ToList();
-        if (scopes.Count == 0) return NoRequests(person, liveLease);
+        if (scopes.Count == 0) return NoRequests(person, liveLeases);
         var inList = scopes.Take(MaxScopes).SelectMany(s => s.Select(x => x.Record.Id)).ToHashSet();
 
         // Okunan bütün kapsamların değerlendirmeleri (tahsis görüntüsü hepsidir); liste kuralını geçenler de okunan bütün
@@ -446,7 +460,10 @@ public sealed class PaymentExpectationReader(
             allocation,
             tokens,
             closed,
-            facts);
+            facts)
+        {
+            OpenRecordIds = [.. open.Select(e => e.Record.Id), .. liveLeases],
+        };
     }
 
     private sealed record EffectiveRequest(PaymentRequestRecord Record,
@@ -597,11 +614,16 @@ public sealed class PaymentExpectationReader(
 
     /// <summary>Okunacak kapsamı olmayan kişi: satır, bayrak ve seçim yok; uygun beklenti olmadığı için tutar kuralı
     /// <c>NoExpectation</c>, boş seçimin borcu 0, <c>OrderSetReliable</c> <c>false</c>; tahsis görüntüsü ve kayıt olguları
-    /// boş.</summary>
-    private static PersonExpectations NoRequests(PersonRef person, bool liveLease) =>
-        new(person, [], liveLease, AnyOpenUnreliable: false, RequestedAgainAfterPayment: false, UnallocatedSinceStream: false,
-            AmountRuleOutcome.NoExpectation, SingleRemaining: null, Chosen: [], CurrentDebt: 0m, OrderSetReliable: false,
-            RulePick: [], Allocation: [], Tokens: NoTokens, Closed: [], Facts: NoFacts);
+    /// boş. Açık istekler yalnız canlı kiralardır.</summary>
+    /// <param name="person">Kişi.</param>
+    /// <param name="liveLeases">Kişinin canlı kiralarının kayıtları.</param>
+    private static PersonExpectations NoRequests(PersonRef person, IReadOnlyList<Guid> liveLeases) =>
+        new(person, [], LiveLease: liveLeases.Count > 0, AnyOpenUnreliable: false, RequestedAgainAfterPayment: false,
+            UnallocatedSinceStream: false, AmountRuleOutcome.NoExpectation, SingleRemaining: null, Chosen: [], CurrentDebt: 0m,
+            OrderSetReliable: false, RulePick: [], Allocation: [], Tokens: NoTokens, Closed: [], Facts: NoFacts)
+        {
+            OpenRecordIds = liveLeases,
+        };
 
     /// <summary>
     /// Tahsis görüntüsü (sınıf özeti, "Tahsis görüntüsü"): okunan her kaydın satırı; birim başına kapsamın vazgeçilmemiş bütün

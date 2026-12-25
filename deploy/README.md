@@ -194,8 +194,11 @@ SalesSync__ForceEndSilenceMinutes=15
 # kapı hemen açık döner, sürümler yeniden denetlenmez; "Ürün ekle"yi yeniden
 # kullanmadan önce `sales-sync off-broadcast status --license <id>` koş.
 # Artık kullanılmayan bir PC'nin eski sürümlü kopyası açılışı bekletiyorsa
-# etkinleştirmesini iptal et: Admin → lisans → Aktivasyonlar → "İptal Et"
-# (bilgisayarın kendi kaldırma isteği de aynı sonucu verir). Etkinleştirmesi
+# etkinleştirmesini iptal et: Admin → Müşteriler → müşteri → lisansın "Detay"ı →
+# Aktivasyonlar bölümünde "Tümünü gör + yönet" → cihazın satırındaki "İptal Et"
+# (bilgisayarın kendi kaldırma isteği de aynı sonucu verir; lisans detayındaki
+# "İptal" bölümünün "İptal Et"i değil, o bütün lisansı iptal eder ve müşteriye
+# e-posta gider). Etkinleştirmesi
 # iptal edilmiş ve iptalden sonra bir daha görülmeyen PC'nin kopyası sürüm
 # koşulunda sayılmaz ve listelenmez; çıktıda
 # "İptal edilmiş bilgisayarın kopyası (son 14 gün): N (sayılmaz)" satırında
@@ -215,6 +218,34 @@ OffBroadcast__MinClientVersion=
 # bozukken açılmış lisansın satış yazımları reddedilir; açılmamış lisans
 # etkilenmez. Kural lisansta açılmadan önce yazılmalı.
 OrderReturns__MinClientVersion=
+
+# Yanlış yazılmış adı düzelt (spec 2026-12-22 §17). docker-compose.yml'de
+# listeli; boş ya da yazılmazsa "false". Yalnız panelin aday arama, önizleme ve
+# uygulama uçlarını açar: kapalıyken onlar 404 döner ve kartta düzeltme girişi
+# çıkmaz. Takma adları kapatmaz: takma ad bakışı (form, senkron itişi, Shopper),
+# kartın "eski yazım" satırı ve çakışma uyarısı, Kaldır ve kimlik kuralı her
+# zaman çalışır; yapılmış düzeltmeler ve taşınan siparişler kalır.
+# ÖN KOŞUL: anahtar genel bir anahtardır; BÜTÜN lisansların bütün masaüstleri
+# 055'i taşıyan masaüstü sürümünde (ilk sürüm 0.9.16) olmadan true yapma. Eski
+# sürümdeki bilgisayar, hedefi yerelde olmayan yönlendirmeyi kaybeder: yanlış
+# yazılmış satır (T) orada öksüz kalır, gerçek hesabın (R) KVKK silmesi ona
+# ulaşmaz, aynı yazımlı başka bir kayıt inerse T ona karışabilir. Açmadan önce
+# her lisansta: (1) Admin → Müşteriler → müşteri → lisansın "Detay"ı →
+# Aktivasyonlar bölümünde "Tümünü gör + yönet" (Sürüm ve Durum sütunları o
+# sayfada): Durum'u Aktif olan her cihazın Sürüm'ü 0.9.16 ya da üstü (sürüm her
+# lisans doğrulamasında güncellenir).
+# (2) `sales-sync off-broadcast status --license <id>` son 14 günde görülmüş ve
+# bilgisayarı iptal edilmemiş kopyaları sürümleriyle listeler, iptal edilenleri
+# yalnız sayar; listede 0.9.16'dan eski kopya yok (satırlardaki "güncel"/"ESKİ"
+# hükmü, "eski, boş ya da bozuk sürümlü" sayısı ve "Açılış koşulları tutuyor." /
+# "Açılış koşulu tutmuyor: …" satırı OffBroadcast:MinClientVersion'a göredir,
+# bu kararı VERMEZ: her kopyanın `sürüm=` değerine bak; `sürüm=boş` ya da
+# ayrıştırılamayan sürüm eski sayılır).
+# `sales-sync status` bütün kopyaları basar ama iptal edilmiş bilgisayarı
+# ayırmaz, bu karar için tek başına yetmez. Şüphe kalırsa anahtar açılmaz.
+# Geri dönüşte false güvenlidir. Açmak ya da geri dönüşte kapatmak için
+# `true`/`false` yaz ve `docker compose up -d license-server`.
+CustomerUsernameFix__Enabled=
 
 # Ortak bakiye (spec 2026-10-11 §7.2). docker-compose.yml'de listeli.
 # Wh'nin (ortak bakiyenin WPF değişikliklerini — W-havuz — taşıyan ilk Velopack
@@ -1375,6 +1406,20 @@ veritabanıyla açtıktan sonra, kullanıcılara açmadan önce:
 6. Yeniden uygulanan her silme yeni bir imha kaydı yazar; bitince bir tutanak (tarih,
    yedek anı, uygulanan satır sayısı; 2. adımda yeniden durdurulan bağlantılar ve
    gecikmeleri) KVKK klasörüne eklenir.
+
+##### Masaüstlerinde müşteri senkronunu baştan al
+
+Sunucu veritabanı geri yüklendiyse, silmeler yeniden uygulandıktan sonra her masaüstünde
+**Diğer → "Müşteri senkronunu baştan al…"** eylemini koşun (yayın sürerken kapalıdır). Hiçbir kayıt
+silinmez: bilgisayar bütün müşterilerini yeniden gönderir, öbür bilgisayarların değişikliklerini
+baştan indirir. Bilgisayar geri yüklemeyi çoğu zaman kendisi anlar: sunucu onun akış imlecini geçersiz
+bulur (`CursorReset`) ve bilgisayar gönderimini de baştan alır. 055'li bir sürümle (ilk sürüm 0.9.16)
+ilk açılışta ise göç akış imlecini SQL'de sıfırladığı için bu işaret görülmez: geri yüklenen sunucuya
+eski sürümle hiç bağlanmamış ve 055'li sürüme geçtikten sonra sunucuyla ilk teması geri yüklenen
+sunucuyla olan bilgisayar (geri yükleme sırasında kapalı olan da, açıkken sunucuya ulaşamayıp bu arada
+indirilmiş güncellemeyle yeniden başlayan da), sunucunun kaybettiği müşteri satırlarını
+kendiliğinden yeniden göndermez (yazım düzeltmesi spec 2026-12-22 §11; olasılık çok düşük, kabul
+edilen sınır).
 
 #### Bir kereye mahsus: eski şifresiz nesneleri sil
 

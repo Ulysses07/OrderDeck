@@ -86,6 +86,49 @@ public static class CustomerIdentity
            || platform.Equals("tiktok", System.StringComparison.OrdinalIgnoreCase)
            || platform.Equals("facebook", System.StringComparison.OrdinalIgnoreCase);
 
+    // ── Emekli yerel kimlik (göç 055, bütün dal düzeltmesi madde 30) ──────────────────────────
+    // Bekleyen yönlendirmeli kopyanın yerel kullanıcı adı "<ad>#<Id>" olur (CustomerSyncRepository.UpsertPending): tekil
+    // indekse çarpmaz, gelen hiçbir adla, anahtarla ya da mezar taşıyla eşleşmez. Bu ad YALNIZ yerel bir işarettir: cihazdan
+    // çıkmaz, insana basılmaz. Gönderim (CustomerSyncRepository.GetForPush), KVKK kararının YouTube tanıtıcı köprüsü
+    // (CustomerRepository.RecordPurge) ve gösterim özgün adı kullanır (UnretiredUsernameOf). Kimlik olarak kullanılan Username
+    // alanı emekli adını taşımayı sürdürür: yerel eşleşme ve arama (ör. yayın raporundan karta gidiş) satırın kendisini bulur.
+
+    /// <summary>Emekli kullanıcı adının ayracı (<c>"&lt;ad&gt;#&lt;Id&gt;"</c>). Benzersizliği ayraç değil satırın Id'si sağlar.</summary>
+    public const char RetiredSeparator = '#';
+
+    /// <summary>
+    /// Bekleyen yönlendirmeli kopyanın emekli kullanıcı adı: zaten emekliyse aynısı (tekrarı zararsız); değilse önek + ayraç + Id.
+    /// Toplam <see cref="ServerCustomerRule.MaxUsernameLength"/>'i aşmaz: önek gerekirse kırpılır, vekil çifti bölünmez. Böylece
+    /// satırın sunucu sınırı (<see cref="ServerCustomerRule.IsServerAcceptable"/>, ödeme sahibi adaylığı) emeklilikle değişmez.
+    /// </summary>
+    public static string RetiredUsernameOf(string username, string id)
+    {
+        var suffix = RetiredSeparator + id;
+        if (username.EndsWith(suffix, System.StringComparison.Ordinal)) return username;
+        var room = System.Math.Max(0, ServerCustomerRule.MaxUsernameLength - suffix.Length);
+        if (username.Length > room)
+            username = username[..(room > 0 && char.IsHighSurrogate(username[room - 1]) ? room - 1 : room)];
+        return username + suffix;
+    }
+
+    /// <summary>
+    /// <see cref="RetiredUsernameOf"/>'un tersi: <paramref name="username"/>, <paramref name="id"/>'li satırın emekli adıysa
+    /// emeklilikten önceki ad; değilse (Id bilinmiyorsa da) aynısı. Özgün ad sunucu sınırına sığmak için kırpıldıysa (ayraç ve
+    /// 32 haneli Id'yle toplam 128'i aştıysa, yani 95 karakterden uzunsa) kırpılmış önek döner. Yalnız gösterim ve tel içindir;
+    /// yerel eşleşme emekli adı kullanmayı sürdürür.
+    /// </summary>
+    [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(username))]
+    public static string? UnretiredUsernameOf(string? username, string? id)
+    {
+        if (username is null || string.IsNullOrEmpty(id)) return username;
+        var suffixLength = id.Length + 1;
+        return username.Length >= suffixLength
+               && username[^suffixLength] == RetiredSeparator
+               && username.EndsWith(id, System.StringComparison.Ordinal)
+            ? username[..^suffixLength]
+            : username;
+    }
+
     // ── Gösterim: İNSANA gösterilen tanıtıcı (ortak sözleşme 2026-12-19) ──────────────────────
     // YouTube müşterisinin kalıcı kimliği kanal kimliğidir (Username = "UC…", 24 karakter); okunabilir
     // ad (@handle) DisplayName'de durur. Kimlik saklanır ve kimlik olarak kullanılmaya devam eder

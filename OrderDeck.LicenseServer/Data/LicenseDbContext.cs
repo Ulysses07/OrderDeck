@@ -72,6 +72,9 @@ public class LicenseDbContext : DbContext
     public DbSet<Shopper> Shoppers => Set<Shopper>();
     public DbSet<ShopperBroadcasterLink> ShopperBroadcasterLinks => Set<ShopperBroadcasterLink>();
     public DbSet<WpfCustomerProjection> WpfCustomerProjections => Set<WpfCustomerProjection>();
+    public DbSet<CustomerUsernameAlias> CustomerUsernameAliases => Set<CustomerUsernameAlias>();
+    public DbSet<CustomerUsernameFixRecord> CustomerUsernameFixRecords => Set<CustomerUsernameFixRecord>();
+    public DbSet<CustomerUsernameFixSubmission> CustomerUsernameFixSubmissions => Set<CustomerUsernameFixSubmission>();
     public DbSet<WpfReplica> WpfReplicas => Set<WpfReplica>();
     public DbSet<SalesLegacyTrace> SalesLegacyTraces => Set<SalesLegacyTrace>();
     public DbSet<LicenseShippingSettings> LicenseShippingSettings => Set<LicenseShippingSettings>();
@@ -1022,13 +1025,34 @@ public class LicenseDbContext : DbContext
             b.Property(c => c.Notes).HasMaxLength(2000);
             b.Property(c => c.BlacklistReason).HasMaxLength(500);
             b.Property(c => c.PurgedAt).IsConcurrencyToken();
+            // Yazım düzeltmesi (spec 2026-12-22 §10 adım 4): satırı asıl kayıt
+            // diye okumuş bir yazım, arada kopyaya dönmüş satıra 0 satır
+            // günceller ve eşzamanlılık hatası alır; itişin yeniden denemesi
+            // taze okur ve kopya yoluna girer. Şemaya yansımaz.
+            // Jeton yalnız itişi değil, satırı izleyip SaveChanges ile yazan
+            // her yolu bağlar: okuma ile kayıt arasında satır kopyaya dönerse
+            // (birleştirme işi, itişin devralması, yazım düzeltmesi) kayıt
+            // düşer, işlem geri alınır, kopyaya bayat yazım gitmez. Birleştirme
+            // ve gruplama işleri bu hatayı grup başına atlayıp sayar. KVKK
+            // silmesi (ShopperPurgeService.PurgeAsync) projeksiyon çakışmasında
+            // işlemi geri alıp bir kez baştan dener: taze okuma bağlantının
+            // kaydını kopya zinciriyle asıl kayda çözer; ikinci denemede de
+            // düşerse meşgul iletisi, hiçbir satır yazılmaz, talep açık kalır
+            // (işlemsiz InMemory'de hata çağırana çıkar).
+            // ExecuteUpdate ile yazanlar (anahtar onarımı) jetonu görmez.
+            b.Property(c => c.MergedIntoId).IsConcurrencyToken();
             // Eşzamanlılık jetonu DEĞİL — bugünkü yazıcıların davranışını
-            // değiştirmemek için (jeton yalnız PurgedAt).
+            // değiştirmemek için (jetonlar PurgedAt ve MergedIntoId).
             ConfigureChangeSeq(b.Property(c => c.ChangeSeq));
             b.HasIndex(c => new { c.LicenseId, c.Platform, c.Username });
-            // Kişi başına TEK asıl kayıt. Kopyalar (MergedIntoId dolu) aynı
-            // kimliği taşır, filtre onları dışarıda bırakır; boş anahtar
-            // (yalnız boşluktan oluşan eski kullanıcı adı) kimlik değildir.
+            // Kişi başına TEK asıl kayıt. Filtre kopyaları (MergedIntoId dolu)
+            // anahtarlarına bakmadan dışarıda bırakır; boş anahtar (yalnız
+            // boşluktan oluşan eski kullanıcı adı) kimlik değildir. Kopyanın
+            // anahtarı çoğunlukla asılınkiyle aynıdır, ama yazım düzeltmesinde
+            // (T kendi yazımını korur, spec 2026-12-22 §9) ve "@" ikizi
+            // birleştirmesinde farklıdır: kopyanın anahtarında asıl kayıt
+            // kalmaz, o yazımla sonradan açılan başka bir asıl kayıt (S5 kural
+            // 1) indekse çarpmaz.
             // Uygulama kontrolü yarışı kapatamaz; kuralı veritabanı koyar.
             // MergedIntoId'ye öz-FK EKLEME: devralmada EF'in tablo içi sırası
             // (önce S UPDATE, sonra W INSERT) tersine döner ve her denemede 2601 olur.
@@ -1042,17 +1066,63 @@ public class LicenseDbContext : DbContext
             b.HasIndex(c => new { c.LicenseId, c.GroupId })
              .HasFilter("[MergedIntoId] IS NULL AND [GroupId] IS NOT NULL");
             // Kopya (MergedIntoId dolu) bir YÖNLENDİRMEDİR, müşteri değil: kişisel
-            // alanları boş, kullanıcı adı asıl kayıtla aynı. Varsayılan sorgulardan
+            // alanları boş. Kullanıcı adı ve anahtarı çoğunlukla asıl kayıtla
+            // aynıdır; yazım düzeltmesinde (spec 2026-12-22 §9) ve "@" ikizinde
+            // kopya kendi yazımını korur, farklıdır. Varsayılan sorgulardan
             // GİZLİ — panel listesi, Shopper eşleştirme, banka eşleştirmesi, eski
             // `since` ucu hep yalnız asıl kaydı görmeli (2026-10-06 taraması:
             // filtresiz ~12 okuma yeri kopyayı ya ikinci müşteri ya da "belirsiz"
-            // eşleşme sayıyordu). Kopyayı görmesi GEREKEN yerler açıkça
-            // IgnoreQueryFilters() ister: sync ucunun Id araması, kimlik anahtarı
-            // onarımı, TCKN bekçisi (kolonun tamamını tarar), CustomerIdResolver
+            // eşleşme sayıyordu). Gizlilik anahtardan bağımsızdır: adla ya da
+            // anahtarla arayan okuma farklı anahtarlı kopyayı da görmez, o yazımın
+            // asıl kaydı yoksa eşleşme yoktur (eski yazımı asıl kayda yalnız
+            // takma ad ve düzeltme kaydı bağlar, §9). Kopyayı görmesi GEREKEN yerler
+            // açıkça IgnoreQueryFilters() ister ve hiçbiri onu asılın anahtarıyla
+            // aramaz (Id, MergedIntoId zinciri ya da kolonun tamamı): sync ucunun
+            // Id araması, kimlik anahtarı onarımı (her satırın anahtarı kendi
+            // adından), TCKN bekçisi (kolonun tamamını tarar), CustomerIdResolver
             // (müşteri Id'si kabul eden uçlar kopyayı onunla asıl kayda çözer),
             // değişiklik akışı (kopyayı yönlendirme olarak taşır), birleştirme
             // işi (CustomerIdentityMergeJob — lisansları ve zincirleri bulur).
             b.HasQueryFilter(p => p.MergedIntoId == null);
+        });
+
+        // Yazım düzeltmesinin takma adı (spec 2026-12-22 §9). Lisans, platform ve anahtar başına tek kaldırılmamış satır;
+        // anahtar projeksiyonunkiyle aynı harmanda (BIN2, ordinal eşitlik). Projeksiyona yabancı anahtar YOK: hedef
+        // kopyaya dönebilir, okuyucu zinciri izler.
+        mb.Entity<CustomerUsernameAlias>(b =>
+        {
+            b.HasKey(a => a.Id);
+            b.HasOne<License>().WithMany()
+                .HasForeignKey(a => a.LicenseId).OnDelete(DeleteBehavior.Cascade);
+            b.Property(a => a.Platform).HasMaxLength(32).IsRequired();
+            b.Property(a => a.IdentityKey).HasMaxLength(128).IsRequired()
+                .UseCollation("Latin1_General_100_BIN2");
+            b.Property(a => a.Username).HasMaxLength(128).IsRequired();
+            b.HasIndex(a => new { a.LicenseId, a.Platform, a.IdentityKey })
+                .IsUnique()
+                .HasFilter(Services.CustomerSync.UsernameFix.CustomerUsernameAliasIndex.Filter)
+                .HasDatabaseName(Services.CustomerSync.UsernameFix.CustomerUsernameAliasIndex.Name);
+            // Kart ve kimlik kuralı: asıl kayda hedeflenen takma adlar.
+            b.HasIndex(a => new { a.LicenseId, a.TargetCustomerId });
+        });
+
+        // Düzeltmenin kalıcı kaydı ve gönderim listesi (§13). Projeksiyona ve form gönderimine yabancı anahtar YOK:
+        // silinen gönderim listeyi kilitlemesin, ikinci bir kaskad yolu doğmasın.
+        mb.Entity<CustomerUsernameFixRecord>(b =>
+        {
+            b.HasKey(r => r.Id);
+            b.HasOne<License>().WithMany()
+                .HasForeignKey(r => r.LicenseId).OnDelete(DeleteBehavior.Cascade);
+            b.HasIndex(r => new { r.LicenseId, r.RealCustomerId });
+            b.HasIndex(r => new { r.LicenseId, r.WrongCustomerId });
+        });
+
+        mb.Entity<CustomerUsernameFixSubmission>(b =>
+        {
+            b.HasKey(s => new { s.FixRecordId, s.IntakeFormSubmissionId });
+            b.HasOne<CustomerUsernameFixRecord>().WithMany()
+                .HasForeignKey(s => s.FixRecordId).OnDelete(DeleteBehavior.Cascade);
+            b.HasIndex(s => s.IntakeFormSubmissionId);
         });
 
         mb.Entity<ShopperPushDevice>(b =>

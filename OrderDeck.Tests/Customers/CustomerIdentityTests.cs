@@ -46,4 +46,43 @@ public sealed class CustomerIdentityTests
         c.ExecuteScalar<string?>("SELECT od_identity_key(@username)", new { username })
             .Should().BeNull();
     }
+
+    // ── Emekli yerel ad (göç 055, bütün dal düzeltmesi madde 30; W7D inceleme S3, K2, K3) ──
+
+    [Theory]
+    [InlineData("ornekhesap")]
+    [InlineData("@ornek_hesap")]
+    public void Emekli_ad_ozgun_ada_geri_doner_tekrari_zararsiz(string username)
+    {
+        var id = Guid.NewGuid().ToString("N");
+
+        var retired = CustomerIdentity.RetiredUsernameOf(username, id);
+
+        retired.Should().Be(username + "#" + id);
+        CustomerIdentity.RetiredUsernameOf(retired, id).Should().Be(retired, "tekrarı zararsız");
+        CustomerIdentity.UnretiredUsernameOf(retired, id).Should().Be(username);
+    }
+
+    [Fact]
+    public void Emekli_ad_sunucu_sinirina_sigar_vekil_ciftini_bolmez_kirpilan_onek_geri_doner()
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var name = new string('a', 94) + "\uD83D\uDE00" + new string('b', 30);   // 94-95. birimler bir vekil çifti
+
+        var retired = CustomerIdentity.RetiredUsernameOf(name, id);
+
+        retired.Length.Should().BeLessThanOrEqualTo(ServerCustomerRule.MaxUsernameLength);
+        retired.Should().Be(new string('a', 94) + "#" + id, "kesim çiftin önünden");
+        CustomerIdentity.RetiredUsernameOf(retired, id).Should().Be(retired);
+        CustomerIdentity.UnretiredUsernameOf(retired, id).Should().Be(new string('a', 94), "kırpılmış önek döner");
+    }
+
+    [Theory]
+    [InlineData("ornekhesap", null)]
+    [InlineData("ornekhesap", "")]
+    [InlineData("ornekhesap#c2", "c1")]
+    [InlineData("ornekhesapc1", "c1")]
+    [InlineData(null, "c1")]
+    public void Emekli_olmayan_ad_aynen_kalir(string? username, string? id)
+        => CustomerIdentity.UnretiredUsernameOf(username, id).Should().Be(username);
 }

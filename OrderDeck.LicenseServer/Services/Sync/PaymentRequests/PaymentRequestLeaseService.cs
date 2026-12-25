@@ -6,6 +6,7 @@ using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.Shared.Sales;
 using static OrderDeck.LicenseServer.Services.Sync.PaymentRequests.PaymentRequestRules;
@@ -22,7 +23,19 @@ namespace OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 ///   bilgisayarın önbelleğindeki uzak etiketler R1 penceresini açardı). Bugünkü (v0.9.10) davranış değişmez; uç yenidir.
 ///   Alt sürüm tanımsız ya da istemci eskiyse 409 <c>client-update-required</c> (kapalı-hata, §2 "Ws", §6.5-2).</item>
 ///   <item><b>Hızlı yeniden oynatma</b> (a), kilitsiz.</item>
-///   <item><b>Tek işlem ve uygulama kilitleri.</b> Önce <c>payreq:{lisans}:{PersonKeyHash}:{kapsam}</c>, sonra asıl kayda
+///   <item><b>Müşteri satırı kilidi</b> (yazım düzeltmesi spec'i 2026-12-22 §6 <c>open-payment-request</c>, §10). Tek
+///   işlemin İLK kilidi: kişinin GUID'li üyelerinin asıl kayıtları (<see cref="SalesCommandLock.CustomerResource"/>)
+///   PAYLAŞIMLI kipte, <see cref="CustomerUsernameFixOptions.PaymentRequestLockTimeout"/> (üretimde 2 sn) ile. Yazım
+///   düzeltmesi T'yi, R'yi, iki kişiyi ve taşınanları ÖZEL kipte tutarken açık istek denetimini yapar: ikisi serileşir,
+///   denetimle commit arasında T'ye
+///   <c>c:T</c> anahtarlı istek yazılamaz (bölünme). Kişi kilit altında yeniden kurulur: düzeltme beklenirken commit
+///   ettiyse T artık R'nin kopyasıdır ve kira doğru sahibe (R'ye) açılır; yeni kişi kilitlenmemiş bir asıl kayda varırsa
+///   deneme geri alınır, küme genişletilerek bir kez yinelenir, sürerse 409 <c>members-stale</c>. Zaman aşımı yolun meşgul
+///   yanıtıdır (409 <c>in-progress-elsewhere</c>). Silinmiş grup üyesi istemcinin kümesinde değilse kilitlenmez: düzeltme
+///   silinmiş satırı ne T ne R ne taşınan üye olarak alır (<c>wrong-purged</c>, <c>real-purged</c>). <b>Kilit sırası</b> her
+///   yerde müşteri satırı kilidi, sonra ödeme isteği kilitleridir; ödeme isteği kilidini tutup müşteri satırı kilidi isteyen
+///   yol yoktur (düzeltme ve itiş ödeme isteği kilidi almaz), yeni bir kilitlenme döngüsü doğmaz.</item>
+///   <item><b>Ödeme isteği kilitleri.</b> Önce <c>payreq:{lisans}:{PersonKeyHash}:{kapsam}</c>, sonra asıl kayda
 ///   çözülmüş her üye için <c>payreq-m:{lisans}:{üye}:{kapsam}</c>, tekil ve ordinal sıralı (sıra ölü kilitlenmeyi önler):
 ///   grup senkronu gecikmesi yüzünden farklı PersonKey hesaplayan iki bilgisayar ortak üyeleri varsa aynı anda geçemez
 ///   (M10). Kilitlenen küme istemcinin üyeleridir. İstemcide olmayan, sunucuda silinmiş bir üye (b'nin istemediği, ortak
@@ -73,6 +86,7 @@ public sealed class PaymentRequestLeaseService
     private readonly CustomerIdResolver _customerIds;
     private readonly PaymentPersonResolver _people;
     private readonly SalesSyncOptions _options;
+    private readonly IOptionsMonitor<CustomerUsernameFixOptions> _fixOptions;
     private readonly ILogger<PaymentRequestLeaseService> _log;
 
     public PaymentRequestLeaseService(
@@ -81,6 +95,7 @@ public sealed class PaymentRequestLeaseService
         CustomerIdResolver customerIds,
         PaymentPersonResolver people,
         IOptions<SalesSyncOptions> options,
+        IOptionsMonitor<CustomerUsernameFixOptions> fixOptions,
         ILogger<PaymentRequestLeaseService> log)
     {
         _db = db;
@@ -88,6 +103,7 @@ public sealed class PaymentRequestLeaseService
         _customerIds = customerIds;
         _people = people;
         _options = options.Value;
+        _fixOptions = fixOptions;
         _log = log;
     }
 
@@ -158,57 +174,102 @@ public sealed class PaymentRequestLeaseService
         return await BeginLockedAsync(licenseId, begin, person, ct);
     }
 
-    /// <summary>Kilitler ve kilit altındaki adımlar (a–h) tek işlemde; ilişkisel olmayan sağlayıcıda (testler) işlem ve
-    /// kilit yoktur.</summary>
+    /// <summary>
+    /// Kilitler ve kilit altındaki adımlar (a–h) tek işlemde; ilişkisel olmayan sağlayıcıda (testler) işlem ve kilit yoktur.
+    /// Önce kişinin GUID'li üyelerinin müşteri satırı kilidi (customer-sync, paylaşımlı; bütçe
+    /// <see cref="CustomerUsernameFixOptions.PaymentRequestLockTimeout"/>, üretimde <see cref="CustomerLockTimeout"/>),
+    /// sonra kişi kilit altında yeniden kurulur, en son ödeme isteği kilitleri kurulan kişiyle alınır. Yeniden kurulan kişi
+    /// kilitlenmemiş bir asıl kayda varırsa (kilit beklenirken üye birleştirildi) deneme geri alınır ve küme genişletilerek
+    /// bir kez daha denenir; sürerse 409 <c>members-stale</c> (istemci kişiyi yeniden kurar). Uzantısı (b) adımındakiyle aynı:
+    /// sunucunun grubu (son kurulan kişinin; grupsuz kişide boş).
+    /// </summary>
     private async Task<PaymentRequestReply> BeginLockedAsync(
         Guid licenseId, BeginInput begin, PaymentPerson person, CancellationToken ct)
     {
-        await using var transaction = _db.Database.IsRelational()
-            ? await _db.Database.BeginTransactionAsync(ct)
-            : null;
-        try
+        var locked = PaymentPersonResolver.CustomerIdsOf(person.Members);
+        var lockTimeout = _fixOptions.CurrentValue.PaymentRequestLockTimeout;
+        for (var attempt = 1; ; attempt++)
         {
-            await SalesCommandLock.AcquireAsync(
-                _db, PersonResource(licenseId, person.PersonKeyHash, begin.ScopeKey), SalesCommandLock.DefaultTimeout,
-                ct);
-            foreach (var member in person.Members)
-                await SalesCommandLock.AcquireAsync(
-                    _db, MemberResource(licenseId, member, begin.ScopeKey), SalesCommandLock.DefaultTimeout, ct);
-
-            var reply = await DecideAsync(licenseId, begin, person, ct);
-            // Retler de commit edilir: (c)'nin Unconfirmed yazımı (d)–(g) retlerinde kalmalı (§4.9 "kira süresi için ayrı
-            // iş yok"). (a), (b), (f) ve (g) hiçbir şey yazmaz.
-            if (transaction is not null) await transaction.CommitAsync(ct);
-            return reply;
-        }
-        catch (SalesCommandRejection)
-        {
-            // Kilit zaman aşımı ya da kilitlenme kurbanı: aynı kişi×kapsamda başka bir istek sürüyor.
-            await RollbackAsync(transaction);
-            _log.LogInformation(
-                "payment-requests/begin: kilit alınamadı, 409 in-progress-elsewhere (license={LicenseId}, "
-                + "replica={ReplicaId}, record={RecordId})",
-                licenseId, begin.ReplicaId, begin.RecordId);
-            return InProgressElsewhere(null);
-        }
-        catch (DbUpdateException ex)
-        {
-            await RollbackAsync(transaction);
-
-            if (IsSendingIndexViolation(ex))
+            await using var transaction = _db.Database.IsRelational()
+                ? await _db.Database.BeginTransactionAsync(ct)
+                : null;
+            try
             {
-                // DM6'nın hakemi: eşzamanlı başka bir kira bizden önce yazıldı. Kazanan yeniden okunur.
-                var winner = await SendingWinnerAsync(licenseId, person, begin.ScopeKey, ct);
-                _log.LogInformation(
-                    "payment-requests/begin: kişi×kapsamda tekil kira ihlali, 409 in-progress-elsewhere "
-                    + "(license={LicenseId}, replica={ReplicaId}, record={RecordId}, winner={WinnerId})",
-                    licenseId, begin.ReplicaId, begin.RecordId, winner?.Id);
-                return InProgressElsewhere(winner);
-            }
+                await SalesCommandLock.AcquireCustomersAsync(
+                    _db, licenseId, locked, lockTimeout, ct, SalesCommandLock.SharedMode);
+                person = await _people.ResolveAsync(licenseId, begin.OwnerId, begin.MemberIds, ct);
+                var unlocked = PaymentPersonResolver.CustomerIdsOf(person.Members)
+                    .Where(id => !locked.Contains(id))
+                    .ToList();
+                if (unlocked.Count > 0)
+                {
+                    await RollbackAsync(transaction);
+                    locked.UnionWith(unlocked);
+                    if (attempt < MaxCustomerLockAttempts)
+                    {
+                        _log.LogInformation(
+                            "payment-requests/begin: kişi kilit altında kilitlenmemiş {Count} asıl kayda vardı (arada "
+                            + "birleştirme); deneme genişlemiş kümeyle yineleniyor (license={LicenseId}, replica={ReplicaId}, "
+                            + "record={RecordId})",
+                            unlocked.Count, licenseId, begin.ReplicaId, begin.RecordId);
+                        continue;
+                    }
+                    _log.LogInformation(
+                        "payment-requests/begin: kişi yeniden denemede de kilitlenmemiş {Count} asıl kayda vardı, 409 "
+                        + "members-stale (license={LicenseId}, replica={ReplicaId}, record={RecordId})",
+                        unlocked.Count, licenseId, begin.ReplicaId, begin.RecordId);
+                    // Uzantı (b) adımındakiyle aynı anlamda: sunucunun grubu (§6.4-b), istemcinin çözülmüş üyeleri değil.
+                    return Fail(StatusCodes.Status409Conflict, CodeMembersStale,
+                        "Müşteri grupları eşitleniyor; kişi yeniden kurulup tekrar denenmeli.",
+                        new Dictionary<string, object?>
+                        {
+                            ["members"] = await _people.ServerGroupAsync(licenseId, person.GroupId, ct),
+                        });
+                }
 
-            // Aynı recordId eşzamanlı eklendi: kayıtlı içerikle karşılaştırılır.
-            if (IsRecordKeyViolation(ex) && await ReplayAsync(licenseId, begin, ct) is { } replay) return replay;
-            throw;
+                await SalesCommandLock.AcquireAsync(
+                    _db, PersonResource(licenseId, person.PersonKeyHash, begin.ScopeKey), SalesCommandLock.DefaultTimeout,
+                    ct);
+                foreach (var member in person.Members)
+                    await SalesCommandLock.AcquireAsync(
+                        _db, MemberResource(licenseId, member, begin.ScopeKey), SalesCommandLock.DefaultTimeout, ct);
+
+                var reply = await DecideAsync(licenseId, begin, person, ct);
+                // Retler de commit edilir: (c)'nin Unconfirmed yazımı (d)–(g) retlerinde kalmalı (§4.9 "kira süresi için
+                // ayrı iş yok"). (a), (b), (f) ve (g) hiçbir şey yazmaz.
+                if (transaction is not null) await transaction.CommitAsync(ct);
+                return reply;
+            }
+            catch (SalesCommandRejection)
+            {
+                // Kilit zaman aşımı ya da kilitlenme kurbanı: aynı kişi×kapsamda başka bir istek ya da kişinin satırlarında
+                // bir yazım düzeltmesi sürüyor.
+                await RollbackAsync(transaction);
+                _log.LogInformation(
+                    "payment-requests/begin: kilit alınamadı, 409 in-progress-elsewhere (license={LicenseId}, "
+                    + "replica={ReplicaId}, record={RecordId})",
+                    licenseId, begin.ReplicaId, begin.RecordId);
+                return InProgressElsewhere(null);
+            }
+            catch (DbUpdateException ex)
+            {
+                await RollbackAsync(transaction);
+
+                if (IsSendingIndexViolation(ex))
+                {
+                    // DM6'nın hakemi: eşzamanlı başka bir kira bizden önce yazıldı. Kazanan yeniden okunur.
+                    var winner = await SendingWinnerAsync(licenseId, person, begin.ScopeKey, ct);
+                    _log.LogInformation(
+                        "payment-requests/begin: kişi×kapsamda tekil kira ihlali, 409 in-progress-elsewhere "
+                        + "(license={LicenseId}, replica={ReplicaId}, record={RecordId}, winner={WinnerId})",
+                        licenseId, begin.ReplicaId, begin.RecordId, winner?.Id);
+                    return InProgressElsewhere(winner);
+                }
+
+                // Aynı recordId eşzamanlı eklendi: kayıtlı içerikle karşılaştırılır.
+                if (IsRecordKeyViolation(ex) && await ReplayAsync(licenseId, begin, ct) is { } replay) return replay;
+                throw;
+            }
         }
     }
 
