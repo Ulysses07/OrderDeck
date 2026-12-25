@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using OrderDeck.LicenseServer.Domain;
 
 namespace OrderDeck.LicenseServer.Services.Auth;
 
@@ -68,6 +69,23 @@ public static class TenantClaims
     /// </summary>
     public static string? GetOperatorRole(this ClaimsPrincipal principal)
         => principal.FindFirst(OperatorRole)?.Value;
+
+    /// <summary>
+    /// Denetim satırının aktörü: jetondaki e-posta, yoksa "(unknown)". Jetona <c>email</c> adıyla yazılır, ama
+    /// Bearer-Customer şeması gelen claim adlarını eşler (MapInboundClaims varsayılan açık) ve ad
+    /// <see cref="ClaimTypes.Email"/> olur; yalnız ham adla okumak her satıra "(unknown)" yazıyordu. Ham ad, eşleme
+    /// kapatılırsa diye yedekte. Değer <see cref="AuditLogEntry.AdminUsername"/> sütununa kırpılır: hesap e-postası
+    /// 256 karaktere kadar olabilir, sığmayan değer denetim yazımını düşürürdü.
+    /// </summary>
+    public static string GetAuditActorEmail(this ClaimsPrincipal principal)
+    {
+        var email = principal.FindFirst(ClaimTypes.Email)?.Value
+            ?? principal.FindFirst("email")?.Value
+            ?? "(unknown)";
+        return email.Length > AuditLogEntry.AdminUsernameMaxLength
+            ? email[..AuditLogEntry.AdminUsernameMaxLength]
+            : email;
+    }
 
     /// <summary>
     /// Operator id (varsa). Customer token'larında null.

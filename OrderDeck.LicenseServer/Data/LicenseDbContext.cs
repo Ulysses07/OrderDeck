@@ -347,7 +347,7 @@ public class LicenseDbContext : DbContext
         mb.Entity<AuditLogEntry>(b =>
         {
             b.HasKey(a => a.Id);
-            b.Property(a => a.AdminUsername).HasMaxLength(64).IsRequired();
+            b.Property(a => a.AdminUsername).HasMaxLength(AuditLogEntry.AdminUsernameMaxLength).IsRequired();
             b.Property(a => a.EventType).HasMaxLength(64).IsRequired();
             b.Property(a => a.TargetType).HasMaxLength(32).IsRequired();
             b.Property(a => a.TargetId).HasMaxLength(64);

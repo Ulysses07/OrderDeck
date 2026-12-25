@@ -8,9 +8,11 @@ namespace OrderDeck.LicenseServer.Tests.TestHelpers;
 
 public static class CustomerAuthHelper
 {
-    public static async Task<(HttpClient client, Guid customerId, string jwt)> CreateAuthenticatedClientAsync(ApiFactory factory)
+    /// <param name="email">Hesabın e-postası; verilmezse üretilir. Jetondaki <c>email</c> claim'i bu değerdir.</param>
+    public static async Task<(HttpClient client, Guid customerId, string jwt)> CreateAuthenticatedClientAsync(
+        ApiFactory factory, string? email = null)
     {
-        var email = $"backup-test-{Guid.NewGuid():N}@example.test";
+        email ??= $"backup-test-{Guid.NewGuid():N}@example.test";
         var password = "TestPass1234!";
 
         var client = factory.CreateClient();
