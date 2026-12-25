@@ -76,7 +76,15 @@ public class IysConsentEvent
     /// <summary>Olayın taşıdığı durum (push/search için de dolu).</summary>
     public IysConsentStatus Status { get; set; }
 
-    /// <summary>Hangi tablo: "IntakeFormSubmission" / "Shopper" / null (API olayı).</summary>
+    /// <summary><see cref="SourceTable"/> değeri: yayıncının masaüstünde müşteri kartından girdiği
+    /// SMS reddi (<c>LicensesSmsRevocationsController</c>). Gerçek bir tablo değil; satırı yok.
+    /// <see cref="SourceId"/> masaüstünün istek kimliğidir ve lisans içinde tekildir — filtreli
+    /// tekil indeks (<c>IX_IysConsentEvents_DesktopSmsRevocation</c>) bu değere bağlı, değer
+    /// değişirse indeks de değişmeli.</summary>
+    public const string DesktopRevocationSource = "DesktopSmsRevocation";
+
+    /// <summary>Hangi tablo: "IntakeFormSubmission" / "Shopper" / <see cref="DesktopRevocationSource"/>
+    /// / null (API olayı).</summary>
     public string? SourceTable { get; set; }
     public Guid? SourceId { get; set; }
 

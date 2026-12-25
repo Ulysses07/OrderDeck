@@ -134,6 +134,9 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
         applied.Last().Should().Be(target);
         (await db.Database.GetPendingMigrationsAsync()).Should()
             .Equal(db.Database.GetMigrations().SkipWhile(m => m != target).Skip(1));
+        // Eklenen küme göçün KENDİSİNDEN ölçülür: sonraki göçlerin eklemeleri (ör. DesktopSmsRevocationIndex)
+        // bu göçe yazılmasın, her yeni göç bu sınamayı kırmasın.
+        var schemaAtTarget = await SchemaAsync(db);
         await migrator.MigrateAsync();
         applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();
         var schemaAfter = await SchemaAsync(db);
@@ -143,9 +146,11 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
         (await db.Database.GetAppliedMigrationsAsync()).Should().Equal(applied);
         (await SchemaAsync(db)).Should().Equal(schemaAfter);
 
-        // Mevcut sütun, indeks, kısıt ve yabancı anahtarlar aynen kalır; eklenenler tam bu küme.
-        schemaAfter.Should().Contain(schemaBefore);
-        schemaAfter.Except(schemaBefore).Should().BeEquivalentTo(ExpectedAdditions);
+        // Mevcut sütun, indeks, kısıt ve yabancı anahtarlar aynen kalır; eklenenler tam bu küme. Sonraki göçler bu
+        // göçün şemasından hiçbir şey düşürmez.
+        schemaAtTarget.Should().Contain(schemaBefore);
+        schemaAtTarget.Except(schemaBefore).Should().BeEquivalentTo(ExpectedAdditions);
+        schemaAfter.Should().Contain(schemaAtTarget);
 
         // Eski satırlar, rowversion'ları, net stok ve süzgeçli tekillik aynen; yeni alanlar boş.
         (await LegacyRows.ReadAsync(db)).Should().BeEquivalentTo(rowsBefore, "göç satır yazmaz, rowversion bile değişmez");
