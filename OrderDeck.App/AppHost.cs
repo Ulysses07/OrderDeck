@@ -402,6 +402,14 @@ public sealed class AppHost : IDisposable
         // Toplu SMS (yayıncı kampanya gönderimi + geçmiş)
         services.AddTransient<ViewModels.BulkSmsViewModel>();
 
+        // Yayıncının müşteri kartından girdiği SMS reddi (İYS): yerel kuyruk (Settings satırları), gönderim
+        // servisi ve 60 sn'lik arka plan turu. Servis TEK örnek: kart ve arka plan aynı tur kilidini görür, aynı
+        // kalem iki kez gitmez. Kartın kurucu parametresi isteğe bağlı — kayıt unutulursa SMS satırı sessizce
+        // görünmez (SmsRevocationDiTests).
+        services.AddSingleton<SmsRevocationQueueRepository>();
+        services.AddSingleton<Services.Sms.SmsRevocationService>();
+        services.AddHostedService<Services.Sms.SmsRevocationPushHostedService>();
+
         // Phase 4g — payment infrastructure
         services.AddSingleton<WhatsAppMessageBuilder>();
         services.AddSingleton<IUrlLauncher, ProcessUrlLauncher>();
