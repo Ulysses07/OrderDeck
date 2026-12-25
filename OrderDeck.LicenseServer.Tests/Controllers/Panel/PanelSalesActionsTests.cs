@@ -32,7 +32,8 @@ public sealed class PanelSalesActionsTests(SqlServerContainerFixture sql)
 
     private static readonly DateTimeOffset T0 = new(2026, 12, 1, 18, 0, 0, TimeSpan.Zero);
 
-    private static readonly string[] Fields = ["modeOn", "offBroadcastReady", "orders", "liveOrderCount", "truncated"];
+    private static readonly string[] Fields =
+        ["modeOn", "offBroadcastReady", "orders", "liveOrderCount", "truncated", "offBroadcastReason"];
 
     private static readonly string[] OrderFields =
     [
@@ -47,12 +48,14 @@ public sealed class PanelSalesActionsTests(SqlServerContainerFixture sql)
         Guid Id, int Version, string? Code, string MessageText, decimal Price, DateTimeOffset AddedAt, bool Printed,
         string? SessionTitle, bool OffBroadcast, string? ShipmentStatus);
 
-    private sealed class Factory(string connection) : RelationalApiFactory(connection)
+    /// <param name="offBroadcastMin">Yayın dışı satışın masaüstü alt sürümü; boş = tanımsız (bugünkü prod hâli).</param>
+    private sealed class Factory(string connection, string offBroadcastMin = OffBroadcastMin)
+        : RelationalApiFactory(connection)
     {
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             [OperatorPanelTestKit.ConfigKey] = OperatorPanelTestKit.MinPanel,
-            ["OffBroadcast:MinClientVersion"] = OffBroadcastMin,
+            ["OffBroadcast:MinClientVersion"] = offBroadcastMin,
         };
     }
 
@@ -133,6 +136,7 @@ public sealed class PanelSalesActionsTests(SqlServerContainerFixture sql)
         FieldsOf(byCanonical).Should().BeEquivalentTo(Fields);
         byCanonical.GetProperty("modeOn").GetBoolean().Should().BeTrue();
         byCanonical.GetProperty("offBroadcastReady").GetBoolean().Should().BeTrue("damga dolu, alt sürüm ayarlı");
+        byCanonical.GetProperty("offBroadcastReason").ValueKind.Should().Be(JsonValueKind.Null, "kapı açıkken neden yok");
         byCanonical.GetProperty("truncated").GetBoolean().Should().BeFalse();
         byCanonical.GetProperty("liveOrderCount").GetInt32().Should().Be(3, "canlı ve devrediliyor yayındaki satırlar");
 
@@ -198,6 +202,8 @@ public sealed class PanelSalesActionsTests(SqlServerContainerFixture sql)
             var body = JsonSerializer.Deserialize<JsonElement>(raw, Web);
             body.GetProperty("modeOn").GetBoolean().Should().BeTrue();
             body.GetProperty("offBroadcastReady").GetBoolean().Should().BeFalse("açılış damgası yok");
+            body.GetProperty("offBroadcastReason").GetString().Should()
+                .Be("not-enabled-for-license", "alt sürüm ayarlı, lisansın açılış damgası yok");
             body.GetProperty("orders").EnumerateArray().Select(o => o.GetProperty("id").GetGuid())
                 .Should().Equal(order.Id);
         }
@@ -245,10 +251,35 @@ public sealed class PanelSalesActionsTests(SqlServerContainerFixture sql)
             FieldsOf(body).Should().BeEquivalentTo(Fields);
             body.GetProperty("modeOn").GetBoolean().Should().BeFalse();
             body.GetProperty("offBroadcastReady").GetBoolean().Should().BeFalse();
+            body.GetProperty("offBroadcastReason").GetString().Should().Be("sales-sync-off");
             body.GetProperty("orders").GetArrayLength().Should().Be(0);
             body.GetProperty("liveOrderCount").GetInt32().Should().Be(0);
             body.GetProperty("truncated").GetBoolean().Should().BeFalse();
         }
+    }
+
+    /// <summary>
+    /// "Ürün ekle"nin kapalılık nedeni <c>offBroadcastReason</c>'tadır, <c>offBroadcastReady</c> eski panel için kalır.
+    /// <c>OffBroadcast:MinClientVersion</c> tanımsızken (bugünkü prod hâli) lisansın açılış damgası da boş olsa neden
+    /// <c>desktop-version-pending</c>'dir: alt sınır yazılmadan lisans açılamaz. Damga boş ve alt sürüm ayarlıyken
+    /// <c>not-enabled-for-license</c>, Mod Off'ta <c>sales-sync-off</c> (<see cref="SatisIslemleri_YalnizSiparisIzni"/>);
+    /// kapı açıkken null (<see cref="Liste_SonYirmiyleSinirliDegil"/>).
+    /// </summary>
+    [Fact]
+    public async Task AltSurumTanimsizken_NedenMasaustuSurumu()
+    {
+        await using var factory = new Factory(await sql.CreateDatabaseAsync(), offBroadcastMin: "");
+        ExpectSqlServer(factory);
+        var (owner, account, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var license = await AddLicenseAsync(factory, account, SalesSyncMode.On, offBroadcastEnabledAt: null);
+        var customer = await AddProjectionAsync(factory, license);
+
+        var body = await GetActionsAsync(owner, customer);
+        FieldsOf(body).Should().BeEquivalentTo(Fields);
+        body.GetProperty("modeOn").GetBoolean().Should().BeTrue();
+        body.GetProperty("offBroadcastReady").GetBoolean().Should().BeFalse();
+        body.GetProperty("offBroadcastReason").GetString().Should()
+            .Be("desktop-version-pending", "alt sınır yazılmadan açılış damgası yazılamaz");
     }
 
     // ---- kurulum ----
