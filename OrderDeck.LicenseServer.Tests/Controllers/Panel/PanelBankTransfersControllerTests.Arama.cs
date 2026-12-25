@@ -87,6 +87,33 @@ public sealed partial class PanelBankTransfersControllerTests
         (await TransferSearchAsync(tenant.Client, "ha")).Items.Should().ContainSingle("2 karakter yeter");
     }
 
+    /// <summary>Sorgunun kenar boşlukları atılmış ilk <see cref="BankTransferReader.SearchQueryMaxLength"/> karakteri ve ilk
+    /// <see cref="BankTransferReader.SearchQueryMaxTokens"/> parçası aranır; fazlası sessizce düşer, uç 200 döner (seçicinin deseni:
+    /// kısa sorgu da hata değil, boş sonuçtur). Hiçbir metinde olmayan kısım sınırın dışındaysa havale bulunur, içindeyse
+    /// bulunmaz.</summary>
+    [Fact]
+    public async Task Arama_sorgunun_ilk_100_karakterini_ve_ilk_10_parcasini_okur_fazlasi_kirpilir()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        var words = Enumerable.Range(0, BankTransferReader.SearchQueryMaxTokens).Select(_ => NewLetters(5)).ToList();
+        var found = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, DateTimeOffset.UtcNow.AddHours(-1),
+            tx: t => t.Description = $"HAVALE {string.Join(' ', words)}");
+        // Açıklama yalnız harf: rakamla başlayan parça hiçbir metinde yok.
+        var stray = $"9{NewLetters(8)}";
+        async Task<IEnumerable<Guid>> FoundAsync(string q) =>
+            (await TransferSearchAsync(tenant.Client, q)).Items.Select(h => h.Transfer.Id);
+
+        var head = words[0].PadRight(BankTransferReader.SearchQueryMaxLength, '-');
+        (await FoundAsync(head + stray)).Should().Equal(new[] { found.Id }, "100. karakterden sonrası okunmaz");
+        (await FoundAsync(head[..^1] + stray)).Should().BeEmpty("100. karakter okunur");
+        (await FoundAsync(new string(' ', 2 * BankTransferReader.SearchQueryMaxLength) + words[0]))
+            .Should().Equal(new[] { found.Id }, "kenar boşlukları sınırdan önce atılır");
+        (await FoundAsync($"{string.Join(' ', words)} {stray}")).Should().Equal(new[] { found.Id }, "11. parça aranmaz");
+        (await FoundAsync($"{string.Join(' ', words.SkipLast(1))} {stray}")).Should().BeEmpty("10. parça aranır");
+    }
+
     /// <summary>Arama dört listeyi kapsar (Onay bekleyen, Eşleşmeyen, Kapatılanlar, Onaylananlar'ın iki kaynağı: dekontla kapanan ve
     /// "Evet"le onaylanan banka ödemesi), en yeniden (<c>OccurredAt</c> azalan) döner; her sonuç hâliyle ve o listenin öğesinin
     /// aynısıyla. Listelerin dışındakiler bulunmaz: değerlendirilmemiş hareket ve sahibin 30 günlük penceresinden eski onay.</summary>
@@ -442,7 +469,8 @@ public sealed partial class PanelBankTransfersControllerTests
     }
 
     /// <summary>Sorgu da sonuç da günlüğe yazılmaz (seçicinin ve yöneticinin aramasının kuralı): açıklamadaki ve müşteri adındaki
-    /// işaretler uygulamanın hiçbir günlük satırında yok.</summary>
+    /// işaretler ve uzun sorgunun kırpılan kısmı (<see cref="BankTransferReader.SearchQueryMaxLength"/>) uygulamanın hiçbir günlük
+    /// satırında yok.</summary>
     [Fact]
     public async Task Arama_sorguyu_ve_sonucu_gunluge_yazmaz()
     {
@@ -453,15 +481,19 @@ public sealed partial class PanelBankTransfersControllerTests
         (await t.GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
         var tag = NewLetters(12);
         var fullName = $"Örnek Günlükad {NewLetters(8)}";
+        var cut = NewLetters(12);
         var customer = await t.AddCustomerAsync(license, NewUsername(), shape: c => c.FullName = fullName);
         await t.AddTransferAsync(license, PaymentMatchDecision.Awaiting, DateTimeOffset.UtcNow.AddHours(-1),
             tx: x => x.Description = $"HAVALE {tag}", row: m => m.ProposedWpfCustomerId = customer);
 
         (await TransferSearchAsync(tenant.Client, tag)).Items.Should().ContainSingle();
         (await TransferSearchAsync(tenant.Client, fullName)).Items.Should().ContainSingle();
+        (await TransferSearchAsync(tenant.Client, tag.PadRight(BankTransferReader.SearchQueryMaxLength, '-') + cut)).Items
+            .Should().ContainSingle("kırpılan sorgu da arar");
         factory.Log.Messages.Should().NotBeEmpty("ön koşul: günlük toplanıyor");
-        factory.Log.Messages.Should().NotContain(m => m.Contains(tag) || m.Contains(fullName) || m.Contains("Günlükad"),
-            "sorgu da sonuç da günlüğe yazılmaz");
+        factory.Log.Messages.Should().NotContain(
+            m => m.Contains(tag) || m.Contains(fullName) || m.Contains("Günlükad") || m.Contains(cut),
+            "sorgu da, kırpılan kısmı da, sonuç da günlüğe yazılmaz");
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────

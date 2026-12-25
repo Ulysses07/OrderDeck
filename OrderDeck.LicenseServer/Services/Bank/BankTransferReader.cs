@@ -104,7 +104,9 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// öneri ve KVKK'nın boşalttığı gerçek müşteri eşleşmez). Önerisiz sorunun canlı adayları aranmaz (her satıra eşleştirici
 /// koşardı). Normalleştirme eşleştiricininkidir (<see cref="BankTextNormalizer"/>: Türkçe karakter, büyük/küçük harf ve ayraç
 /// farkı yok); sorgunun her parçası havalenin metinlerinden birinde geçmeli; normalleşmiş sorgu
-/// <see cref="BankCustomerSearch.MinQueryLength"/> karakterden kısaysa sonuç boş. Kapsam listeninkidir: soru listeleri yalnız
+/// <see cref="BankCustomerSearch.MinQueryLength"/> karakterden kısaysa sonuç boş. Sorgunun ilk <see cref="SearchQueryMaxLength"/>
+/// karakteri ve ilk <see cref="SearchQueryMaxTokens"/> parçası okunur, fazlası sessizce düşer (400 yok; seçicinin deseni: kısa
+/// sorgu da hata değil, boş sonuçtur). Kapsam listeninkidir: soru listeleri yalnız
 /// <c>enabled</c>'da (değilken açıklamada da aranmaz, öğeler yalnız ödeme alanlarıyla döner), Onaylananlar rol penceresiyle; hâl
 /// kapısı yok. Pencere sayıyla ölçülür (<see cref="SearchWindow"/>): listelerin en yeni havaleleri; iki kaynak (karar satırları,
 /// banka ödemeleri) ayrı sorgularda pencere + 1 okunur ve bellekte sağlayıcının Guid sırasıyla birleşir; pencerenin dışında havale
@@ -250,11 +252,19 @@ public sealed class BankTransferReader(
     /// <summary>Aramanın okuma denetimindeki nedeni (<c>ListViewed</c>'in <c>ReasonCode</c>'u; listede durumdur).</summary>
     public const string SearchReason = "search";
 
+    /// <summary>Aramanın okuduğu en uzun sorgu, kenar boşlukları atıldıktan sonra karakterle (sınıf özeti, "Arama"): fazlası
+    /// kırpılır, 400 dönmez (<see cref="SearchQuery"/>).</summary>
+    public const int SearchQueryMaxLength = 100;
+
+    /// <summary>Aramanın en çok parçası (sınıf özeti, "Arama"): fazlası aranmaz (<see cref="SearchQuery"/>).</summary>
+    public const int SearchQueryMaxTokens = 10;
+
     /// <summary>Havale araması (sınıf özeti, "Arama"): bir sonuç sayfası, en yeniden; sonuç dönerse okuma denetimini yazar. Sorgu ne
     /// olaya ne günlüğe yazılır.</summary>
     /// <param name="licenseId">Banka lisansı (<see cref="BankLicenseAsync"/>).</param>
-    /// <param name="q">Aranan metin; normalleşince <see cref="BankCustomerSearch.MinQueryLength"/> karakterden kısaysa sonuç boş,
-    /// olay yazılmaz.</param>
+    /// <param name="q">Aranan metin; ilk <see cref="SearchQueryMaxLength"/> karakteri ve ilk <see cref="SearchQueryMaxTokens"/>
+    /// parçası okunur (<see cref="SearchQuery"/>); normalleşince <see cref="BankCustomerSearch.MinQueryLength"/> karakterden kısaysa
+    /// sonuç boş, olay yazılmaz.</param>
     /// <param name="cursor">Önceki sonuç sayfasının imleci; boş ya da çözülemiyorsa baştan.</param>
     /// <param name="take">Sayfa boyu, en az 1 (uç kırpar).</param>
     /// <param name="actor">Çağıran: okuma denetiminin aktörü; personelde Onaylananlar penceresi 48 saat.</param>
@@ -265,7 +275,7 @@ public sealed class BankTransferReader(
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(take, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(window, 1);
-        var query = BankTextNormalizer.Tokenize(q);
+        var query = SearchQuery(q);
         if (query.Joined.Length < BankCustomerSearch.MinQueryLength) return BankTransferSearchResult.Empty;
 
         var now = DateTimeOffset.UtcNow;
@@ -287,6 +297,19 @@ public sealed class BankTransferReader(
         if (hits.Count > 0) await AuditAsync(licenseId, SearchReason, hits.Select(h => h.Transfer).ToList(), actor, now, ct);
         return new BankTransferSearchResult(hits,
             hasMore ? TickCursor.Encode(page[^1].Row.OccurredAt, page[^1].Row.TxId) : null, full);
+    }
+
+    /// <summary>Aramanın sorgusu (sınıf özeti, "Arama"): kenar boşlukları atılmış metnin ilk <see cref="SearchQueryMaxLength"/>
+    /// karakteri normalleşir (<see cref="BankTextNormalizer"/>), ilk <see cref="SearchQueryMaxTokens"/> parçası aranır. Fazlası
+    /// sessizce düşer, 400 dönmez: seçicinin ve listenin deseni (kısa sorguda boş sonuç, <c>take</c> kırpılır, çözülemeyen imleç
+    /// baştan başlar). Düşen parça koşul azaltır: sonuç daralmaz, genişler. Sınır istek başına işi sabit tutar: her parça penceredeki
+    /// her havalenin metinlerinde aranır. Kırpılan kısım da hiçbir yere yazılmaz.</summary>
+    private static TokenizedText SearchQuery(string? q)
+    {
+        var text = q?.Trim();
+        if (text is { Length: > SearchQueryMaxLength }) text = text[..SearchQueryMaxLength];
+        var tokens = BankTextNormalizer.Tokenize(text).Tokens.Take(SearchQueryMaxTokens).ToArray();
+        return new TokenizedText(tokens, string.Concat(tokens));
     }
 
     /// <summary>Seçilen kişinin istekleri ve havalenin aday dekontları (sınıf özeti, "Seçilen kişinin istekleri"); hareket lisansta

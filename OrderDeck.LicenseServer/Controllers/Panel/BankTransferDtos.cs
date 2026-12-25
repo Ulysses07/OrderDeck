@@ -41,7 +41,8 @@ public sealed record BankTransferPage(IReadOnlyList<BankTransferItem> Items, str
 /// değil (ad parçası erişim günlüğüne girmez).</summary>
 /// <param name="Q">Aranan metin: havalenin listede görünen (maskeli, silinmemiş) açıklamasının ya da havaleye bağlı müşterinin
 /// (öneri, elle eşlenen, ödemenin müşterisi) kullanıcı adının, ad soyadının, görünen adının parçası. Normalleşmiş sorgu 2
-/// karakterden kısaysa sonuç boş.</param>
+/// karakterden kısaysa sonuç boş; ilk 100 karakteri ve ilk 10 parçası okunur, fazlası kırpılır (400 yok;
+/// <c>BankTransferReader.SearchQueryMaxLength</c>, <c>SearchQueryMaxTokens</c>).</param>
 /// <param name="Cursor">Önceki sonuç sayfasının imleci (<see cref="BankTransferSearchResult.NextCursor"/>); boş ya da çözülemiyorsa
 /// baştan.</param>
 /// <param name="Take">Sayfa boyu; yoksa 50, 1-50'ye kırpılır (listenin kuralı).</param>

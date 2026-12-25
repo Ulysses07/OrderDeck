@@ -36,7 +36,9 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///   (maskeli, silinmemiş) açıklamada ve havaleye bağlı müşterinin kullanıcı adında, ad soyadında ve görünen adında; gönderen adı
 ///   saklanmadığı için onda aranmaz. Sonuçlar en yeniden, her biri hâliyle ve o listenin öğesinin aynısıyla; imleçli, <c>take</c>
 ///   listedeki gibi (varsayılan 50, 1-50'ye kırpılır); en yeni <see cref="BankTransferReader.SearchWindow"/> havalenin dışı
-///   aranmaz (<c>olderNotSearched</c>). Kapsam listeninkidir (Ödemeler yetkisi, banka lisansı, rol penceresi; hâl kapısı yok:
+///   aranmaz (<c>olderNotSearched</c>). Sorgunun ilk <see cref="BankTransferReader.SearchQueryMaxLength"/> karakteri ve ilk
+///   <see cref="BankTransferReader.SearchQueryMaxTokens"/> parçası okunur, fazlası kırpılır (400 yok: seçici de kısa sorguda boş
+///   döner). Kapsam listeninkidir (Ödemeler yetkisi, banka lisansı, rol penceresi; hâl kapısı yok:
 ///   sorular kapalıyken yalnız Onaylananlar, ödeme alanlarıyla). POST'tur: sorgu URL'ye ve erişim günlüğüne girmez; sorgu da
 ///   sonuç da günlüğe yazılmaz. Kurallar <see cref="BankTransferReader"/>'dadır.</item>
 ///   <item><c>GET {id}/requests?wpfCustomerId=</c> — seçilen kişinin istekleri ve bu havaleye göre varsayılan seçim, listedekiyle
