@@ -869,6 +869,17 @@ public class Program
                         PermitLimit = 30,
                         Window = TimeSpan.FromMinutes(1)
                     }));
+            // SMS ret bağlantısının sayfası (/ret/{kod}) — anonim. Sınır kod
+            // tahminini yavaşlatır; bağlantıya dokunan gerçek kişi sayfayı bir
+            // iki kez açıp bir kez basar. GET ve POST birlikte sayılır.
+            opt.AddPolicy("sms-ret", ctx =>
+                RateLimitPartition.GetFixedWindowLimiter(
+                    partitionKey: ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                    factory: _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = 30,
+                        Window = TimeSpan.FromMinutes(1)
+                    }));
             // Kayıt formu OAuth bağlama uçları (başlat + dönüş) — anonim ve state
             // üretiyorlar; sınırsız bırakmak cache'i state ile doldurtur. Gerçek müşteri
             // bir kayıtta 1-2 kez bağlanır; 10/10dk bol bol yeter.

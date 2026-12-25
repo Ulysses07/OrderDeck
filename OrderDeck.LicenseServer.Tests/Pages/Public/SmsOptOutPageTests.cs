@@ -45,8 +45,14 @@ public sealed class SmsOptOutPageTests : IClassFixture<ApiFactory>
         return new Seeded(license, recipient.Id, recipient.CampaignId, phone, code, header);
     }
 
+    /// <summary>Tarayıcı gibi davranan istemci: çerez tutar ve User-Agent
+    /// gönderir (ispat alanı; gerçek tarayıcı her istekte gönderir).</summary>
     private HttpClient NewClient(ApiFactory? factory = null)
-        => (factory ?? _factory).CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+    {
+        var client = (factory ?? _factory).CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (optout-test)");
+        return client;
+    }
 
     /// <summary>Kişinin okuduğu metin: etiketler atılır, HTML kodlaması çözülür,
     /// boşluklar teke iner. Cümle iddiaları biçimlendirmeye bağlı kalmasın
@@ -157,9 +163,13 @@ public sealed class SmsOptOutPageTests : IClassFixture<ApiFactory>
     {
         var s = await SeedAsync();
         var client = NewClient();
-        await PressAsync(client, $"/ret/{s.Code}");
+        // Çift basış / yenileme: aynı formdan (aynı jetonla) iki POST.
+        var page = await client.GetAsync($"/ret/{s.Code}");
+        var token = AdminLoginHelper.ExtractAntiForgeryToken(await page.Content.ReadAsStringAsync());
+        FormUrlEncodedContent Form() => new(new Dictionary<string, string> { ["__RequestVerificationToken"] = token });
+        await client.PostAsync($"/ret/{s.Code}", Form());
 
-        var again = await PressAsync(client, $"/ret/{s.Code}");
+        var again = await client.PostAsync($"/ret/{s.Code}", Form());
 
         (await TextAsync(again)).Should().Contain("Bu numara için SMS izni zaten geri çekilmiş.");
         (await EventsAsync(s.RecipientId)).Should().ContainSingle("yenileme ya da çift basış ispatı çoğaltmaz");
@@ -235,7 +245,7 @@ public sealed class SmsOptOutPageTests : IClassFixture<ApiFactory>
 
         var resp = await NewClient().GetAsync($"/ret/{s.Code}");
 
-        (await TextAsync(resp)).Should().Contain("gönderici kampanya SMS'lerini almak istemiyorsanız");
+        (await TextAsync(resp)).Should().Contain("Gönderici kampanya SMS'lerini almak istemiyorsanız");
     }
 
     [Fact]
