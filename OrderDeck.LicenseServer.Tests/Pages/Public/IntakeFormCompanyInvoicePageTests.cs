@@ -71,7 +71,8 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
         doc.QuerySelectorAll("[name^='Input.Invoice']").Should().BeEmpty("hiçbir fatura girdisi çizilmez");
         doc.QuerySelectorAll("style").Select(s => s.TextContent).Should()
             .NotContain(css => css.Contains(".seg-row") || css.Contains("#companyPart"), "bölümün stil kuralları da çizilmez");
-        doc.Head!.QuerySelectorAll("script").Should().BeEmpty("ilk çizimin head betiği (belge köküne \"js\") da çizilmez");
+        doc.Head!.QuerySelectorAll("script").Should().BeEmpty(
+            "ilk çizimin head betiği (belge köküne \"js\", belge üzerinde change dinleyicisi) da çizilmez");
 
         var tckn = doc.QuerySelectorAll("[name='Input.Tckn']").Should().ContainSingle("TC Kimlik No tek alan").Subject;
         var field = tckn.ParentElement!;
@@ -498,8 +499,9 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
         var headScript = head.QuerySelectorAll("script").Should().ContainSingle("head'de yalnız ilk çizim betiği").Subject;
         head.FirstElementChild!.GetAttribute("charset").Should().Be("utf-8");
         head.FirstElementChild.NextElementSibling.Should().BeSameAs(headScript, "betik head'in başında: meta charset'in ardında");
-        Text(headScript).Should().Be("if (document.addEventListener) document.documentElement.className += ' js';",
-            "betik yalnız sınıfı koyar; bölümün betiğini koşamayacak kadar eski tarayıcıda koymaz (iki taraf görünür kalır)");
+        Text(headScript).Should().StartWith("if (document.addEventListener) { document.documentElement.className += ' js'; ",
+            "betik önce sınıfı koyar; bölümün betiğini koşamayacak kadar eski tarayıcıda koymaz (iki taraf görünür kalır). "
+            + $"Betiğin tamamı (change dinleyicisi dahil) {nameof(Head_betigi_yuklenirken_secimi_bolum_kokune_yazar)}'da birebir");
         headScript.Attributes.Select(a => a.Name).Should().BeEmpty("sayfanın öbür betikleri gibi: CSP 'unsafe-inline', nonce yok");
         var scriptAt = html.IndexOf("document.documentElement.className += ' js'", StringComparison.Ordinal);
         scriptAt.Should().BePositive();
@@ -543,6 +545,65 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
         foreach (var (kind, same) in new[] { (personal, "true"), (personal, "false"), (company, "true"), (company, "false") })
             HiddenParts(false, kind, same).Should().BeEmpty(
                 $"\"js\" sınıfı yokken ({kind}, aynı={same}) hiçbir kap gizlenmez: JS kapalıyken iki taraf görünür");
+    }
+
+    /// <summary>Yükleme sürerken dokunulan seçim hemen görünür (Görev 12 uçtan uca turu, B5 incelemesi): bölümün ardındaki
+    /// betik ancak bölümün sonunda koşar; ona dek tür radyosunun ve "aynı" kutusunun change'ini dinleyen yoktu, Kurumsal'a
+    /// dokunan kullanıcı TC Kimlik No'yu görmeye devam ediyordu (head kuralları sunucunun bastığı data-kind'ı okur). head
+    /// betiği bu yüzden belge üzerinde, yakalama evresinde (üçüncü değişken true) tek bir change dinleyicisi kurar: türün iki
+    /// radyosundan biri değişince kökün data-kind'ını, "aynı" kutusu değişince data-same'ini yazar. Öğe henüz yoksa sessizce
+    /// geçer: kök yoksa erken döner; ayrıştırılmamış radyo ya da kutu olayın hedefi olamaz (null'la eşitlik tutmaz), Kurumsal
+    /// radyosu henüz yoksa tür Bireysel yazılır. Değerler sunucunun bastığı biçimde, bölümün ardındaki betiğin (paintParts) ve
+    /// syncInvoice'ın kuralıyla aynı (onların ifadeleri <see cref="Ilk_cizim_betigi_bolumun_ardinda_uc_kabin_gorunurlugunu_atar"/>
+    /// ve <see cref="Asil_betik_secimi_bolum_kokune_yazar_taslaktan_sonra"/>'da): onlar sonra aynı değeri yeniden yazar, çift
+    /// yazım zararsız. Dinleyici hidden'a, disabled'a ve sınıfa dokunmaz; sınıf gibi yalnız addEventListener'ı olan tarayıcıda
+    /// kurulur. Betik yorumsuz: boşluk tekleşince satır sınırı kaybolur. JS motoru yok: metin birebir; hedeflediği kimlikler
+    /// çizilen belgede bölüm kökü, türün iki radyosu ve "aynı" kutusu.</summary>
+    [Fact]
+    public async Task Head_betigi_yuklenirken_secimi_bolum_kokune_yazar()
+    {
+        var (slug, _) = await SeedAsync(_factory);
+        var doc = await GetPageAsync(_factory, slug);
+        var text = Text(doc.Head!.QuerySelectorAll("script").Should().ContainSingle("head'de yalnız ilk çizim betiği").Subject);
+
+        var root = VarOf(text, "invoiceSection");
+        var personal = VarOf(text, "kindPersonal");
+        var company = VarOf(text, "kindCompany");
+        var same = VarOf(text, "Input_InvoiceAddressSameAsShipping");
+        var listener = Regex.Match(text, "document\\.addEventListener\\('change', function \\((?<e>\\w+)\\) \\{");
+        listener.Success.Should().BeTrue("belge üzerinde change dinleyicisi olmalı:\n" + text);
+        var e = listener.Groups["e"].Value;
+        var (c, p) = (IntakeFormModel.InvoiceKindCompany, IntakeFormModel.InvoiceKindPersonal);
+        text.Should().Be(
+            "if (document.addEventListener) { document.documentElement.className += ' js'; "
+            + $"document.addEventListener('change', function ({e}) {{ "
+            + $"var {root} = document.getElementById('invoiceSection'); var {personal} = document.getElementById('kindPersonal'); "
+            + $"var {company} = document.getElementById('kindCompany'); "
+            + $"var {same} = document.getElementById('Input_InvoiceAddressSameAsShipping'); "
+            + $"if (!{root}) return; "
+            + $"if ({e}.target === {personal} || {e}.target === {company}) "
+            + $"{root}.setAttribute('data-kind', {company} && {company}.checked ? '{c}' : '{p}'); "
+            + $"if ({e}.target === {same}) {root}.setAttribute('data-same', {same}.checked ? 'true' : 'false'); "
+            + "}, true); }",
+            "sınıf bir kez konur; dinleyici yalnız türün radyosu değişince data-kind'ı, \"aynı\" kutusu değişince data-same'i "
+            + "bölümün betiğinin kuralıyla yazar, başka hiçbir şeye dokunmaz");
+        text.Should().EndWith("}, true); }", "dinleyici yakalama evresinde: hedefin kendi dinleyicilerinden önce koşar, "
+            + "kabarcık evresinde durdurulan bir olayda da kök güncellenir");
+        text.Should().NotContain("//").And.NotContain("/*", "betikte yorum yok; açıklaması çizilmeyen Razor yorumunda");
+
+        // Hedeflediği kimlikler bölümün öğeleri: kök, türün iki radyosu (Bireysel, Kurumsal) ve "aynı" kutusu, hepsi kökün içinde.
+        var section = doc.QuerySelectorAll("#invoiceSection").Should().ContainSingle("bölüm kökü").Subject;
+        doc.QuerySelectorAll("[name='Input.InvoiceKind']").Select(r => r.Id).Should()
+            .Equal(new[] { "kindPersonal", "kindCompany" }, "türün iki radyosu var, dinleyici ikisini de hedefliyor");
+        foreach (var (id, value) in new[] { ("kindPersonal", p), ("kindCompany", c) })
+        {
+            var radio = Input(doc, id);
+            radio.Type.Should().Be("radio", id);
+            radio.Value.Should().Be(value, $"{id}: data-kind'a yazılan değer radyonun değeri");
+            AncestorsAndSelf(radio).Should().Contain(section, $"{id} bölüm kökünün içinde");
+        }
+        Checkbox(section, "Input.InvoiceAddressSameAsShipping").Id.Should()
+            .Be("Input_InvoiceAddressSameAsShipping", "dinleyici \"aynı\" kutusunu bu kimlikle buluyor; kutu kökün içinde");
     }
 
     /// <summary>Asıl betiğin syncInvoice'ı da kökün özniteliklerini seçime göre yazar (head kuralları onlarla gizler): taslaktan
@@ -684,7 +745,8 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
     /// de saydığı için ayna şart). İletiler betikte tam metin dize olarak durur, parça birleştirmeyle değil. VKN/TCKN'nin altı
     /// iletisi vergi nosunun aynası taxNoError'un içinde aranır: şahıs şirketinin iki TCKN iletisi Bireysel tarafın
     /// tcknError'undakilerle harfi harfine aynı (Görev 12 uçtan uca turu), betiğin tamamında aramak taxNoError'da eski metin
-    /// kalsa da geçerdi.</summary>
+    /// kalsa da geçerdi. Uzunluk iletisi de 11 haneyi aynı yazımla anar ("TC Kimlik No", alanın etiketi); taxNoError'da eski
+    /// küçük harfli yazım ("TC kimlik no") hiçbir iletide kalmaz.</summary>
     [Fact]
     public async Task Istemci_aynasi_sunucunun_iletilerini_birebir_tasir()
     {
@@ -700,6 +762,9 @@ public sealed class IntakeFormCompanyInvoicePageTests : IClassFixture<CompanyInv
                      VknValidator.VknInvalidMessage, VknValidator.SoleLeadingZeroMessage, VknValidator.SoleInvalidMessage,
                  })
             taxNoError.Should().Contain($"'{message}'", $"taxNoError sunucunun iletisini birebir taşır: {message}");
+        Regex.Matches(taxNoError, "\\btc kimlik no\\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
+            .Select(m => m.Value).Should().NotBeEmpty().And.OnlyContain(v => v == "TC Kimlik No",
+                "taxNoError'da eski yazım (\"TC kimlik no\") kalmaz: üç ileti de alanın etiketindeki yazımla");
         foreach (var message in new[]
                  {
                      CompanyInvoiceRules.TaxOfficeRequiredMessage, CompanyInvoiceRules.TitleRequiredMessage,

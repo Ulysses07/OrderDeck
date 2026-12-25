@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using FluentAssertions;
 using OrderDeck.LicenseServer.Services.IntakeForm;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
@@ -87,6 +88,27 @@ public class VknValidatorTests
         VknValidator.SoleLeadingZeroMessage.Should().Be(TcknValidator.Validate(leadingZero));
         TcknValidator.Validate(badCheckDigit).Should().NotBeNull("Bireysel taraf da kontrol hanesi tutmayanı reddeder");
         VknValidator.SoleInvalidMessage.Should().Be(TcknValidator.Validate(badCheckDigit));
+    }
+
+    // Numarayı anan her ileti, uzunluk iletisi dahil, alanın etiketindeki ve Bireysel tarafın iletilerindeki yazımı
+    // kullanır: "TC Kimlik No" (Görev 12 uçtan uca turu; uzunluk iletisinde önce "TC kimlik no"). Büyük/küçük harf
+    // duyarsız arama farklı yazılmış her geçişi yakalar.
+    [Fact]
+    public void TC_Kimlik_No_her_iletide_ayni_yazimla_gecer()
+    {
+        var messages = new[]
+        {
+            VknValidator.RequiredMessage, VknValidator.DigitsMessage, VknValidator.LengthMessage,
+            VknValidator.VknInvalidMessage, VknValidator.SoleLeadingZeroMessage, VknValidator.SoleInvalidMessage,
+        };
+        var mentions = messages
+            .SelectMany(m => Regex.Matches(m, "\\btc kimlik no\\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+            .Select(m => m.Value)
+            .ToList();
+
+        mentions.Should().HaveCount(3, "uzunluk iletisi ve şahıs şirketinin iki TCKN iletisi numarayı anar");
+        mentions.Should().OnlyContain(v => v == "TC Kimlik No", "hepsi alanın etiketindeki yazımla");
+        VknValidator.LengthMessage.Should().Contain("11 haneli TC Kimlik No", "uzunluk iletisi 11 haneyi böyle anar");
     }
 
     // i. hane = i: her konumda t = 9 ve t·2^(9−i) 9'a bölünür, "x = 9" dalı çalışır
@@ -189,7 +211,7 @@ public class VknValidatorTests
         VknValidator.RequiredMessage.Should().Be("VKN/TCKN gerekli.");
         VknValidator.DigitsMessage.Should().Be("VKN/TCKN yalnız rakam olmalı.");
         VknValidator.LengthMessage.Should().Be(
-            "VKN/TCKN şirkette 10 hane, şahıs şirketinde 11 haneli TC kimlik no olmalı.");
+            "VKN/TCKN şirkette 10 hane, şahıs şirketinde 11 haneli TC Kimlik No olmalı.");
         VknValidator.VknInvalidMessage.Should().Be(
             "Vergi numarası geçersiz görünüyor. Vergi levhanızdaki numarayı kontrol edin.");
         VknValidator.SoleLeadingZeroMessage.Should().Be("TC Kimlik No 0 ile başlayamaz.");

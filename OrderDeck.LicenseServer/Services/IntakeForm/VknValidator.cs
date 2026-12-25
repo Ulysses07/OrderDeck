@@ -18,8 +18,10 @@ public static class VknValidator
 
     public const string DigitsMessage = "VKN/TCKN yalnız rakam olmalı.";
 
+    // Numarayı anan iletiler (bu ve aşağıdaki iki TCKN iletisi) alanın etiketindeki yazımı kullanır: "TC Kimlik No"
+    // (Görev 12 uçtan uca turu).
     public const string LengthMessage =
-        "VKN/TCKN şirkette 10 hane, şahıs şirketinde 11 haneli TC kimlik no olmalı.";
+        "VKN/TCKN şirkette 10 hane, şahıs şirketinde 11 haneli TC Kimlik No olmalı.";
 
     public const string VknInvalidMessage =
         "Vergi numarası geçersiz görünüyor. Vergi levhanızdaki numarayı kontrol edin.";

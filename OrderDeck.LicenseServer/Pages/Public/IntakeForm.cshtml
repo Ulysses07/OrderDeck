@@ -30,8 +30,27 @@
            data-kind / data-same öznitelikleriyle seçilmeyen tarafı ve ayrı fatura adresini ilk boyamadan gizler. JS kapalıyken
            (ya da betiği koşamayan çok eski tarayıcıda) sınıf konmaz, iki taraf görünür kalır (spec §6: karar sunucunun). Düz
            satır içi betik: CSP script-src iki alan adında da 'unsafe-inline' (deploy/Caddyfile). Anahtar kapalıyken basılmaz
-           (sayfa bugünkü HTML). *@
-        <script>if (document.addEventListener) document.documentElement.className += ' js';</script>
+           (sayfa bugünkü HTML).
+           Yükleme sürerken (bölümün betiği daha koşmamışken) seçime dokunulursa doğru taraf hemen görünsün (Görev 12 uçtan
+           uca turu): betik belge üzerinde, yakalama evresinde tek bir change dinleyicisi de kurar. Türün radyosu değişince
+           kökün data-kind'ını, "aynı" kutusu değişince data-same'ini bölümün betiğinin kuralıyla yazar; öğe henüz yoksa
+           sessizce geçer (kök yoksa döner, ayrıştırılmamış öğe olayın hedefi olamaz). hidden'a ve disabled'a dokunmaz.
+           Bölümün betiği ve syncInvoice sonra aynı öznitelikleri aynı değerle yeniden yazar: çift yazım zararsız. *@
+        <script>
+        if (document.addEventListener) {
+            document.documentElement.className += ' js';
+            document.addEventListener('change', function (e) {
+                var section = document.getElementById('invoiceSection');
+                var personal = document.getElementById('kindPersonal');
+                var company = document.getElementById('kindCompany');
+                var same = document.getElementById('Input_InvoiceAddressSameAsShipping');
+                if (!section) return;
+                if (e.target === personal || e.target === company)
+                    section.setAttribute('data-kind', company && company.checked ? 'company' : 'personal');
+                if (e.target === same) section.setAttribute('data-same', same.checked ? 'true' : 'false');
+            }, true);
+        }
+        </script>
     }
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>@ViewData["Title"]</title>
@@ -187,9 +206,9 @@
            tarayıcılarda (:has öncesi sürümler, ör. Firefox ESR 115), prototipten bilinçli görsel sapma, kabul. [hidden]
            kuralları .yt-confirm[hidden] emsali: bir yazar kuralının display'i tarayıcının [hidden] kuralını ezmesin;
            bölümün taraflarını betik gizliyor. ".js" kuralları ilk çizimin (head'in başındaki betik): seçilmeyen tarafı bölüm
-           kökünün data-kind / data-same özniteliğiyle, içerik ayrıştırılmadan gizler; öznitelikleri bölümün ardındaki betik ve
-           syncInvoice seçim değişince günceller. :has'sız, her tarayıcının tanıdığı seçiciler; supports ve media bloklarının
-           dışında.
+           kökünün data-kind / data-same özniteliğiyle, içerik ayrıştırılmadan gizler; öznitelikleri seçim değişince head
+           betiğinin change dinleyicisi (yükleme sürerken de), bölümün ardındaki betik ve syncInvoice günceller. :has'sız, her
+           tarayıcının tanıdığı seçiciler; supports ve media bloklarının dışında.
            Telefonda (kart 480 pikselden dar) Kurumsal tarafın iki üst satırı tek sütun: Firma Adı tam genişlik, VKN'nin uzun
            iletisi dar sütunda dört satıra kırılmaz (Görev 12 uçtan uca turu). Ayrı fatura adresinin il | ilçe satırı kargo
            adresininki gibi iki sütun kalır. *@
@@ -583,7 +602,8 @@ else
                        disabled'a dokunmaz. Aynı kuralla iki radyonun ve "aynı" kutusunun change'ine de bağlanır (F2S
                        incelemesi K2): asıl betik oraya varmadan düşerse de Kurumsal'a dokunmak Kurumsal alanlarını açar
                        (öznitelik güncellenmeseydi head kuralı açmazdı; disabled'a yine dokunmaz, karar sunucunun). Asıl betik
-                       koşarsa syncInvoice aynı change'lerde her şeyi kurar; iki dinleyici aynı değerleri atar, zararsız.
+                       koşarsa syncInvoice aynı change'lerde her şeyi kurar. Bu betik koşmadan önceki dokunuşu head betiğinin
+                       belge üzerindeki dinleyicisi karşılar (kökün iki özniteliği); üç dinleyici aynı değerleri atar, zararsız.
                        Sayfanın öbür betikleri gibi düz satır içi betik: nonce yok, CSP script-src 'unsafe-inline'
                        (deploy/Caddyfile). *@
                     <script>
@@ -1298,7 +1318,7 @@ else
             if (v.charAt(0) === '0') return 'TC Kimlik No 0 ile başlayamaz.';
             return tcknError(v) ? 'TC Kimlik No geçersiz. Kimliğindeki numarayı kontrol et.' : '';
         }
-        return 'VKN/TCKN şirkette 10 hane, şahıs şirketinde 11 haneli TC kimlik no olmalı.';
+        return 'VKN/TCKN şirkette 10 hane, şahıs şirketinde 11 haneli TC Kimlik No olmalı.';
     }
 
     if (invoiceOn) {
