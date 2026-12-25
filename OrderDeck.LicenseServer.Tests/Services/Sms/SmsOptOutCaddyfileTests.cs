@@ -25,20 +25,28 @@ public sealed class SmsOptOutCaddyfileTests
         return m.Groups[1].Value;
     }
 
+    /// <summary>Ana alan adındaki <c>handle /ret/*</c> bloğunun gövdesi.</summary>
+    private static string MainHandle()
+    {
+        var m = Regex.Match(Block("orderdeckapp.com"), @"handle /ret/\* \{([^}]*)\}");
+        m.Success.Should().BeTrue("ana alan adı /ret/* yolunu ayrıca ele almalı, yoksa istek statik siteye düşer");
+        return m.Groups[1].Value;
+    }
+
     [Fact]
     public void Ana_alan_adi_ret_yolunu_sunucuya_iletir()
-        => Block("orderdeckapp.com").Should().MatchRegex(
-            @"handle /ret/\* \{\s*reverse_proxy license-server:8080\s*\}");
+        => MainHandle().Should().Contain("reverse_proxy license-server:8080");
 
     [Fact]
     public void Ret_yolu_iki_hostta_da_gunluk_disi()
     {
-        var main = Block("orderdeckapp.com");
-        main.Should().MatchRegex(@"@sms_optout path /ret/\*");
-        main.Should().Contain("log_skip @sms_optout");
+        // Ana alan adı: /facebook/callback'teki gibi handle'ın içinde.
+        MainHandle().Should().MatchRegex(@"(?m)^\s*log_skip\s*$");
 
-        Regex.Match(Block("license.orderdeckapp.com"), @"(?m)^\s*@secret_urls path (.*)$")
-            .Groups[1].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Should().Contain("/ret/*");
+        // Lisans host'u: /ret/* yolunu kapsayan bir eşleştirici ve onun log_skip'i.
+        var license = Block("license.orderdeckapp.com");
+        var matcher = Regex.Match(license, @"(?m)^\s*@(\w+) path [^\n]*/ret/\*");
+        matcher.Success.Should().BeTrue("lisans host'unda /ret/* için eşleştirici olmalı");
+        license.Should().Contain($"log_skip @{matcher.Groups[1].Value}");
     }
 }
