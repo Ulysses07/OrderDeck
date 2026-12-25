@@ -39,28 +39,42 @@ export default function TermsTr() {
 
       <h2>2. Lisans modeli</h2>
       <ul>
-        <li>İlk kurulumda 14 gün ücretsiz tam deneme aktiftir, ödeme bilgisi istenmez.</li>
         <li>
-          OrderDeck lisansı tek seferlik ödemeyle <strong>ömür boyu kullanım hakkı</strong>{' '}
-          sağlar. Lisans aldığınız anda mevcut olan sürümü süresiz çalıştırma hakkına
-          sahip olursunuz.
+          {BRAND} lisansı <strong>süreli</strong> bir kullanım hakkıdır ve satın alan kişinin ya da
+          işletmenin {BRAND} hesabına tanımlanır. Lisansın süresi, kaç cihazda etkinleştirilebileceği
+          ve bedeli satın alırken bildirilir.
         </li>
         <li>
-          Tek lisans, tek makineye bağlıdır ve tek bir kullanıcı/işletme adınadır.
-          Aktarım panelden ayda 2 kez yapılabilir.
+          Uygulamayı ilk açtığınızda 14 günlük ücretsiz deneme başlar; ödeme bilgisi istenmez. Deneme
+          bilgisayara bağlıdır; uygulamayı silip yeniden kurmak süreyi baştan başlatmaz. Denemede canlı
+          yayın sohbeti yalnız Instagram'dan alınır; yayıncı paneli ve kayıt formu gibi lisansa bağlı
+          çevrimiçi hizmetler kullanılamaz.
         </li>
         <li>
-          <strong>Yıllık güncelleme + destek paketi (opsiyonel):</strong> Yeni özellikler,
-          üçüncü taraf platform değişikliklerinden kaynaklanan API tamirleri ve öncelikli
-          destek için yıllık abonelik paketi sunulur. İlk yıl lisans bedeline dahildir.
-          Sonraki yıllarda almak/almamak tamamen sizin tercihinizdir; almazsanız satın
-          aldığınız sürüm çalışmaya devam eder.
+          Deneme ya da lisans süresi bitince uygulama açılmaya devam eder ve kayıtlarınızı
+          görebilirsiniz; yayın başlatma, etiket basma ve çekiliş gibi işlemler ise kapanır. Lisans
+          süresi bitince lisansa bağlı çevrimiçi hizmetler de durur.
         </li>
         <li>
-          Güncelleme paketi alınmadığı takdirde uygulamanın <strong>üçüncü taraf platform
-          entegrasyonlarının</strong> (Instagram/TikTok/Facebook/YouTube) ileride çalışmaya
-          devam edeceği taahhüt edilmez; platformlar değiştiğinde tamiri yeni paketle
-          gelir.
+          Uygulama lisansı internet üzerinden doğrular. 14 günden uzun süre doğrulayamazsa yine bu
+          kısıtlı kullanıma geçer.
+        </li>
+        <li>
+          Sürenin bitmesi bilgisayarınızdaki kayıtları silmez. Sunucudaki bazı veriler, örneğin banka
+          bağlantısının verileri, lisans bittikten sonra{' '}
+          <a href="/gizlilik-politikasi/">Gizlilik Politikası</a> sayfasında yazan sürelerle silinir.
+          Lisansı yenilediğinizde kısıtlama kalkar ve aynı cihazda kayıtlarınızla devam edersiniz.
+        </li>
+        <li>
+          Etkinleştirme sayısı dolduysa, lisansı yeni bir cihazda kullanmak için eski cihazın
+          etkinleştirmesinin kaldırılması gerekir. Bunun için{' '}
+          <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> adresine yazın; kaldırmayı {BRAND}{' '}
+          yöneticisi yapar. Bir bilgisayardaki her Windows kullanıcı hesabı ayrı bir cihazdır;
+          Windows'u yeniden kurmak da yeni bir cihaz sayılır.
+        </li>
+        <li>
+          Lisans süresince çıkan güncellemeler lisansa dahildir ve uygulamanın içinden kurulur. Bazı
+          çevrimiçi özellikler eski sürümlerde çalışmayabilir; bu durumda uygulama güncellemenizi ister.
         </li>
         <li>İade politikası: ilk ödeme tarihinden itibaren 14 gün içinde tam iade.</li>
       </ul>
