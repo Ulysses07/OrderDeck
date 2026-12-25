@@ -61,4 +61,10 @@ public sealed class SmsCampaignRecipient
     public string? ProviderJobId { get; set; }
 
     public DateTimeOffset? SentAt { get; set; }
+
+    /// <summary>İSKELET — Task 1'de belgelenir.</summary>
+    public string? OptOutCode { get; set; }
+
+    /// <summary>İSKELET — Task 1'de belgelenir.</summary>
+    public DateTimeOffset? OptedOutAt { get; set; }
 }

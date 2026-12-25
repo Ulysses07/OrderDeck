@@ -44,6 +44,9 @@ public sealed class SmsCampaign
     /// </summary>
     public Guid? ClientRequestId { get; set; }
 
+    /// <summary>İSKELET — Task 1'de belgelenir.</summary>
+    public string? SenderHeader { get; set; }
+
     public Guid CreatedByCustomerId { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
