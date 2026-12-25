@@ -122,7 +122,7 @@ export const en: Messages = {
       },
       {
         q: 'How does the trial work?',
-        a: 'A 14-day free trial starts the first time you open the app; during the trial, live chat comes from Instagram only. When it expires, the app drops to read-only mode if you don\'t purchase a license — your existing labels are preserved but you can\'t start new sessions.',
+        a: 'A 14-day free trial starts the first time you open the app. During the trial you can try the features that run on your computer. Live chat is not received from any platform during this period; online services tied to a license, such as the broadcaster panel and the registration form, are not available either. When it expires, if you do not buy a license, actions such as starting a stream, printing labels and running giveaways are disabled; you can still view your records.',
       },
       {
         q: 'Can I run my license on multiple machines?',

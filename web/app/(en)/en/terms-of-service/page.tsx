@@ -47,9 +47,10 @@ export default function TermsEn() {
         <li>
           A 14-day free trial starts the first time you open the application; no payment information
           is required. The trial is tied to the computer: uninstalling and reinstalling the application
-          does not restart it. During the trial, live-stream chat is received from Instagram only, and
-          online services tied to a license, such as the broadcaster panel and the registration form,
-          are not available.
+          does not restart it. During the trial you can try the features that run on your computer.
+          Live-stream chat is not received from any platform during this period; online services
+          tied to a license, such as the broadcaster panel and the registration form, are not
+          available either.
         </li>
         <li>
           When the trial or the license term ends, the application still opens and you can still view
@@ -57,12 +58,12 @@ export default function TermsEn() {
           disabled. When the license term ends, the online services tied to the license also stop.
         </li>
         <li>
-          The application verifies the license over the internet. If it cannot verify it for more than
-          14 days, it also switches to this restricted mode.
+          The application regularly verifies the license over the internet; if the license cannot be
+          verified, the application may switch to this restricted mode.
         </li>
         <li>
           The end of the term does not delete the records on your computer. Some data on the server,
-          such as the data of the bank connection, is deleted after the license ends, within the
+          such as the data of the bank connection, is deleted after the license ends, according to the
           periods stated in the <a href="/en/privacy-policy/">Privacy Policy</a>. When you renew the
           license, the restrictions are lifted and you continue on the same device with your records.
         </li>

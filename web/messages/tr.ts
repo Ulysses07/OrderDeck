@@ -119,7 +119,7 @@ export const tr = {
       },
       {
         q: 'Deneme süresi nasıl çalışıyor?',
-        a: 'Uygulamayı ilk açtığında 14 gün ücretsiz deneme başlar; denemede canlı yayın sohbeti yalnız Instagram\'dan gelir. Süre dolduğunda lisans almazsan uygulama salt-okunur moda geçer; eski etiketlerin korunur ama yeni yayın açamazsın.',
+        a: 'Uygulamayı ilk açtığında 14 gün ücretsiz deneme başlar. Denemede bilgisayarında çalışan özellikleri deneyebilirsin. Canlı yayın sohbeti bu sürede hiçbir platformdan gelmez; yayıncı paneli ve kayıt formu gibi lisansa bağlı çevrimiçi hizmetler de kullanılamaz. Süre dolduğunda lisans almazsan yayın başlatma, etiket basma ve çekiliş gibi işlemler kapanır; kayıtlarını görmeye devam edersin.',
       },
       {
         q: 'Lisans birden fazla makinede çalışır mı?',

@@ -46,9 +46,10 @@ export default function TermsTr() {
         </li>
         <li>
           Uygulamayı ilk açtığınızda 14 günlük ücretsiz deneme başlar; ödeme bilgisi istenmez. Deneme
-          bilgisayara bağlıdır; uygulamayı silip yeniden kurmak süreyi baştan başlatmaz. Denemede canlı
-          yayın sohbeti yalnız Instagram'dan alınır; yayıncı paneli ve kayıt formu gibi lisansa bağlı
-          çevrimiçi hizmetler kullanılamaz.
+          bilgisayara bağlıdır; uygulamayı silip yeniden kurmak süreyi baştan başlatmaz. Denemede
+          uygulamanın bilgisayarınızda çalışan özelliklerini deneyebilirsiniz. Bu sürede canlı yayın
+          sohbeti hiçbir platformdan alınmaz; yayıncı paneli ve kayıt formu gibi lisansa bağlı çevrimiçi
+          hizmetler de kullanılamaz.
         </li>
         <li>
           Deneme ya da lisans süresi bitince uygulama açılmaya devam eder ve kayıtlarınızı
@@ -56,8 +57,8 @@ export default function TermsTr() {
           süresi bitince lisansa bağlı çevrimiçi hizmetler de durur.
         </li>
         <li>
-          Uygulama lisansı internet üzerinden doğrular. 14 günden uzun süre doğrulayamazsa yine bu
-          kısıtlı kullanıma geçer.
+          Uygulama lisansı düzenli olarak internet üzerinden doğrular; doğrulama yapılamazsa bu kısıtlı
+          kullanıma geçebilir.
         </li>
         <li>
           Sürenin bitmesi bilgisayarınızdaki kayıtları silmez. Sunucudaki bazı veriler, örneğin banka

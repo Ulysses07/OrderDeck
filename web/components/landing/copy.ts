@@ -152,7 +152,7 @@ export const landingCopy = {
     },
     trust: [
       ['Yerel ve gizli', 'Ham sohbet akışı senin makinende kalır ve uygulama kapanınca silinir. Sunucuya yalnız siparişe dönüştürdüğün yorumlar, sipariş kaydının parçası olarak gider.', null],
-      ['Yedekleme & geri yükleme', 'Veriyi yedekle, geri yükle, lisansı başka makineye taşı. Arıza senin işini durdurmaz.', null],
+      ['Yedekleme & geri yükleme', 'Veriyi yedekle, yeni bilgisayarda geri yükle. Cihaz değiştirirken eski cihazın etkinleştirmesini biz kaldırırız. Arıza senin işini durdurmaz.', null],
       ['Otomatik güncelleme', 'Yeni sürümler uygulama içinden gelir. Sen sadece yayına bak.', null],
       ['Toplu SMS kampanyaları', 'Müşteri listene tek tıkla toplu SMS kampanyası gönder.', null],
     ],
@@ -175,7 +175,7 @@ export const landingCopy = {
       ['Hangi yazıcılar destekleniyor?', 'Windows üzerinde tanımlı her termal etiket yazıcısı çalışır. Geliştirme sırasında Argox, Zebra ve TSC modelleriyle test edildi.'],
       ['Yayın platformları için ek hesap/API anahtarı gerekiyor mu?', 'Hayır. Ayrı bir API anahtarı oluşturman ya da geliştirici hesabı açman gerekmez; bağlanmak istediğin platform hesaplarınla giriş yapıp yayına başlarsın.'],
       ['Mesajlar bir yerde saklanıyor mu?', 'Ham chat akışı saklanmaz: mesajlar yalnızca senin makinende, son 500 mesaja kadar bellekte tutulur ve uygulama kapanınca silinir; toplu olarak OrderDeck sunucularına gönderilmez. Tek istisna, siparişe/etikete dönüştürdüğün yorumlar: o yorumun metni sipariş kaydının parçası olarak saklanır ve sipariş verisiyle birlikte sunucuya aktarılır.'],
-      ['Deneme süresi nasıl çalışıyor?', 'Uygulamayı ilk açtığında 14 gün ücretsiz deneme başlar; denemede canlı yayın sohbeti yalnız Instagram’dan gelir. Süre dolunca lisans almazsan uygulama salt-okunur moda geçer; eski etiketlerin korunur ama yeni yayın açamazsın.'],
+      ['Deneme süresi nasıl çalışıyor?', 'Uygulamayı ilk açtığında 14 gün ücretsiz deneme başlar. Denemede bilgisayarında çalışan özellikleri deneyebilirsin. Canlı yayın sohbeti bu sürede hiçbir platformdan gelmez; yayıncı paneli ve kayıt formu gibi lisansa bağlı çevrimiçi hizmetler de kullanılamaz. Süre dolunca lisans almazsan yayın başlatma, etiket basma ve çekiliş gibi işlemler kapanır; kayıtlarını görmeye devam edersin.'],
       ['Lisans birden fazla makinede çalışır mı?', 'Lisansın kaç cihazda etkinleştirilebileceği satın alırken bildirilir. Cihaz değiştirmek için bize yaz; eski cihazın etkinleştirmesini biz kaldırırız.'],
     ] as [string, string][],
     download: {
@@ -370,7 +370,7 @@ export const landingCopy = {
     },
     trust: [
       ['Local and private', 'The raw chat stream stays on your machine and is wiped when the app closes. Only comments you convert into orders travel to the server, as part of the order record.', null],
-      ['Backup & restore', 'Back up data, restore it, move your license to another machine. A breakdown won’t stop your work.', null],
+      ['Backup & restore', 'Back up your data and restore it on a new computer. When you switch devices, we remove the activation on the old one. A breakdown won’t stop your work.', null],
       ['Automatic updates', 'New versions arrive from inside the app. You just focus on the stream.', null],
       ['Bulk SMS campaigns', 'Send bulk SMS campaigns to your customer list in one click.', null],
     ],
@@ -393,7 +393,7 @@ export const landingCopy = {
       ['Which printers are supported?', 'Every thermal label printer installed on Windows works. It was tested with Argox, Zebra and TSC models during development.'],
       ['Do I need an extra account/API key for the platforms?', 'No. You don’t need to create a separate API key or developer account; you sign in with the platform accounts you want to connect and start streaming.'],
       ['Are messages stored anywhere?', 'The raw chat stream is not stored: messages are kept only on your machine, up to the last 500 in memory, and wiped when the app closes; the stream is never sent to OrderDeck servers in bulk. The one exception is comments you convert into an order/label: that comment\'s text is kept as part of the order record and transferred to the server together with the order data.'],
-      ['How does the trial work?', 'A 14-day free trial starts the first time you open the app; during the trial, live chat comes from Instagram only. When it ends, if you don’t buy a license the app switches to read-only; your old labels are kept but you can’t open new streams.'],
+      ['How does the trial work?', 'A 14-day free trial starts the first time you open the app. During the trial you can try the features that run on your computer. Live chat is not received from any platform during this period; online services tied to a license, such as the broadcaster panel and the registration form, are not available either. When it ends, if you do not buy a license, actions such as starting a stream, printing labels and running giveaways are disabled; you can still view your records.'],
       ['Does a license work on more than one machine?', 'The number of devices a license can be activated on is stated at purchase. To switch devices, write to us and we remove the activation on the old device.'],
     ] as [string, string][],
     download: {
