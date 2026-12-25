@@ -2,8 +2,8 @@
 
 Tarih: 2026-12-25. Durum: **TASLAK, Burak'ın onayını bekliyor.** Dal
 `docs/sms-kampanya-m8-icerik` (origin/master `69dad8f2` üstünden). Onaydan önce
-kod yok. Bağlantılı tasarım: kampanya SMS'inde ret bağlantısı
-(`feat/iys-sms-ret-baglantisi`, `be137be0`, yerel dal).
+kod yok. Bağlantılı iş: kampanya SMS'inde ret bağlantısı, uygulandı, DRAFT
+PR #618 (`feat/iys-sms-ret-baglantisi`). Bu tasarım onun üstüne kurulur.
 
 ## 1. Neden
 
@@ -30,6 +30,11 @@ kullanılmadı; açık ilk kampanyadan önce kapanmalı.
 - Netgsm kaydı (`PanelNetgsmAccountController.SaveAsync`) her kayıtta satırı
   önce `Failed` yapıp İYS'ye yeniden doğrulatır. Satırın `UpdatedAt`'i
   eşzamanlılık jetonu; gönderim işi de onu okuyor.
+- #618 (DRAFT): ret satırını tek kuran yer `SmsOptOutLinks`. `Compose(gövde,
+  kod)` = gövde + `\n` + `Ret: {adres}/ret/{kod}`; `SegmentsFor(gövde)` segmenti
+  satır dahil sayar. Gönderim işi `Compose`'u, önizleme ve kampanya açılışı
+  `SegmentsFor`'u çağırıyor. Kampanya `SenderHeader`'ı kopyalıyor; göç
+  `20261225133408_SmsOptOutLink`.
 
 ## 3. Kural
 
@@ -106,7 +111,7 @@ MERSIS:0XXXXXXXXXXXXXXX Tel:0XXXXXXXXXX
 Ret: orderdeckapp.com/ret/Ab3dE9xK
 ```
 
-Üçüncü satır ret tasarımının satırı. Esnafta ikinci satır
+Üçüncü satır #618'in ret satırı. Esnafta ikinci satır
 `Ad Soyad VKN:XXXXXXXXXX Tel:0XXXXXXXXXX` olur (TCKN seçilmişse `TCKN:` ve 11
 hane).
 
@@ -120,19 +125,24 @@ hane).
   Ret satırı en sonda kalmalı: operatörün eklediği B00x kodu bağlantıya
   yapışıyor ve ret tasarımı bunu kodun ilk 8 karakterini okuyarak çözüyor.
 
-### 6.2 Tek yazıcı (ret tasarımıyla ortak)
+### 6.2 Tek yazıcı (#618'in üstüne)
 
-- Ret tasarımının "satırı tek bir yer kurar" dediği yer `CampaignSmsText`
-  (`Services/Sms`). İbare, gövde, kimlik satırı ve ret satırı orada birleşir.
-  Önizleme, kampanya açılışı ve gönderim işi yalnız onu çağırır. Önizleme ret
-  kodu yerine aynı uzunlukta örnek kod kullanır.
+- Tek giriş `CampaignSmsText` (`Services/Sms`). İbareyi, gövdeyi ve kimlik
+  satırını kurar, `SmsOptOutLinks`'e gövde yerine
+  `Kampanya: <gövde>\n<kimlik satırı>` verir. Böylece ret satırı yapı gereği en
+  sonda kalır ve segment, `SmsOptOutLinks`'in aynı uzunluktaki örnek koduyla,
+  giden metnin aynısından sayılır.
+- Gönderim işi, önizleme ve kampanya açılışı `SmsOptOutLinks` yerine yalnız
+  `CampaignSmsText`'i çağırır. `SmsOptOutLinks` ret satırının ve kodun sahibi
+  olarak kalır.
 - Yapısal kilit: `ITenantSmsSender.SendAsync` düz `string` yerine yalnız
   `CampaignSmsText`'in üretebildiği bir tip alır (yapıcısı dışarı kapalı).
   İleride ticari SMS gönderen yeni bir yol yazıcıyı atlarsa derlenmez.
 - Kampanya açılırken kopya: `SmsCampaign.NatureLabel` ve
-  `SmsCampaign.SenderIdentityLine` (yalnız ekleme yapan göç; ret tasarımının
-  `SenderHeader` sütunuyla aynı göçe girebilir). Gönderim işi yalnız kopyayı
-  okur. Kimlik sonradan değişse de kampanya önizlenen metinle biter.
+  `SmsCampaign.SenderIdentityLine`, #618'in `SenderHeader`'ının yanına. Yalnız
+  ekleme yapan yeni bir göç, `20261225133408_SmsOptOutLink`'in üstüne.
+  Gönderim işi yalnız kopyayı okur. Kimlik sonradan değişse de kampanya
+  önizlenen metinle biter.
 - Kopya m.13/2 kaydının parçası: gövde, kopya ve alıcının ret kodu giden metnin
   tamamını verir. Kampanya satırıyla yaşar, onunla silinir
   (`IysDepartureRetentionJob` Faz 3).
@@ -203,20 +213,20 @@ adla 27.
 
 Tek SMS'e sığan en uzun gövde (tacir):
 
-| Metin | Bugün | Yalnız ret | m.8 | m.8 + ret |
-|---|---|---|---|---|
-| Türkçe harfsiz (GSM-7) | 160 | 125 | 110 | 75 |
-| Türkçe harfli | 70 | 35 | 20 | sığmaz |
+| Metin | Bugün (master) | Ret satırıyla (#618) | Ret + m.8 |
+|---|---|---|---|
+| Türkçe harfsiz (GSM-7) | 160 | 125 | 75 |
+| Türkçe harfli | 70 | 35 | sığmaz |
 
 İki SMS'e sığan en uzun gövde:
 
-| Metin | Bugün | Yalnız ret | m.8 | m.8 + ret |
-|---|---|---|---|---|
-| Türkçe harfsiz (GSM-7) | 306 | 271 | 256 | 221 |
-| Türkçe harfli | 134 | 99 | 84 | 49 |
+| Metin | Bugün (master) | Ret satırıyla (#618) | Ret + m.8 |
+|---|---|---|---|
+| Türkçe harfsiz (GSM-7) | 306 | 271 | 221 |
+| Türkçe harfli | 134 | 99 | 49 |
 
-Örnekler (m.8 + ret): 100 karakterlik Türkçe harfsiz metin 1 SMS'ten 2'ye, 65
-karakterlik Türkçe metin 1'den 3'e, 120 karakterlik Türkçe metin 2'den 4'e
+Örnekler, #618'e göre: 100 karakterlik Türkçe harfsiz metin 1 SMS'ten 2'ye, 65
+karakterlik Türkçe metin 2'den 3'e, 120 karakterlik Türkçe metin 3'ten 4'e
 çıkar. En büyük çarpan yine gövdedeki Türkçe harf; eklenen satırlar kodlamayı
 değiştirmez.
 
@@ -230,14 +240,15 @@ değiştirmez.
 | Esnafta numara | VKN ya da TCKN, ekranda VKN önerilir | Yönetmelik ikisini de sayıyor; TCKN her SMS'te görünecek. |
 | Ad soyad yazımı | Türkçe harfler sadeleşir (ş→s) | Sadeleşmezse adında Türkçe harf olan esnafın Türkçe harfsiz her mesajı Türkçe kodlamaya geçer; tek SMS'e sığan metin 160'tan 70'e iner. |
 | Giriş yeri | Panel, Netgsm kurulum ekranı, yalnız hesap sahibi | Eski WPF'in uyarısı zaten oraya yönlendiriyor. |
-| Ret işiyle sıra | Önce bu iş, ret satırı onun üstüne | Yazıcıyı ve tip kilidini bu iş kurar. |
 | Kimliğin ömrü | Netgsm hesabıyla birlikte; marka değişirse yeniden onay | Amaç bitince kişisel veri kalmasın; yeni marka başka bir şirketin olabilir. |
 | Önizleme ile Gönder arasında kimlik değişirse | Kabul edilir | Alıcı sayısı için bugün de böyle. Korumak iki API sözleşmesini değiştirir, eski WPF yine korumasız kalır. |
 
 ## 9. Testler (PR bunlarla, kırmızı başlar)
 
-1. Yazıcı: çıktı = `Kampanya: ` + gövde + `\n` + kimlik satırı (+ `\n` + ret
-   satırı). Eklenen her karakter GSM-7 temel alfabede; GSM-7 gövde GSM-7 kalır.
+1. Yazıcı: çıktı = `Kampanya: ` + gövde + `\n` + kimlik satırı + `\n` + ret
+   satırı; ret satırı en sonda. Eklenen her karakter GSM-7 temel alfabede;
+   GSM-7 gövde GSM-7 kalır. #618'in giden metin ve segment testleri yeni
+   yazıcıya göre güncellenir; `SmsOptOutLinksTests` olduğu gibi kalır.
 2. Sadeleştirme: Türkçe harfli ad GSM-7'ye iner; sadeleşmeyen karakter (emoji
    gibi) kayıtta reddedilir.
 3. Doğrulama: MERSİS 16 rakam; VKN ve TCKN kontrol basamağı; telefon; türe göre
@@ -259,6 +270,9 @@ yardımcısıyla üretilir. Gerçek ya da gerçek görünen numara ve ad yazılm
 
 ## 10. Yayına alma
 
+- Uygulama #618 birleştikten sonra güncel master'dan başlar. Daha önce
+  başlanırsa dal #618'in dalından açılır ve #618 birleşince master'a yeniden
+  tabanlanır (yığılmış PR tuzağı: zincirdeki PR master'a kendiliğinden girmez).
 - Sunucu ve panel aynı gün çıkar: kapı açıldığında panelde giriş yeri olmalı.
   WPF önizlemesi sonraki sürümle gelir. Toplu SMS kullanılmadığı için kapı
   bugün kimseyi durdurmaz.
