@@ -8,6 +8,10 @@
 
 License-server build artık CI tarafından (`.github/workflows/`) ghcr.io'a push'lanıyor; VPS `docker compose pull` ile yeni image'i alıp restart eder. Local source tree (`app/`) artık VPS'te gerekmiyor.
 
+> **Sunucu adresi:** Bu belgedeki `<VPS_ADRESI>` prod VPS'in adresidir. Gerçek
+> değer depo sahibinin yerel notlarında durur; depo herkese açık olduğu için
+> buraya yazılmaz.
+
 ### docker-compose.yml'ın sahibi CI (2026-08-22'den beri)
 
 `deploy/docker-compose.yml` her deploy'da VPS'e kopyalanır ve `/opt/orderdeck/docker-compose.yml` dosyasını **ezer**. VPS'te elle yapılan düzenlemeler bir sonraki master merge'inde kaybolur — değişiklik repo'da yapılmalı.
@@ -1060,8 +1064,8 @@ and fail with "table already exists".
 Apply once before the next deploy:
 
 ```bash
-scp deploy/bootstrap-migration-history.sql root@72.62.53.86:/tmp/
-ssh root@72.62.53.86
+scp deploy/bootstrap-migration-history.sql root@<VPS_ADRESI>:/tmp/
+ssh root@<VPS_ADRESI>
 docker cp /tmp/bootstrap-migration-history.sql orderdeck-sqlserver:/tmp/
 docker exec -i orderdeck-sqlserver /opt/mssql-tools18/bin/sqlcmd \
   -S localhost -U sa -P "$SQL_PASSWORD" -d OrderDeckLicense -C -No \
@@ -1075,7 +1079,7 @@ Idempotent — re-running is a no-op.
 After initial deploy, bootstrap the AES master key:
 
 ```bash
-ssh root@72.62.53.86
+ssh root@<VPS_ADRESI>
 /opt/orderdeck/setup-backup-key.sh
 ```
 
@@ -1226,8 +1230,9 @@ yaramazdı.
 # 1) Parolayı ÜRET ve ÖNCE parola yöneticine kaydet:
 openssl rand -base64 48
 
-# 2) Sonra VPS'e yaz:
-ssh root@72.62.53.86
+# 2) Sonra VPS'e yaz (<VPS_ADRESI>: gerçek adres depo sahibinin yerel
+#    notlarında, depoya yazılmaz):
+ssh root@<VPS_ADRESI>
 umask 077 && printf '%s' '<parola>' > /opt/orderdeck/.env-backup-pass
 
 # 3) Elle bir kez çalıştır ve log'a bak:
@@ -1390,5 +1395,5 @@ aws s3 rm s3://orderdeck-prod-backups/keys/    --recursive --exclude '*' --inclu
 
 ## DNS
 
-A record: `license.orderdeckapp.com` → VPS IP (72.62.53.86), TTL 300, NOT proxied.
+A record: `license.orderdeckapp.com` → VPS IP (`<VPS_ADRESI>`), TTL 300, NOT proxied.
 Caddy will automatically obtain the Let's Encrypt cert on first request once DNS resolves.

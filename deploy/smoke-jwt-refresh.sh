@@ -11,7 +11,7 @@
 # integration tests do.
 #
 # USAGE
-#   BASE_URL=https://license.orderdeckapp.com SQL_PASSWORD=... bash smoke-jwt-refresh.sh
+#   BASE_URL=https://license.orderdeckapp.com SSH_HOST=root@<VPS_ADRESI> SQL_PASSWORD=... bash smoke-jwt-refresh.sh
 #
 # REQUIREMENTS
 #   - curl, jq
@@ -22,7 +22,9 @@
 set -euo pipefail
 
 BASE_URL=${BASE_URL:-https://license.orderdeckapp.com}
-SSH_HOST=${SSH_HOST:-root@72.62.53.86}
+# No default on purpose: the real address lives in the owner's local notes,
+# never in this public repo.
+SSH_HOST=${SSH_HOST:?"SSH_HOST env var required, e.g. root@<VPS_ADRESI> (address: owner's local notes)"}
 SQL_CONTAINER=${SQL_CONTAINER:-orderdeck-sqlserver}
 SQL_DB=${SQL_DB:-OrderDeckLicense}
 

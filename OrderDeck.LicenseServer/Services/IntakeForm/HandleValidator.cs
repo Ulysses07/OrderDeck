@@ -7,13 +7,13 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// platformun kendi kurallarına göre doğrular.
 ///
 /// NEDEN: Form eskiden her şeyi kabul ediyordu; kullanıcılar kullanıcı adı
-/// yerine ad-soyad ("Musa Sevinç") ya da e-posta yazıyordu. Instagram
+/// yerine ad-soyad ("Örnek Ad") ya da e-posta yazıyordu. Instagram
 /// scraper'ı sohbet yazarını <c>^@?[a-z0-9._]+$</c> ile süzdüğü için böyle
 /// bir kayıt sohbetteki kişiyle ASLA eşleşemez — kayıt sessizce ölü doğuyor.
 /// Prod verisinde 924 Instagram kaydının 29'u bu yüzden eşleşmiyordu.
 ///
 /// FACEBOOK BİLEREK SERBEST: Facebook canlı yorumlarında DOM'dan gelen şey
-/// kullanıcı adı değil, kişinin GÖRÜNEN ADI ("Musa Sevinç"). 80 Facebook
+/// kullanıcı adı değil, kişinin GÖRÜNEN ADI ("Örnek Ad"). 80 Facebook
 /// kaydının 37'sinde boşluk, 46'sında Türkçe karakter var ve bunlar doğru
 /// veri. Buraya handle kuralı koymak Facebook eşleşmesini tamamen kırar.
 /// </summary>
@@ -37,8 +37,8 @@ public static class HandleValidator
 
     /// <summary>
     /// Baştaki <c>@</c>'leri ve dış boşlukları temizler. İÇ boşluk bilerek
-    /// KORUNUR: "Musa Sevinç" sessizce "MusaSevinç"e dönüşürse kullanıcı
-    /// hatayı göremez, üstelik "Musa Sevinc" gibi bir girdi geçerli görünen
+    /// KORUNUR: "Örnek Ad" sessizce "ÖrnekAd"a dönüşürse kullanıcı
+    /// hatayı göremez, üstelik "Ornek Ad" gibi bir girdi geçerli görünen
     /// ama var olmayan bir handle'a dönüşür. Boşluk kalsın ki doğrulama
     /// yakalayıp kullanıcıya söylesin.
     /// </summary>

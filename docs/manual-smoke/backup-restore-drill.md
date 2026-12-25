@@ -12,8 +12,11 @@ state. Run it weekly; treat a failure as a P1.
 
 ## Running the drill
 
+`<VPS_ADRESI>` is the prod server; the real address is in the owner's local
+notes, not in the repo.
+
 ```bash
-ssh root@72.62.53.86 'bash /opt/orderdeck/restore-test.sh'
+ssh root@<VPS_ADRESI> 'bash /opt/orderdeck/restore-test.sh'
 ```
 
 The script:
