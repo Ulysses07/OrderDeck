@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   description: `${BRAND} terms of service, license and liability terms.`,
 };
 
-const EFFECTIVE_DATE = '2026-05-02';
+const EFFECTIVE_DATE = '2026-12-25';
 
 export default function TermsEn() {
   return (
@@ -39,28 +39,45 @@ export default function TermsEn() {
 
       <h2>2. License model</h2>
       <ul>
-        <li>A 14-day free full trial is enabled at first install; no payment information required.</li>
         <li>
-          The OrderDeck license grants you a <strong>lifetime right to use</strong> the
-          application via a one-time payment. You may run the version available at the
-          time of purchase indefinitely.
+          An {BRAND} license is a <strong>time-limited</strong> right to use the application and is
+          assigned to the {BRAND} account of the person or business that buys it. The license term, the
+          number of devices it can be activated on and the price are stated at purchase.
         </li>
         <li>
-          One license is bound to one machine and is tied to a single user / business.
-          Transfers can be done from the dashboard up to twice per month.
+          A 14-day free trial starts the first time you open the application; no payment information
+          is required. The trial is tied to the computer: uninstalling and reinstalling the application
+          does not restart it. During the trial you can try the features that run on your computer.
+          Live-stream chat is not received from any platform during this period; online services
+          tied to a license, such as the broadcaster panel and the registration form, are not
+          available either.
         </li>
         <li>
-          <strong>Yearly updates and support pack (optional):</strong> a yearly add-on
-          covers new features, API repairs caused by third-party platform changes, and
-          priority support. The first year is included with the license. Whether to
-          renew it later is entirely your choice; without it, the version you purchased
-          continues to work.
+          When the trial or the license term ends, the application still opens and you can still view
+          your records. Actions such as starting a stream, printing labels and running giveaways are
+          disabled. When the license term ends, the online services tied to the license also stop.
         </li>
         <li>
-          Without an active update pack, we make no warranty that <strong>third-party
-          platform integrations</strong> (Instagram / TikTok / Facebook / YouTube) will
-          continue to function over time; repairs to those integrations are delivered
-          via the update pack.
+          The application regularly verifies the license over the internet; if the license cannot be
+          verified, the application may switch to this restricted mode.
+        </li>
+        <li>
+          The end of the term does not delete the records on your computer. Some data on the server,
+          such as the data of the bank connection, is deleted after the license ends, according to the
+          periods stated in the <a href="/en/privacy-policy/">Privacy Policy</a>. When you renew the
+          license, the restrictions are lifted and you continue on the same device with your records.
+        </li>
+        <li>
+          If all activations are in use, the activation on an old device must be removed before the
+          license can be used on a new one. To have it removed, write to{' '}
+          <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>; an {BRAND} administrator removes it.
+          Each Windows user account on a computer counts as a separate device, and so does a
+          reinstall of Windows.
+        </li>
+        <li>
+          Updates released during the license term are included in the license and are installed from
+          within the application. Some online features may not work in older versions; in that case
+          the application asks you to update.
         </li>
         <li>Refund policy: full refund within 14 days of the original purchase.</li>
       </ul>
@@ -88,10 +105,9 @@ export default function TermsEn() {
 
       <h2>4. Intellectual property</h2>
       <p>
-        The {BRAND} brand, logo, design, source code and documentation are owned by{' '}
-        {LEGAL_NAME}. Your license grants you the right to use the application within
-        the scope of your license — it does not transfer ownership of the
-        underlying source code.
+        All intellectual property rights in the {BRAND} brand, logo, design, source code
+        and documentation are reserved. Your license only grants you the right to use the
+        application within the scope of your license.
       </p>
 
       <h2>5. Third-party services</h2>
@@ -130,7 +146,12 @@ export default function TermsEn() {
       <h2>8. Suspension and termination</h2>
       <ul>
         <li>Your account may be suspended or terminated if you breach these Terms.</li>
-        <li>You may delete your account from the customer dashboard at any time.</li>
+        <li>
+          You may ask for your account to be deleted by writing to{' '}
+          <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> from your registered email address. An{' '}
+          {BRAND} administrator carries out the deletion; what is deleted and what remains is described on the{' '}
+          <a href="/en/data-deletion/">Data Deletion</a> page.
+        </li>
         <li>
           Upon account deletion your license rights end; refunds, if any, are evaluated
           per Section 2.

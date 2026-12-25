@@ -38,10 +38,42 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// yeni sekmede giden bağlantıydı; <c>kvkk-2026-10-14</c> politika metni
 /// formun içinde açılan kutuda; <c>kvkk-2026-10-19</c> banka hesap
 /// hareketleri (politika Bölüm 1.4, saklama ve haklar) ve form paragrafında
-/// havale cümlesi. TASLAK: tarih yer tutucu, yayın günü gerçek tarihe
-/// çekilir (yürürlük tarihiyle birlikte).</para>
+/// havale cümlesi; <c>kvkk-2026-10-21</c> v2 taslağının (#535) yanlışlıkla
+/// yayına girdiği değerdi, #540 geri aldı: yeniden KULLANMA;
+/// <c>kvkk-2026-12-25</c> veri sorumlusu şahıs yerine şirket olarak yazıldı
+/// ("OrderDeck" ve "biz" bu şirket), posta adresi, KEP adresi ve yeni
+/// iletişim e-postası eklendi; 1.1'deki "ödeme bilgisini yalnız ödeme
+/// sağlayıcıları tutar" ifadesi çıktı; banka bölümü (1.4) sistemin bugünkü
+/// davranışına göre düzeltildi (havale soruları, bildirimler, saklama
+/// süreleri, çalışan kayıtları), Bölüm 1.5 (sunucu, sağlayıcılar ve yurt
+/// dışına aktarım; Meta akışları, YouTube profil resmi ve R2'den doğrudan
+/// açılan dosyalar dahil) ve Bölüm 1.6 (müşteri kayıtlarının sunucudaki
+/// kopyası) eklendi, haklar ve başvuru yolları (Bölüm 6) yeniden yazıldı;
+/// 1.2 yorumların sunucudan geçmediğini, siparişe dönüşen yorumların ve
+/// çekiliş katılımcılarının kayıtlarının sunucuya gittiğini söylüyor; 2.1
+/// ve 2.2 sunucuya giden ve yönetim sayfalarında görünen bilgileri
+/// yazıyor; 1.3 ve form paragrafı yayıncı adına işlemeyi ve OrderDeck'in
+/// kendi adına yaptığı doğruluk ölçümünü iki ayrı amaç olarak yazıyor,
+/// Google ve Facebook ile bağlanmada alınan ve kayda giren alanları
+/// sayıyor; Bölüm 5'e fatura kayıtları, form kaydı, müşteri kayıtlarının
+/// kopyası, SMS izin kayıtları (İYS), yayıncının kendi IBAN'ı, başvuru
+/// kayıtları, yedekler (silinen bilginin eski yedeklerde kalması dahil),
+/// dekontlar, ürün fotoğrafları, yayın paylaşımları ve silme talebinde
+/// siparişler eklendi; 1.2 sohbetten kara listeye alınan izleyicileri,
+/// Bölüm 3 eklentinin sunucudan indirdiği ayarları, Bölüm 6 KVKK m. 11'deki
+/// hakları tek tek yazıyor; buton adları formdakiyle aynı; formdaki ispat
+/// cümlesi kaydın içeriğini sayıyor, süreleri kodun saydığı gibi ayrılıştan
+/// yazıyor ve Yönetmeliği dayanak göstermiyor; 1.1 ve Bölüm 5 güvenlik ve
+/// denetim kayıtlarının 24 ay kaldığını, IP adresinin 90 günde silindiğini;
+/// 1.3 elle yazılan YouTube kullanıcı adında bulunan kanal kimliğini; 1.6 İYS
+/// sorgusunun hesap doğrulanınca ve sonra her gün yapıldığını; yeni 1.7 ile
+/// 1.5 WhatsApp hattının verilerini (yalnız hat bağlanırsa); Bölüm 5 dekont
+/// gönderim kaydında kalan alanları ve WhatsApp mesajlarını yazıyor; 1.1'den
+/// "güncelleme paketi durumu" veri türü çıktı (böyle bir paket yok).
+/// Tarih yer tutucu: birleşme günü gerçek tarihe çekilir (yürürlük
+/// tarihleriyle birlikte) ve bu cümle silinir.</para>
 /// </summary>
 public static class KvkkNotice
 {
-    public const string TextVersion = "kvkk-2026-10-19";
+    public const string TextVersion = "kvkk-2026-12-25";
 }

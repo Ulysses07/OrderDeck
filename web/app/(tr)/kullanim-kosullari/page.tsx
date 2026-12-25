@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   description: `${BRAND} hizmet koşulları, lisans ve sorumluluk şartları.`,
 };
 
-const EFFECTIVE_DATE = '2026-05-02';
+const EFFECTIVE_DATE = '2026-12-25';
 
 export default function TermsTr() {
   return (
@@ -39,28 +39,43 @@ export default function TermsTr() {
 
       <h2>2. Lisans modeli</h2>
       <ul>
-        <li>İlk kurulumda 14 gün ücretsiz tam deneme aktiftir, ödeme bilgisi istenmez.</li>
         <li>
-          OrderDeck lisansı tek seferlik ödemeyle <strong>ömür boyu kullanım hakkı</strong>{' '}
-          sağlar. Lisans aldığınız anda mevcut olan sürümü süresiz çalıştırma hakkına
-          sahip olursunuz.
+          {BRAND} lisansı <strong>süreli</strong> bir kullanım hakkıdır ve satın alan kişinin ya da
+          işletmenin {BRAND} hesabına tanımlanır. Lisansın süresi, kaç cihazda etkinleştirilebileceği
+          ve bedeli satın alırken bildirilir.
         </li>
         <li>
-          Tek lisans, tek makineye bağlıdır ve tek bir kullanıcı/işletme adınadır.
-          Aktarım panelden ayda 2 kez yapılabilir.
+          Uygulamayı ilk açtığınızda 14 günlük ücretsiz deneme başlar; ödeme bilgisi istenmez. Deneme
+          bilgisayara bağlıdır; uygulamayı silip yeniden kurmak süreyi baştan başlatmaz. Denemede
+          uygulamanın bilgisayarınızda çalışan özelliklerini deneyebilirsiniz. Bu sürede canlı yayın
+          sohbeti hiçbir platformdan alınmaz; yayıncı paneli ve kayıt formu gibi lisansa bağlı çevrimiçi
+          hizmetler de kullanılamaz.
         </li>
         <li>
-          <strong>Yıllık güncelleme + destek paketi (opsiyonel):</strong> Yeni özellikler,
-          üçüncü taraf platform değişikliklerinden kaynaklanan API tamirleri ve öncelikli
-          destek için yıllık abonelik paketi sunulur. İlk yıl lisans bedeline dahildir.
-          Sonraki yıllarda almak/almamak tamamen sizin tercihinizdir; almazsanız satın
-          aldığınız sürüm çalışmaya devam eder.
+          Deneme ya da lisans süresi bitince uygulama açılmaya devam eder ve kayıtlarınızı
+          görebilirsiniz; yayın başlatma, etiket basma ve çekiliş gibi işlemler ise kapanır. Lisans
+          süresi bitince lisansa bağlı çevrimiçi hizmetler de durur.
         </li>
         <li>
-          Güncelleme paketi alınmadığı takdirde uygulamanın <strong>üçüncü taraf platform
-          entegrasyonlarının</strong> (Instagram/TikTok/Facebook/YouTube) ileride çalışmaya
-          devam edeceği taahhüt edilmez; platformlar değiştiğinde tamiri yeni paketle
-          gelir.
+          Uygulama lisansı düzenli olarak internet üzerinden doğrular; doğrulama yapılamazsa bu kısıtlı
+          kullanıma geçebilir.
+        </li>
+        <li>
+          Sürenin bitmesi bilgisayarınızdaki kayıtları silmez. Sunucudaki bazı veriler, örneğin banka
+          bağlantısının verileri, lisans bittikten sonra{' '}
+          <a href="/gizlilik-politikasi/">Gizlilik Politikası</a> sayfasında yazan sürelerle silinir.
+          Lisansı yenilediğinizde kısıtlama kalkar ve aynı cihazda kayıtlarınızla devam edersiniz.
+        </li>
+        <li>
+          Etkinleştirme sayısı dolduysa, lisansı yeni bir cihazda kullanmak için eski cihazın
+          etkinleştirmesinin kaldırılması gerekir. Bunun için{' '}
+          <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> adresine yazın; kaldırmayı {BRAND}{' '}
+          yöneticisi yapar. Bir bilgisayardaki her Windows kullanıcı hesabı ayrı bir cihazdır;
+          Windows'u yeniden kurmak da yeni bir cihaz sayılır.
+        </li>
+        <li>
+          Lisans süresince çıkan güncellemeler lisansa dahildir ve uygulamanın içinden kurulur. Bazı
+          çevrimiçi özellikler eski sürümlerde çalışmayabilir; bu durumda uygulama güncellemenizi ister.
         </li>
         <li>İade politikası: ilk ödeme tarihinden itibaren 14 gün içinde tam iade.</li>
       </ul>
@@ -85,16 +100,16 @@ export default function TermsTr() {
 
       <h2>4. Fikri mülkiyet</h2>
       <p>
-        {BRAND} markası, logosu, tasarımı, kaynak kodu ve dökümantasyonu {LEGAL_NAME}'ın
-        mülkiyetindedir. Lisans, size lisans kapsamı içinde uygulamayı kullanma
-        hakkı verir; kaynak kod sahipliğini değil.
+        {BRAND} markası, logosu, tasarımı, kaynak kodu ve dokümantasyonu üzerindeki fikri
+        mülkiyet hakları saklıdır. Lisans size yalnızca, lisans kapsamında uygulamayı
+        kullanma hakkı verir.
       </p>
 
       <h2>5. Üçüncü taraf hizmetler</h2>
       <p>
         Uygulama, çalışmak için bağımsız üçüncü taraf hizmetlere bağlanır: YouTube Data
         API (Google), Instagram ve Facebook için Graph API (Meta) ve tarayıcı eklentisi
-        aracılığıyla TikTok ortamı. Bu hizmetlerin kendi koşulları ve gizlilik politikaları geçerlidir.
+        aracılığıyla TikTok ortamı. Bu hizmetlerin kendi koşulları ve gizlilik politikaları geçerlidir.{' '}
         {BRAND}, bu hizmetlerin kesintisiz çalışacağını garanti etmez.
       </p>
       <p>
@@ -115,16 +130,21 @@ export default function TermsTr() {
 
       <h2>7. Sorumluluğun sınırlandırılması</h2>
       <p>
-        Yasaların izin verdiği azami ölçüde, {LEGAL_NAME}'ın bu hizmetten kaynaklanan her
+        Yasaların izin verdiği azami ölçüde, {LEGAL_NAME}'nin bu hizmetten kaynaklanan her
         türlü dolaylı, arızi, özel veya cezai zarardan (kâr kaybı, veri kaybı, iş kesintisi
         dahil) sorumlu olmayacağı kabul edilir. Doğrudan zararlar için toplam sorumluluk,
-        son 12 ay içinde tarafınızdan {LEGAL_NAME}'a ödenen toplam tutarı aşamaz.
+        son 12 ay içinde tarafınızdan {LEGAL_NAME}'ne ödenen toplam tutarı aşamaz.
       </p>
 
       <h2>8. Hesap askıya alma ve fesih</h2>
       <ul>
         <li>Bu koşulları ihlal etmeniz durumunda hesabınız askıya alınabilir veya sonlandırılabilir.</li>
-        <li>Hesabınızı dilediğiniz an müşteri panelinden silebilirsiniz.</li>
+        <li>
+          Hesabınızın silinmesini kayıtlı e-posta adresinizden{' '}
+          <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> adresine yazarak isteyebilirsiniz.
+          Silmeyi {BRAND} yöneticisi yapar; neyin silinip neyin kaldığı{' '}
+          <a href="/veri-silme/">Veri Silme</a> sayfasında yazar.
+        </li>
         <li>Hesap silindiğinde lisans hakkınız sona erer; iadeler madde 2'deki politikaya göre değerlendirilir.</li>
       </ul>
 

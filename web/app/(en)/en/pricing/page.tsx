@@ -6,7 +6,7 @@ import { CtaBanner } from '@/components/CtaBanner';
 
 export const metadata: Metadata = {
   title: 'Pricing',
-  description: 'OrderDeck — single plan, lifetime license, optional yearly update pack. 14-day free trial.',
+  description: 'OrderDeck — term license; updates included for the license term. 14-day free trial.',
 };
 
 export default function PricingEn() {
