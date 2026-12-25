@@ -30,8 +30,9 @@ public sealed class SmsOptOutLinks
 
     /// <param name="config"><c>App:PublicBaseUrl</c> zorunlu — e-posta
     /// bağlantılarıyla aynı taban (prod <c>https://orderdeckapp.com</c>). Yoksa
-    /// açılışta düşer: localhost'a giden bir ret bağlantısıyla ticari SMS
-    /// göndermek, ret imkânı olmayan SMS göndermekten farksız.</param>
+    /// sınıf ilk çözümlendiği anda (ilk önizleme ya da gönderim) düşer:
+    /// localhost'a giden bir ret bağlantısıyla ticari SMS göndermek, ret imkânı
+    /// olmayan SMS göndermekten farksız.</param>
     public SmsOptOutLinks(IConfiguration config)
     {
         var baseUrl = config["App:PublicBaseUrl"];

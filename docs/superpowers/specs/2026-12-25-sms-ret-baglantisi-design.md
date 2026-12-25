@@ -1,8 +1,9 @@
 # Kampanya SMS'inde ret bağlantısı — tasarım
 
-Tarih: 2026-12-25. Durum: **TASLAK, Burak'ın onayını bekliyor.** Dal
-`feat/iys-sms-ret-baglantisi` (origin/master `69dad8f2` üstünden). Onaydan
-önce kod yok.
+Tarih: 2026-12-25. Durum: **Onaylandı** (Burak, 25.12.2026: "Evet, başla").
+Dal `feat/iys-sms-ret-baglantisi` (origin/master `69dad8f2` üstünden).
+Uygulama planı: `docs/superpowers/plans/2026-12-25-sms-ret-baglantisi.md`;
+plandan tek sapma §6.2'de işaretli.
 
 ## 1. Neden
 
@@ -148,9 +149,10 @@ engellemez.
 - E-postadaki gibi imzalı durumsuz jeton yerine satırda saklanan rastgele kod
   kullanılır: imza tek başına 43 karakter ekler. Kod tahmin edilemez
   (62⁸ ≈ 2,2×10¹⁴), sunucu onu satırdan doğrular.
-- Kod kampanya açılırken üretilir. **Kural: kodu diskte olmayan alıcıya
-  ticari SMS gitmez.** Eski bir satırda kod yoksa gönderim işi alıcıyı talep
-  ederken, gönderimden önce ve aynı yazımda üretir.
+- Kodu gönderim işi, alıcıyı talep ederken üretir; kod talep yazımıyla,
+  gönderimden önce diske iner. **Kural: kodu diskte olmayan alıcıya ticari SMS
+  gitmez.** (Uygulamada değişti: ilk taslak kodu kampanya açılırken üretip
+  eski satırları işe bırakıyordu; üreten tek yer olsun diye yalnız iş üretir.)
 - Kodun süresi dolmaz; satır yaşadıkça geçerlidir. Satırı bugün yalnız
   `IysDepartureRetentionJob` Faz 3 siliyor: yayıncının ayrılışından 3 yıl
   sonra (m.13 süresi), kampanyasıyla birlikte. Kampanya silinirse alıcı
@@ -203,6 +205,14 @@ engellemez.
 - URL'deki kod bir sırdır: iki host'ta da `/ret/*` erişim günlüğüne yazılmaz
   (`@secret_urls` / `log_skip`, #610'daki `/unsubscribe` kalıbı). Uygulamanın
   kendi günlüğü istek yolunu basıyorsa kod orada da maskelenir.
+- Telefon şemasız bağlantıya `http://` ekler; o istek Caddy'nin otomatik
+  https yönlendirme sunucusuna düşer ve route'lardaki `log_skip`'e uğramaz
+  ama aynı günlüğe yazar (caddy:2-alpine'da denendi). Bu yüzden iki host'un
+  günlük kodlayıcısı `/ret/` yolunu da maskeler (`/ret/-`); `log_skip` ikinci
+  kat. İz aktarımı açılırsa `/ret` istekleri hiç izlenmez.
+- `http://` ile ilk istek şifresiz gider; bunu yalnız satıra `https://`
+  yazmak kapatır (8 karakter daha). Kapatılmadı: zarar en çok bir kişinin bir
+  yayıncıdaki izninin kapanması.
 - #610 aynı Caddyfile bloğunu değiştiriyor. O önce birleşirse bu iş onun
   üstüne alınır.
 
