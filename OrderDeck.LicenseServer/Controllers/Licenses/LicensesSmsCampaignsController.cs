@@ -15,9 +15,13 @@ namespace OrderDeck.LicenseServer.Controllers.Licenses;
 /// planda, yayıncının kendi Netgsm kimlikleriyle yapılır (§1.2).
 ///
 /// <para>Kredi sistemi emekli (Plan 3). Kampanya kapısı: doğrulanmış
-/// <see cref="NetgsmAccount"/>. Kredi/bakiye alanları eski WPF istemcileri
-/// için JSON'da sabit değerle yaşar — kaldırma koşulu: saha WPF sürümleri bu
-/// plandaki istemciye geçtiğinde.</para>
+/// <see cref="NetgsmAccount"/> ve o hesabın markasına ait gönderici kimliği
+/// (<see cref="SmsSenderIdentity"/>, m.8; spec 2026-12-25 §6.4). Kredi/bakiye
+/// alanları eski WPF istemcileri için JSON'da sabit değerle yaşar — kaldırma
+/// koşulu: saha WPF sürümleri bu plandaki istemciye geçtiğinde.</para>
+///
+/// <para>Gidecek metni ve segment sayısını yalnız <see cref="CampaignSmsText"/>
+/// kurar: önizleme, kampanya açılışı ve gönderim aynı metni sayar.</para>
 /// </summary>
 [ApiController]
 [Route("api/v1/licenses/{licenseId:guid}/sms-campaigns")]
@@ -26,16 +30,24 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
 {
     private const int MaxMessageLength = 2000;
 
+    // Kampanyayı açtırmayan eksikler: Create'in 409 başlığı ve Preview'un
+    // Blocker'ı aynı ad.
+    private const string NetgsmAccountMissing = "netgsm-account-missing";
+    private const string SenderIdentityMissing = "sms-sender-identity-missing";
+
     private readonly LicenseDbContext _db;
     private readonly IBackgroundJobClient _jobs;
-    private readonly SmsOptOutLinks _links;
+    private readonly CampaignSmsText _text;
+    private readonly SmsSenderIdentityService _identities;
 
     public LicensesSmsCampaignsController(
-        LicenseDbContext db, IBackgroundJobClient jobs, SmsOptOutLinks links)
+        LicenseDbContext db, IBackgroundJobClient jobs,
+        CampaignSmsText text, SmsSenderIdentityService identities)
     {
         _db = db;
         _jobs = jobs;
-        _links = links;
+        _text = text;
+        _identities = identities;
     }
 
     private async Task<bool> OwnsLicenseAsync(Guid licenseId, CancellationToken ct)
@@ -74,9 +86,15 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
             .Select(c => c.Recipient);
 
     public sealed record PreviewRequest(string MessageBody);
+
+    /// <param name="Blocker">Kampanyayı açtırmayan eksik:
+    /// "netgsm-account-missing" | "sms-sender-identity-missing" | null.</param>
+    /// <param name="FinalMessage">Gidecek metin, ret kodu yerine aynı uzunlukta
+    /// yer tutucuyla. Blocker doluyken null: kimlik satırı olmadan metin
+    /// kurulamaz.</param>
     public sealed record PreviewResponse(
         int RecipientCount, int SegmentsPerMessage, int TotalCredits,
-        int CreditsRemaining, bool Sufficient);
+        int CreditsRemaining, bool Sufficient, string? Blocker, string? FinalMessage);
 
     [HttpPost("preview")]
     public async Task<IActionResult> Preview(
@@ -86,9 +104,12 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
             return Problem(title: "invalid-message", statusCode: 400);
         if (!await OwnsLicenseAsync(licenseId, ct)) return NotFound();
 
-        // Sufficient artık "kurulum hazır mı" demek. Eski WPF CanSend()'i bu
-        // alana bağlı (BulkSmsViewModel.cs:182) — alan false'ken düğme kapalı,
-        // yani doğrulanmamış kurulumda eski istemci de doğru şekilde bloklanır.
+        // Sufficient "kurulum hazır mı" demek: doğrulanmış hesap VE markasına
+        // ait gönderici kimliği. Eski WPF CanSend()'i bu alana bağlı
+        // (BulkSmsViewModel.cs:182) — alan false'ken düğme kapalı, yani eksik
+        // kurulumda eski istemci de doğru şekilde bloklanır; "panelden Netgsm
+        // bilgilerini girin" uyarısı kimlik için de doğru yeri gösterir. Hangi
+        // eksik olduğunu Blocker söyler.
         // CreditsRemaining=0 sabit: eski istemcide yalnız kozmetik rozet.
         // Kitle markadan çözülür: doğrulanmış hesap yoksa alıcı da 0.
         // Bkz. SmsCampaignPreviewRelationalTests — sayım gerçek SQL Server'da
@@ -97,13 +118,28 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
         var recipientCount = sender is null
             ? 0
             : await SendablePhones(sender.BrandCode).CountAsync(ct);
-        // Gönderimde eklenecek ret satırı dahil: yayıncı gerçek maliyeti görür.
-        var segments = _links.SegmentsFor(req.MessageBody);
-        var totalCredits = recipientCount * segments;
+        // Beyan hesabın bugünkü markasına ait olmalı; marka değiştiyse yok sayılır.
+        var identityLine = sender is null
+            ? null
+            : await _identities.ResolveLineAsync(licenseId, sender.BrandCode, ct);
+        var blocker = sender is null ? NetgsmAccountMissing
+            : identityLine is null ? SenderIdentityMissing
+            : null;
+
+        // Sayı gidecek metinden (ibare, gövde, kimlik satırı, ret satırı):
+        // yayıncı gerçek maliyeti görür. Kimlik yokken metin kurulamaz; sayı
+        // ibare, gövde ve ret satırından.
+        var parts = identityLine is null
+            ? null
+            : new CampaignSmsParts(CampaignSmsText.NatureLabel, req.MessageBody, identityLine);
+        var segments = parts is null
+            ? _text.SegmentsWithoutIdentity(req.MessageBody)
+            : _text.SegmentsFor(parts);
 
         return Ok(new PreviewResponse(
-            recipientCount, segments, totalCredits,
-            CreditsRemaining: 0, Sufficient: sender is not null));
+            recipientCount, segments, TotalCredits: recipientCount * segments,
+            CreditsRemaining: 0, Sufficient: blocker is null, Blocker: blocker,
+            FinalMessage: parts is null ? null : _text.Preview(parts)));
     }
 
     public sealed record CreateRequest(string MessageBody, Guid? ClientRequestId = null);
@@ -138,8 +174,16 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
         // çözüldüğü için kapı artık alıcı listesinden ÖNCE.
         var sender = await VerifiedSenderAsync(licenseId, ct);
         if (sender is null)
-            return Problem(title: "netgsm-account-missing", statusCode: 409,
+            return Problem(title: NetgsmAccountMissing, statusCode: 409,
                 detail: "Netgsm kurulumu doğrulanmamış; kampanya açılamaz. Panelden Netgsm bilgilerini girin.");
+
+        // m.8 kapısı: her kampanya SMS'i yayıncının kimlik + iletişim satırını
+        // taşır. Beyan yoksa ya da hesabın bugünkü markasına ait değilse
+        // kampanya hiç açılmaz — alıcı listesinden önce, hiçbir satır yazılmadan.
+        var identityLine = await _identities.ResolveLineAsync(licenseId, sender.BrandCode, ct);
+        if (identityLine is null)
+            return Problem(title: SenderIdentityMissing, statusCode: 409,
+                detail: "SMS'te görünecek işletme bilgileri eksik. Panelde Netgsm kurulum ekranından girin.");
 
         // Unique index telefon tekrarını zaten önler; Distinct defansif.
         var recipients = (await SendablePhones(sender.BrandCode).ToListAsync(ct))
@@ -149,8 +193,11 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
             return Problem(title: "no-recipients", statusCode: 409,
                 detail: "Markanızda İYS'de onaylı alıcı yok.");
 
-        // Ret satırı dahil (gönderim işi her mesaja ekliyor).
-        var segments = _links.SegmentsFor(req.MessageBody);
+        // Kampanyaya kopyalanan parçalar (spec §6.2): gönderim işi yalnız
+        // kopyaları okur, kimlik sonradan değişse de kampanya bu metinle biter.
+        // Segment aynı parçalardan kurulan metinden (ret satırı dahil).
+        var parts = new CampaignSmsParts(CampaignSmsText.NatureLabel, req.MessageBody, identityLine);
+        var segments = _text.SegmentsFor(parts);
         var totalCredits = recipients.Count * segments;
 
         var customerId = User.GetTenantCustomerId();
@@ -166,6 +213,8 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
             RecipientCount = recipients.Count,
             Status = "pending",
             SenderHeader = sender.Header,
+            NatureLabel = parts.NatureLabel,
+            SenderIdentityLine = parts.IdentityLine,
             ClientRequestId = req.ClientRequestId,
             CreatedByCustomerId = customerId,
             CreatedAt = now,

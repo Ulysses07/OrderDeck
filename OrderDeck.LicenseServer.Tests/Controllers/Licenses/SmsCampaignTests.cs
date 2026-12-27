@@ -23,10 +23,12 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
     // notSendable = gönderilemez İYS satırları (RET, doğrulanmamış, İYS RET,
     // başka marka) — hiçbiri alıcı değildir;
     // verifiedAccount = lisansın doğrulanmış NetgsmAccount'u var mı (kampanya
-    // kapısı — kredi sistemi emekli, kapı artık kurulum durumu).
+    // kapısı — kredi sistemi emekli, kapı artık kurulum durumu);
+    // withIdentity = doğrulanmış hesabın markasında gönderici kimliği beyanı
+    // var mı (m.8, kapının ikinci yarısı; hesap yoksa tohumlanmaz).
     private async Task<(HttpClient client, Guid licenseId)> SetupAsync(
         int consenting = 0, int nonConsenting = 0, bool verifiedAccount = true,
-        int iysOnly = 0, bool notSendable = false)
+        int iysOnly = 0, bool notSendable = false, bool withIdentity = true)
     {
         var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
         Guid licenseId;
@@ -49,7 +51,7 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
         var brandCode = Random.Shared.Next(100000, 999999).ToString();
         if (verifiedAccount)
         {
-            db.NetgsmAccounts.Add(new NetgsmAccount
+            var account = new NetgsmAccount
             {
                 Id = Guid.NewGuid(),
                 LicenseId = licenseId,
@@ -60,7 +62,10 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
                 Status = NetgsmAccountStatus.Verified,
                 CreatedAt = DateTimeOffset.UtcNow,
                 UpdatedAt = DateTimeOffset.UtcNow,
-            });
+            };
+            db.NetgsmAccounts.Add(account);
+            if (withIdentity)
+                await SmsSenderIdentitySeed.AddAsync(db, account.Id, brandCode);
         }
 
         void AddShopperLink(bool consent)
@@ -139,9 +144,30 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
         return (client, licenseId);
     }
 
+    // Beklenen metin ve segment sayısı gidecek metni kuran tek girişten
+    // hesaplanır: sayı elle yazılmaz.
+    private CampaignSmsText Text => _factory.Services.GetRequiredService<CampaignSmsText>();
+
+    // Lisansın kimlik satırı, kampanya açılışının çözdüğü yoldan: hesabın
+    // bugünkü markasıyla.
+    private async Task<string> IdentityLineAsync(Guid licenseId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var brand = await db.NetgsmAccounts
+            .Where(a => a.LicenseId == licenseId).Select(a => a.BrandCode).SingleAsync();
+        var line = await scope.ServiceProvider.GetRequiredService<SmsSenderIdentityService>()
+            .ResolveLineAsync(licenseId, brand, CancellationToken.None);
+        line.Should().NotBeNull("SetupAsync doğrulanmış hesaba kimlik tohumlar");
+        return line!;
+    }
+
+    private async Task<CampaignSmsParts> PartsAsync(Guid licenseId, string message)
+        => new(CampaignSmsText.NatureLabel, message, await IdentityLineAsync(licenseId));
+
     private sealed record PreviewResponse(
         int RecipientCount, int SegmentsPerMessage, int TotalCredits,
-        int CreditsRemaining, bool Sufficient);
+        int CreditsRemaining, bool Sufficient, string? Blocker, string? FinalMessage);
     private sealed record CreateResponse(Guid CampaignId, int RecipientCount, int TotalCredits);
     private sealed record StatusResponse(
         Guid CampaignId, string Status, int RecipientCount,
@@ -165,8 +191,10 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
         body.TotalCredits.Should().Be(5);
         // Kredi emekli: alan eski WPF istemcisi için JSON'da sabit 0 yaşar.
         body.CreditsRemaining.Should().Be(0);
-        // Sufficient artık "kurulum hazır mı": doğrulanmış NetgsmAccount var.
+        // Sufficient artık "kurulum hazır mı": doğrulanmış NetgsmAccount ve
+        // onun markasında gönderici kimliği var.
         body.Sufficient.Should().BeTrue();
+        body.Blocker.Should().BeNull();
     }
 
     [Fact]
@@ -182,6 +210,9 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
         var body = await resp.Content.ReadFromJsonAsync<PreviewResponse>();
         body!.RecipientCount.Should().Be(0, "kitle markadan çözülür; doğrulanmış hesap yoksa marka da yok");
         body.Sufficient.Should().BeFalse("doğrulanmış NetgsmAccount yok — kapı Preview'dan da görünmeli");
+        body.Blocker.Should().Be("netgsm-account-missing");
+        body.FinalMessage.Should().BeNull("hesap yokken kimlik satırı da yok, gidecek metin kurulamaz");
+        body.SegmentsPerMessage.Should().Be(Text.SegmentsWithoutIdentity("Merhaba"));
         body.CreditsRemaining.Should().Be(0);
     }
 
@@ -189,49 +220,178 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
     public async Task Preview_turkish_message_uses_ucs2_segments()
     {
         var (client, licenseId) = await SetupAsync(consenting: 2);
-        // 71 Türkçe karakter → 2 segment (UCS-2)
+        // Türkçe harf bütün metni UCS-2'ye çevirir; eklenen satırlar (ibare,
+        // kimlik, ret) da o kodlamayla sayılır.
         var msg = new string('ş', 71);
         var resp = await client.PostAsJsonAsync(
             $"/api/v1/licenses/{licenseId}/sms-campaigns/preview", new { messageBody = msg });
         var body = await resp.Content.ReadFromJsonAsync<PreviewResponse>();
-        body!.SegmentsPerMessage.Should().Be(2);
-        body.TotalCredits.Should().Be(4);             // 2 alıcı × 2 segment
+        var segments = Text.SegmentsFor(await PartsAsync(licenseId, msg));
+        body!.SegmentsPerMessage.Should().Be(segments);
+        body.TotalCredits.Should().Be(2 * segments);  // 2 alıcı × segment
     }
 
-    /// <summary>Spec §6.1: önizleme gönderimde eklenecek ret satırını da sayar
-    /// (test adresiyle satır sonuyla 29 karakter). Satırsız 140 karakter 1 SMS,
-    /// satırla 169 karakter 2 SMS.</summary>
+    /// <summary>Spec §6.1 (ret, #618) ve m.8 §6.4: önizleme gönderimde
+    /// eklenecek satırları da sayar: ibare, kimlik satırı ve ret satırı. Gövde
+    /// tek başına daha az SMS'e sığar; beklenen sayı gidecek metni kuran tek
+    /// girişten.</summary>
     [Fact]
     public async Task Preview_segment_ret_satirini_sayar()
     {
         var (client, licenseId) = await SetupAsync(iysOnly: 2);
+        var msg = new string('a', 140);
 
         var resp = await client.PostAsJsonAsync(
-            $"/api/v1/licenses/{licenseId}/sms-campaigns/preview", new { messageBody = new string('a', 140) });
+            $"/api/v1/licenses/{licenseId}/sms-campaigns/preview", new { messageBody = msg });
 
         var body = await resp.Content.ReadFromJsonAsync<PreviewResponse>();
-        body!.SegmentsPerMessage.Should().Be(2);
-        body.TotalCredits.Should().Be(4);
+        var segments = Text.SegmentsFor(await PartsAsync(licenseId, msg));
+        segments.Should().BeGreaterThan(SmsSegmentCalculator.Segments(msg),
+            "gövde, eklenen satırlar sayılmasa daha az SMS'e sığacak uzunlukta");
+        body!.SegmentsPerMessage.Should().Be(segments);
+        body.TotalCredits.Should().Be(2 * segments);
     }
 
     [Fact]
     public async Task Create_baslik_kopyalar_ve_segmenti_satirla_yazar()
     {
         var (client, licenseId) = await SetupAsync(iysOnly: 1);
+        var msg = new string('a', 140);
 
         var resp = await client.PostAsJsonAsync(
-            $"/api/v1/licenses/{licenseId}/sms-campaigns", new { messageBody = new string('a', 140) });
+            $"/api/v1/licenses/{licenseId}/sms-campaigns", new { messageBody = msg });
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var created = await resp.Content.ReadFromJsonAsync<CreateResponse>();
+        var segments = Text.SegmentsFor(await PartsAsync(licenseId, msg));
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var campaign = await db.SmsCampaigns.AsNoTracking().SingleAsync(c => c.Id == created!.CampaignId);
-        campaign.SegmentsPerMessage.Should().Be(2);
+        campaign.SegmentsPerMessage.Should().Be(segments);
         campaign.SenderHeader.Should().Be("ORDERDECK",
             "ret sayfası başlığı kampanyadan okur; hesap satırı ayrılıştan 30 gün sonra silinir");
         (await db.SmsCampaignRecipients.Where(r => r.CampaignId == campaign.Id).ToListAsync())
             .Should().OnlyContain(r => r.OptOutCode == null, "kodu yalnız gönderim işi üretir");
+    }
+
+    // ── m.8 (spec 2026-12-25 §6.4): kimlik kapısı ve kampanya kopyaları ──────
+    //
+    // Her kampanya SMS'i "Kampanya: " ibaresiyle başlar, gövdeden sonra
+    // yayıncının kimlik + iletişim satırını taşır. Kimliği eksik yayıncı
+    // kampanya açamaz; önizleme eksik olanı Blocker'da söyler.
+
+    [Fact]
+    public async Task Preview_kimlik_yokken_blocker()
+    {
+        // Eski WPF'in Gönder düğmesi Sufficient'a bağlı: kimlik eksikken de
+        // false dönmeli ki eski istemci de bloklansın.
+        var (client, licenseId) = await SetupAsync(iysOnly: 2, withIdentity: false);
+
+        var resp = await client.PostAsJsonAsync(
+            $"/api/v1/licenses/{licenseId}/sms-campaigns/preview", new { messageBody = "Merhaba" });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        var body = await resp.Content.ReadFromJsonAsync<PreviewResponse>();
+        body!.Sufficient.Should().BeFalse("kimlik satırı olmadan kampanya açılmaz");
+        body.Blocker.Should().Be("sms-sender-identity-missing");
+        body.FinalMessage.Should().BeNull("kimlik satırı yokken gidecek metin kurulamaz");
+        body.RecipientCount.Should().Be(2, "hesap doğrulanmış: kitle markadan yine sayılır");
+        body.SegmentsPerMessage.Should().Be(Text.SegmentsWithoutIdentity("Merhaba"));
+    }
+
+    [Fact]
+    public async Task Preview_final_message_yaziciyla_ayni()
+    {
+        var (client, licenseId) = await SetupAsync(iysOnly: 1);
+
+        var resp = await client.PostAsJsonAsync(
+            $"/api/v1/licenses/{licenseId}/sms-campaigns/preview", new { messageBody = "Merhaba" });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        var body = await resp.Content.ReadFromJsonAsync<PreviewResponse>();
+        var parts = await PartsAsync(licenseId, "Merhaba");
+        body!.Blocker.Should().BeNull();
+        body.Sufficient.Should().BeTrue();
+        body.FinalMessage.Should().StartWith("Kampanya: Merhaba\n")
+            .And.Be(Text.Preview(parts), "yayıncı gönderimde gidecek metni görür");
+        body.SegmentsPerMessage.Should().Be(Text.SegmentsFor(parts));
+    }
+
+    [Fact]
+    public async Task Preview_marka_degisince_blocker()
+    {
+        // Beyan markaya bağlı (spec §6.3): hesabın markası sonradan değişirse
+        // yeni marka başka bir hizmet sağlayıcının olabilir, kimlik yok sayılır.
+        var (client, licenseId) = await SetupAsync(iysOnly: 1);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var account = await db.NetgsmAccounts.SingleAsync(a => a.LicenseId == licenseId);
+            account.BrandCode += "9";
+            await db.SaveChangesAsync();
+        }
+
+        var resp = await client.PostAsJsonAsync(
+            $"/api/v1/licenses/{licenseId}/sms-campaigns/preview", new { messageBody = "Merhaba" });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        var body = await resp.Content.ReadFromJsonAsync<PreviewResponse>();
+        body!.Sufficient.Should().BeFalse();
+        body.Blocker.Should().Be("sms-sender-identity-missing");
+        body.FinalMessage.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Create_kimlik_yokken_409_ve_satir_yazmaz()
+    {
+        var (client, licenseId) = await SetupAsync(iysOnly: 2, withIdentity: false);
+
+        var resp = await client.PostAsJsonAsync(
+            $"/api/v1/licenses/{licenseId}/sms-campaigns", new { messageBody = "Selam" });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        var problem = await resp.Content.ReadFromJsonAsync<ProblemBody>();
+        problem!.Title.Should().Be("sms-sender-identity-missing");
+        problem.Detail.Should().Be(
+            "SMS'te görünecek işletme bilgileri eksik. Panelde Netgsm kurulum ekranından girin.");
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.SmsCampaigns.CountAsync(c => c.LicenseId == licenseId))
+            .Should().Be(0, "kapıya takılan istek kampanya satırı bırakmamalı");
+        var brand = await db.NetgsmAccounts
+            .Where(a => a.LicenseId == licenseId).Select(a => a.BrandCode).SingleAsync();
+        var audience = await db.IysConsents
+            .Where(c => c.BrandCode == brand).Select(c => c.Recipient).ToListAsync();
+        audience.Should().HaveCount(2);
+        (await db.SmsCampaignRecipients.CountAsync(r => audience.Contains(r.Phone)))
+            .Should().Be(0, "alıcı satırı da yazılmamalı");
+    }
+
+    [Fact]
+    public async Task Create_kopyalari_yazar()
+    {
+        var (client, licenseId) = await SetupAsync(iysOnly: 1);
+        var msg = new string('a', 100);
+
+        var resp = await client.PostAsJsonAsync(
+            $"/api/v1/licenses/{licenseId}/sms-campaigns", new { messageBody = msg });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        var created = await resp.Content.ReadFromJsonAsync<CreateResponse>();
+        var line = await IdentityLineAsync(licenseId);
+        var segments = Text.SegmentsFor(new CampaignSmsParts(CampaignSmsText.NatureLabel, msg, line));
+        segments.Should().BeGreaterThan(Text.SegmentsWithoutIdentity(msg),
+            "gövde, kimlik satırı sayılmasa daha az SMS'e sığacak uzunlukta");
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var campaign = await db.SmsCampaigns.AsNoTracking().SingleAsync(c => c.Id == created!.CampaignId);
+        // Gönderim işi yalnız kopyaları okur: kimlik sonradan değişse de
+        // kampanya önizlenen metinle biter.
+        campaign.NatureLabel.Should().Be("Kampanya");
+        campaign.SenderIdentityLine.Should().Be(line);
+        campaign.SegmentsPerMessage.Should().Be(segments);
+        created!.TotalCredits.Should().Be(segments, "tek alıcı × segment");
     }
 
     [Fact]

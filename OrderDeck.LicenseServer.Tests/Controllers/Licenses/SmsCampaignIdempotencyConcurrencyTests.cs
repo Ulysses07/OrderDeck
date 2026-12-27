@@ -151,7 +151,7 @@ public sealed class SmsCampaignIdempotencyConcurrencyTests : IAsyncLifetime
 
         // Kampanya kapısı (§3.2): Create doğrulanmış NetgsmAccount ister.
         var accounts = scope.ServiceProvider.GetRequiredService<NetgsmAccountService>();
-        db.NetgsmAccounts.Add(new NetgsmAccount
+        var account = new NetgsmAccount
         {
             Id = Guid.NewGuid(),
             LicenseId = license.Id,
@@ -163,8 +163,12 @@ public sealed class SmsCampaignIdempotencyConcurrencyTests : IAsyncLifetime
             Status = NetgsmAccountStatus.Verified,
             CreatedAt = DateTimeOffset.UtcNow,
             UpdatedAt = DateTimeOffset.UtcNow,
-        });
+        };
+        db.NetgsmAccounts.Add(account);
         await db.SaveChangesAsync();
+        // ...ve o hesabın markasında gönderici kimliği (m.8). Hesap satırı
+        // önce yazılır: kimlik ona yabancı anahtarla bağlı.
+        await SmsSenderIdentitySeed.AddAsync(db, account.Id, brandCode);
         return license.Id;
     }
 }
