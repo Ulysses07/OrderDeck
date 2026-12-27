@@ -1,11 +1,11 @@
 # Toplu SMS'te zorunlu içerik (m.8/3, m.8/5, m.8/6) — tasarım
 
-Tarih: 2026-12-25. Durum: **ONAYLANDI (Burak, 25.12.2026).** 27.12 eki,
-uygulama sırasında yapıldı ve Burak'ın onayını bekliyor: kampanya kopyası markaya
+Tarih: 2026-12-25. Durum: **ONAYLANDI (Burak, 25.12.2026).** 27.12 eki
+uygulama sırasında yapıldı, **Burak 28.12.2026'da onayladı**: kampanya kopyası markaya
 bağlandı (§6.2, `SenderBrandCode`) ve yapısal kilidin sınırı açık yazıldı (§6.2).
 Plan: `docs/superpowers/plans/2026-12-25-sms-kampanya-m8-icerik.md`. Dal
 `docs/sms-kampanya-m8-icerik` (origin/master `69dad8f2` üstünden). Bağlantılı iş:
-kampanya SMS'inde ret bağlantısı, uygulandı, DRAFT PR #618
+kampanya SMS'inde ret bağlantısı, uygulandı, PR #618
 (`feat/iys-sms-ret-baglantisi`). Bu tasarım onun üstüne kurulur.
 
 ## 1. Neden
