@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Data.SqlTypes;
+using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
@@ -21,6 +23,7 @@ using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.Services.Bank;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 
@@ -29,23 +32,31 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// sorguyu C#'ta koşar; birleşim, sol birleşim, imleç karşılaştırması (<c>Guid.CompareTo</c>), boş değerli tarih penceresi, alt sorgu
 /// (EXISTS) ve listede arama SQL'e çevrilemezse ancak burada düşer. Aynı senaryo (Id'ler ve anlar bir kez üretilir) iki sağlayıcıya
 /// yazılır; SQL'in sonucu beklenene, InMemory'ninki SQL'inkine eşit. Eşit anlı iki sorunun Id'leri iki sağlayıcının sırasında da aynı
-/// sırada üretilir (SQL Server <c>uniqueidentifier</c>'ı .NET'ten farklı sıralar). S3b: Onaylananlar'ın iki kaynağının (banka ödemesi,
-/// <c>ClosedByReceipt</c>) bellekteki birleşimi sağlayıcının Guid sırasıyladır (Karar 18): eşit anlı banka ödemesi ve kapanışın Id'leri
-/// bilerek iki sağlayıcıda ters sıralanır, her sağlayıcının sayfaları kendi sırasıyla beklenir (birleşim <c>Guid.CompareTo</c> ile
-/// yapılsaydı SQL'de sayfa sınırında öğe kaybolurdu). Panel lisansının banka ödemesi kolu bir EXISTS'tir: komut metni ve iki banka
-/// ödemeli lisansın tek dönmesi bunu gösterir. S3d (planı Görev 12): Onaylananlar'ın kargo nedeni ve kart kararının farkı sayfa başına
-/// toplu okumalarla (adımlar; ödemelerin <c>shownDifference</c> taşıyan <c>ShipmentDecided</c> olayları: <c>PaymentId</c> listesi ve
-/// <c>DetailsJson</c> üzerinde <c>LIKE</c>), JSON bellekte ayrıştırılır; ayrıntısı bozuk olay iki sağlayıcıda da tek <c>Error</c>
-/// günlüğüyle (yalnız ödeme ve olay Id'si) yok sayılır. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// sırada üretilir (SQL Server <c>uniqueidentifier</c>'ı .NET'ten farklı sıralar); liste 1'lik sayfalarla okunur, sınır aralarına
+/// düşer. S3b: Onaylananlar'ın iki kaynağının (banka ödemesi, <c>ClosedByReceipt</c>) bellekteki birleşimi sağlayıcının Guid
+/// sırasıyladır (Karar 18): eşit anlı banka ödemesi ve kapanışın Id'leri bilerek iki sağlayıcıda ters sıralanır, her sağlayıcının
+/// sayfaları kendi sırasıyla beklenir (birleşim <c>Guid.CompareTo</c> ile yapılsaydı SQL'de sayfa sınırında öğe kaybolurdu). Arama
+/// (sahibin isteği 25.12) aynı ikilinin işlem anını da eşit tutar: aramanın iki kaynağının (karar satırları, banka ödemeleri)
+/// bellekteki birleşimi ve imlecinin eşitlik kolu da SQL Server'da sınanır. Panel lisansının banka ödemesi kolu bir EXISTS'tir:
+/// komut metni ve iki banka ödemeli lisansın tek dönmesi bunu gösterir. S3d (planı Görev 12): Onaylananlar'ın kargo nedeni ve kart
+/// kararının farkı sayfa başına toplu okumalarla (adımlar; ödemelerin <c>shownDifference</c> taşıyan <c>ShipmentDecided</c> olayları:
+/// <c>PaymentId</c> listesi ve <c>DetailsJson</c> üzerinde <c>LIKE</c>), JSON bellekte ayrıştırılır; ayrıntısı bozuk olay iki
+/// sağlayıcıda da tek <c>Error</c> günlüğüyle (yalnız ödeme ve olay Id'si) yok sayılır. Testcontainers kullanır; CI ubuntu işinde
+/// koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
 public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
 {
     private readonly SqlServerContainerFixture _sql;
+    private readonly ITestOutputHelper _output;
     private string _connStr = null!;
 
-    public PanelBankTransfersRelationalTests(SqlServerContainerFixture sql) => _sql = sql;
+    public PanelBankTransfersRelationalTests(SqlServerContainerFixture sql, ITestOutputHelper output)
+    {
+        _sql = sql;
+        _output = output;
+    }
 
     public async Task InitializeAsync()
     {
@@ -88,6 +99,125 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
         command.Should().MatchRegex(@"EXISTS \(\s*SELECT 1\s+FROM \[Payments\] AS \[\w+\]\s+WHERE [^)]*\[BankTransactionId\] IS NOT NULL",
             "banka ödemesi kolu filtreli indeksin yüklemiyle bir EXISTS");
         command.Should().NotContain("JOIN", "lisansı banka ödemesi sayısınca çoğaltan birleşim yok");
+
+        // Arama (sahibin isteği 25.12): öğeler listedekinin aynısı. İkinci kiracının eşit anlı banka satırı ve kapanışı (iki kaynak)
+        // sağlayıcının Guid sırasıyla birleşir, 1'lik sayfalarda sınır aralarına düşer; öbür sonuçlar iki sağlayıcıda aynı.
+        var searchSql = await s.SearchAsync(sql);
+        var searchMemory = await s.SearchAsync(memory);
+        s.AssertSearch(searchSql, fromSql.MergeApproved, relational: true);
+        s.AssertSearch(searchMemory, fromMemory.MergeApproved, relational: false);
+        searchMemory.Should().BeEquivalentTo(searchSql,
+            o => o.WithStrictOrdering().Excluding(r => r.Merged).Excluding(r => r.MergedPages));
+
+        // Pencere yalnız gösterilen sütunları okur; bağlı müşterilerin adları tek sorguda, Id listesi tek JSON parametresi (OPENJSON;
+        // EF Core 10'un varsayılanı Id başına parametredir, dolu pencerede SQL Server'ın 2100 sınırını aşardı). Sonuçlar kapanış:
+        // önerisiz sorunun eşleştirici okuması (hareketin tamamı) bu sayfada yok.
+        var searchProbe = new CommandProbe();
+        await using (var probed = NewSqlDb(searchProbe))
+            (await s.SearchClosuresAsync(probed)).Items.Should().HaveCount(3, "ön koşul: sahibin penceresindeki üç kapanış");
+        searchProbe.Commands.Should().NotContain(
+            c => c.Contains("[CounterpartyName]") || c.Contains("[RawJson]") || c.Contains("[CounterpartyIbanHash]")
+                 || c.Contains("[CounterpartyTaxIdHash]"),
+            "gönderen adı, IBAN ve vergi özeti ve RawJson aramanın sorgusuna girmez");
+        searchProbe.Commands.Should().Contain(c => c.Contains("[WpfCustomerProjections]") && c.Contains("OPENJSON"),
+            "bağlı müşterilerin Id listesi tek JSON parametresi");
+    }
+
+    /// <summary>Aramanın penceresinin ölçümü (sahibin isteği 25.12; <see cref="BankTransferReader.SearchWindow"/>), gerçek SQL
+    /// Server'da: pencereden bir fazla soru satırı (açıklaması ~120 karakterlik harf metni, her birinin önerisi 600 müşteriden biri);
+    /// arama beş kez koşar, süreler test çıktısına yazılır (görmek için ayrıntılı konsol günlükçüsü). Süre iddia edilmez (yük altında
+    /// düşer); iddialar: pencere doldu, en eski satır eşleşse de aranmadı, öbür eşleşmeler en yeniden döndü.</summary>
+    [Fact]
+    public async Task Arama_penceresi_olcumu_dolu_pencerede_en_eski_aranmaz()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var tenant = Guid.NewGuid();
+        var license = Guid.NewGuid();
+        var tag = Scenario.Letters(12);
+        var window = BankTransferReader.SearchWindow;
+        var matching = new List<Guid>();
+        await using (var seed = NewSqlDb())
+        {
+            seed.Customers.Add(new Customer { Id = tenant, Email = $"t-{tenant:N}@example.invalid", CreatedAt = now });
+            seed.Licenses.Add(new License
+            {
+                Id = license, CustomerId = tenant, LicenseKey = $"bt-{Guid.NewGuid():N}", SkuCode = "STD", ActivationSlots = 1,
+                IssuedAt = now.AddDays(-10), ExpiresAt = now.AddDays(30), BankQuestionsEnabled = true,
+                BankQuestionsSince = now.AddDays(-3),
+            });
+            seed.ObifinConnections.Add(new ObifinConnection
+            {
+                Id = Guid.NewGuid(), LicenseId = license, BaseUrl = "https://obifin.invalid", UserCode = $"u-{Guid.NewGuid():N}",
+                Status = ObifinConnectionStatus.Verified, LastPolledAt = now.AddMinutes(-10), CreatedAt = now, UpdatedAt = now,
+            });
+            var customers = Enumerable.Range(0, 600).Select(_ => new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(), LicenseId = license, Platform = "instagram", Username = $"alici_{Scenario.Letters(10)}",
+                FullName = $"Örnek {Scenario.Letters(8)}", DisplayName = $"Görünen {Scenario.Letters(8)}", UpdatedAt = now,
+            }).ToList();
+            seed.WpfCustomerProjections.AddRange(customers);
+            for (var i = 0; i <= window; i++)
+            {
+                var id = Guid.NewGuid();
+                var hit = i % 100 == 0;
+                if (hit) matching.Add(id);
+                var words = string.Join(' ', Enumerable.Range(0, 10).Select(_ => Scenario.Letters(10)));
+                seed.BankTransactions.Add(new BankTransaction
+                {
+                    Id = id, LicenseId = license, ObifinId = i + 1, ObifinAccountId = 1, BankaKodu = "qnb",
+                    Direction = BankTransactionDirection.Incoming, Amount = 100m + i, Currency = "TL",
+                    OccurredAt = now.AddMinutes(-1 - i), Description = $"HAVALE {(hit ? tag : Scenario.Letters(12))} {words}",
+                    TransactionCode = "FT", FetchedAt = now.AddMinutes(-1 - i),
+                });
+                seed.PaymentMatches.Add(new PaymentMatch
+                {
+                    Id = Guid.NewGuid(), LicenseId = license, BankTransactionId = id, Status = PaymentMatchStatus.Proposed,
+                    Layer = PaymentMatchLayer.UsernameInDescription,
+                    Decision = (i % 3) switch
+                    {
+                        0 => PaymentMatchDecision.Awaiting,
+                        1 => PaymentMatchDecision.Unmatched,
+                        _ => PaymentMatchDecision.Dismissed,
+                    },
+                    DismissReason = i % 3 == 2 ? BankDismissReason.Other : null,
+                    DecisionRevision = 1, ProposedWpfCustomerId = customers[i % customers.Count].Id,
+                    MatcherVersion = PaymentMatcher.PersonLevelVersion, CreatedAt = now, UpdatedAt = now,
+                });
+            }
+            await seed.SaveChangesAsync();
+        }
+
+        var owner = new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel);
+        async Task<T> TimeAsync<T>(string what, Func<BankTransferReader, Task<T>> read)
+        {
+            var times = new List<double>();
+            T last = default!;
+            for (var run = 0; run < 5; run++)
+            {
+                await using var db = NewSqlDb();
+                var reader = Scenario.NewReader(db);
+                var watch = Stopwatch.StartNew();
+                last = await read(reader);
+                times.Add(watch.Elapsed.TotalMilliseconds);
+            }
+            _output.WriteLine($"{what}: {window + 1} satır, 600 müşteri, 5 koşu (ms): "
+                              + string.Join(", ", times.Select(t => t.ToString("F0", CultureInfo.InvariantCulture)))
+                              + $"; medyan {times.Order().ElementAt(2).ToString("F0", CultureInfo.InvariantCulture)}");
+            return last;
+        }
+
+        var ct = CancellationToken.None;
+        var result = await TimeAsync("Arama, 20 sonuç", r => r.SearchAsync(license, tag, null, 50, owner, ct));
+        var none = Scenario.Letters(12);
+        (await TimeAsync("Arama, sonuçsuz (yalnız pencere)", r => r.SearchAsync(license, none, null, 50, owner, ct)))
+            .OlderNotSearched.Should().BeTrue();
+        await TimeAsync("Arama, sonuçsuz, 1000'lik pencere", r => r.SearchAsync(license, none, null, 50, owner, ct, window: 1000));
+        await TimeAsync("Liste, Onay bekleyen ilk sayfa (karşılaştırma)", r => r.ListAsync(license, "awaiting", null, 50, owner, ct));
+
+        result.OlderNotSearched.Should().BeTrue("pencereden bir fazla satır var");
+        result.Items.Select(h => h.Transfer.Id).Should().Equal(matching.SkipLast(1),
+            "en eski eşleşme pencerenin dışında: aranmadı; öbürleri en yeniden");
+        result.NextCursor.Should().BeNull("eşleşmeler bir sayfaya sığar");
     }
 
     private LicenseDbContext NewSqlDb(IInterceptor? interceptor = null)
@@ -137,6 +267,12 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
     private sealed record ViewedEvent(string? ReasonCode, BankDecisionActorKind Actor, Guid? OperatorId, BankDecisionSurface Surface,
         IReadOnlyList<Guid> TxIds);
 
+    /// <summary>Aramanın okumaları (<see cref="Scenario.SearchAsync"/>): banka lisansında A'nın kullanıcı adı ve "dekontlu"nun iki
+    /// sayfası; ikinci kiracının banka lisansında müşterinin kullanıcı adı, tek sayfa ve 1'lik sayfalarla (bu ikisinin sırası
+    /// sağlayıcınınki, iki sağlayıcı arasında karşılaştırılmaz).</summary>
+    private sealed record SearchResults(BankTransferSearchResult ByName, BankTransferSearchResult Closures,
+        BankTransferSearchResult Rest, BankTransferSearchResult Merged, IReadOnlyList<BankTransferSearchResult> MergedPages);
+
     /// <summary>
     /// Kiracının üç lisansı: bankasız en eski, banka lisansı (enabled; panel lisansı), daha yeni <c>Since</c>'li. Banka lisansında
     /// A (kullanıcı adı, istek kaydı) ve B (IBAN bağı); üç soru (öneri A'lı, önerisiz çelişki, açıklaması silinmiş; ikisi eşit
@@ -144,7 +280,8 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
     /// takılı hareket (satırsız ve <c>None</c>), dekontlar ve iki bekleyen kargo adımı. S3b (Görev 15): ikinci kiracının banka
     /// lisansında Onaylananlar'ın iki kaynağı: T+1 sa otomatik onayın hareketi silinmiş banka satırı, T'de eşit anlı banka satırı
     /// (hareketi duruyor; aynı hareketin geri alınmış eski satırı da var) ve dekonta bağlı kapanış (Id'leri iki sağlayıcıda ters
-    /// sıralı), T−1 sa ödemesiz kapanış, pencere dışında (−31 gün) banka satırı; üçüncü kiracının bağlantısız, <c>Since</c>'siz,
+    /// sıralı; işlem anları da eşit, aramanın birleşimi için), T−1 sa ödemesiz kapanış, pencere dışında (−31 gün) banka satırı;
+    /// üçüncü kiracının bağlantısız, <c>Since</c>'siz,
     /// iki geri alınmış banka satırı olan lisansı. <see cref="SeedAsync"/> her çağrıda yeni varlıklar kurar.
     /// </summary>
     private sealed class Scenario
@@ -215,7 +352,8 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
 
             // Onaylananlar'ın eşit anlı banka satırı ve kapanışı iki sağlayıcıda TERS sırada (S3b Karar 18): .NET'te banka satırının
             // Id'si küçük, SQL Server'ın uniqueidentifier sırasında büyük. Birleşim sağlayıcının sırasıyla yapılmazsa SQL'de sayfa
-            // sınırında öğe kaybolur; aynı sırada üretilselerdi iki sıra ayrılmaz, yanlış birleşim de geçerdi.
+            // sınırında öğe kaybolur; aynı sırada üretilselerdi iki sıra ayrılmaz, yanlış birleşim de geçerdi. İşlem anları da eşit:
+            // aramanın iki kaynağının birleşimi için aynı ders.
             do
             {
                 first = Guid.NewGuid();
@@ -236,7 +374,7 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
         private DateTimeOffset LastSync => _now.AddMinutes(-20);
         private DateTimeOffset MergeAt => _now.AddHours(-2);
 
-        private static string Letters(int length) =>
+        public static string Letters(int length) =>
             new(Enumerable.Range(0, length).Select(_ => (char)('a' + Random.Shared.Next(26))).ToArray());
 
         public async Task SeedAsync(LicenseDbContext db)
@@ -382,8 +520,9 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
             AddMergeDecided(db, _mergeBankPayment, reverting, MergeAt.AddMinutes(20),
                 Json(new { decision = "normal", difference = 99m, shownDifference = 99m }));
 
-            // T'de dekonta bağlı kapanış (değerlendirme kapattı: onaylayan sistem), dekontu düz onaylı.
-            AddMergeTransfer(db, _mergeClosed, MergeAt.AddMinutes(-40), 220m, PaymentMatchDecision.ClosedByReceipt, MergeAt,
+            // T'de dekonta bağlı kapanış (değerlendirme kapattı: onaylayan sistem), dekontu düz onaylı. İşlem anı da banka satırınınkiyle
+            // eşit: arama iki kaynağı (karar satırları, banka ödemeleri) işlem anına göre birleştirir, eşitlik orada da Guid sırasındadır.
+            AddMergeTransfer(db, _mergeClosed, MergeAt.AddMinutes(-30), 220m, PaymentMatchDecision.ClosedByReceipt, MergeAt,
                 _mergeReceipt, m =>
                 {
                     m.Status = PaymentMatchStatus.ConfirmedByHuman;
@@ -551,7 +690,7 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
                 await reader.CountAsync(_license, staff: true, _now, ct),
                 await reader.LicenseCountAsync(_bankless, _now, ct),
                 await reader.LicenseCountAsync(_license, _now, ct),
-                await PagesAsync(_license, "awaiting", 2, owner),
+                await PagesAsync(_license, "awaiting", 1, owner),
                 await reader.ListAsync(_license, "unmatched", null, 50, owner, ct),
                 await PagesAsync(_license, "dismissed", 1, owner),
                 await PagesAsync(_license, "approved", 2, owner),
@@ -583,14 +722,19 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
             r.BanklessLicenseCount.Should().BeNull("bağlantısız ve Since'siz lisans");
             r.OwnLicenseCount.Should().Be(expectedCount);
 
+            // En yeniden (sahibin kararı 25.12): eşit anlı iki soru sağlayıcının Guid sırasında azalan. 1'lik sayfalar: ilk sayfa sınırı
+            // eşit anlı iki sorunun arasına düşer (imlecin eşitlik kolu: Id'si küçük olan sonraki sayfada gelir, büyük olan yinelenmez),
+            // ikincisi eşit anlı ikiliyle daha eski soru arasına.
             r.Awaiting.Select(p => p.Items.Select(i => i.Id)).Should().BeEquivalentTo(
-                new[] { new[] { _proposed, _conflict }, new[] { _purged } }, o => o.WithStrictOrdering());
-            r.Awaiting[0].NextCursor.Should().Be(TickCursor.Encode(TieAt, _conflict));
-            r.Awaiting[1].NextCursor.Should().BeNull();
+                new[] { new[] { _purged }, new[] { _conflict }, new[] { _proposed } }, o => o.WithStrictOrdering());
+            r.Awaiting[0].NextCursor.Should().Be(TickCursor.Encode(TieAt, _purged));
+            r.Awaiting[1].NextCursor.Should().Be(TickCursor.Encode(TieAt, _conflict));
+            r.Awaiting[2].NextCursor.Should().BeNull();
             var refA = new BankCustomerRef(_a.ToString("N"), _usernameA, "instagram");
             var refB = new BankCustomerRef(_b.ToString("N"), _usernameB, "tiktok");
+            var awaiting = r.Awaiting.SelectMany(p => p.Items).ToDictionary(i => i.Id);
 
-            var proposed = r.Awaiting[0].Items[0];
+            var proposed = awaiting[_proposed];
             proposed.Description.Should().Be(BankDescriptionMasker.Mask($"HAVALE {_usernameA} {_iban}")).And.NotContain(_iban);
             proposed.IbanMasked.Should().Be(BankHasher.MaskIban(_iban));
             proposed.Proposal.Should().Be(refA);
@@ -604,14 +748,14 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
             proposed.Requests.Receipts.Select(x => (x.PaymentId, x.Status, x.Customer)).Should().Equal(
                 (_othersApproved, "approved", refB), (_aPending, "pending", refA));
 
-            var conflict = r.Awaiting[0].Items[1];
+            var conflict = awaiting[_conflict];
             conflict.Proposal.Should().BeNull();
             conflict.Candidates.Should().Equal(refA, refB);
             conflict.Requests!.Rows.Should().BeEmpty();
             conflict.Requests.Receipts.Select(x => (x.PaymentId, x.Customer))
                 .Should().Equal((_unknownForConflict, (BankCustomerRef?)null));
 
-            var purged = r.Awaiting[1].Items[0];
+            var purged = awaiting[_purged];
             (purged.Description, purged.DescriptionPurged).Should().Be(((string?)null, true));
 
             var declined = r.Unmatched.Items.Should().ContainSingle().Subject;
@@ -630,11 +774,13 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
 
             r.Viewed.Select(e => (e.ReasonCode, e.Actor, e.OperatorId)).Should().Equal(
                 ("awaiting", BankDecisionActorKind.Owner, (Guid?)null), ("awaiting", BankDecisionActorKind.Owner, null),
-                ("unmatched", BankDecisionActorKind.Owner, null), ("dismissed", BankDecisionActorKind.Owner, null),
-                ("dismissed", BankDecisionActorKind.Owner, null), ("approved", BankDecisionActorKind.Owner, null),
-                ("approved", BankDecisionActorKind.Owner, null), ("approved", BankDecisionActorKind.Staff, _operator));
-            r.Viewed[0].TxIds.Should().Equal(_proposed, _conflict);
-            r.Viewed[7].TxIds.Should().Equal(_h47);
+                ("awaiting", BankDecisionActorKind.Owner, null), ("unmatched", BankDecisionActorKind.Owner, null),
+                ("dismissed", BankDecisionActorKind.Owner, null), ("dismissed", BankDecisionActorKind.Owner, null),
+                ("approved", BankDecisionActorKind.Owner, null), ("approved", BankDecisionActorKind.Owner, null),
+                ("approved", BankDecisionActorKind.Staff, _operator));
+            r.Viewed[0].TxIds.Should().Equal(_purged);
+            r.Viewed[1].TxIds.Should().Equal(_conflict);
+            r.Viewed[8].TxIds.Should().Equal(_h47);
 
             // S3b (Görev 15): panel lisansının banka ödemesi kolu, Onaylananlar'ın sayacı.
             r.PaymentOnlyBankLicense.Should().Be(_paymentOnly, "bağlantısız ve Since'siz, banka ödemeli lisans banka lisansıdır");
@@ -679,7 +825,7 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
                 PaymentId: _mergeBankPayment, Customer: customer, TransactionDeleted: false, ShipmentState: "waiting",
                 ShipmentReason: "sessionlive", ShipmentDifference: -40m));
             items[_mergeClosed].Should().BeEquivalentTo(new BankTransferItem(_mergeClosed, 1, "closedbyreceipt", 220m,
-                MergeAt.AddMinutes(-40), IbanMasked: null, Description: description, DescriptionPurged: false, Proposal: null,
+                MergeAt.AddMinutes(-30), IbanMasked: null, Description: description, DescriptionPurged: false, Proposal: null,
                 ManualCustomer: null, Layer: null, Candidates: [], AskReasons: [], Requests: null, DismissReason: null,
                 DecidedAt: MergeAt, ApprovalSource: "receipthuman", ApprovedBy: "system", PaymentId: _mergeReceipt,
                 Customer: customer, TransactionDeleted: false, ShipmentState: null, ShipmentReason: null, ShipmentDifference: null));
@@ -703,6 +849,66 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
                 .And.Contain(_mergeDeletedPayment.ToString(), "{0}: ödemenin Id'si", provider)
                 .And.NotContain(_mergeCustomer.ToString("N"), "{0}: yalnız olay ve ödeme Id'si", provider)
                 .And.NotContain(_mergeUsername, "{0}: yalnız olay ve ödeme Id'si", provider);
+        }
+
+        /// <summary>Aramanın okumaları (sahibin isteği 25.12), sahip olarak: banka lisansında A'nın kullanıcı adı, "dekontlu" 2'lik
+        /// sayfalarla (ikinci sayfa ilkinin imleciyle, sorgu büyük harfle), ikinci kiracının banka lisansında müşterinin kullanıcı
+        /// adı tek sayfa ve 1'lik sayfalarla (her sayfa öncekinin imleciyle). RunAsync'ten sonra koşar: okuma denetimleri onun
+        /// sonucuna girmez.</summary>
+        public async Task<SearchResults> SearchAsync(LicenseDbContext db)
+        {
+            var reader = NewReader(db);
+            var owner = new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel);
+            var ct = CancellationToken.None;
+            var byName = await reader.SearchAsync(_license, _usernameA, null, 50, owner, ct);
+            var closures = await reader.SearchAsync(_license, "dekontlu", null, 2, owner, ct);
+            var rest = await reader.SearchAsync(_license, "DEKONTLU", closures.NextCursor, 2, owner, ct);
+            var merged = await reader.SearchAsync(_merge, _mergeUsername, null, 50, owner, ct);
+            var mergedPages = new List<BankTransferSearchResult> { await reader.SearchAsync(_merge, _mergeUsername, null, 1, owner, ct) };
+            while (mergedPages[^1].NextCursor is { } cursor && mergedPages.Count < 10)
+                mergedPages.Add(await reader.SearchAsync(_merge, _mergeUsername, cursor, 1, owner, ct));
+            return new SearchResults(byName, closures, rest, merged, mergedPages);
+        }
+
+        /// <summary>Banka lisansında "dekontlu" araması, tek sayfa (komut sınaması).</summary>
+        public Task<BankTransferSearchResult> SearchClosuresAsync(LicenseDbContext db) =>
+            NewReader(db).SearchAsync(_license, "dekontlu", null, 50,
+                new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel), CancellationToken.None);
+
+        /// <summary>Aramanın beklenen sonucu, bir sağlayıcınınki (<see cref="SearchAsync"/>): A'nın adı açıklamada ve önerisinde
+        /// geçen iki soru ve "Hayır" denmiş eşleşmeyen, en yeniden, hâlleriyle (eşit anlı, açıklaması silinmiş soru eşleşmez);
+        /// sahibin penceresindeki üç kapanış, imleçle iki sayfada (−31 günlük dışarıda); ikinci kiracıda banka ödemesi ve iki kapanış
+        /// (hareketi silinmiş, müşterisiz otomatik onay eşleşmez), öğeleri Onaylananlar'daki öğelerin aynısı. İşlem anı eşit banka
+        /// satırı (banka ödemesi kaynağı) ve kapanış (karar satırı kaynağı) SAĞLAYICININ Guid sırasıyla birleşir (SQL Server'da banka
+        /// satırı önce, .NET'te kapanış); 1'lik sayfalarda sınır aralarına düşer, kayıp ve tekrar yok, imleç (işlem anı, hareket
+        /// Id'si). Birleşim ya da imleç süzgeci başka sırayla yapılsaydı SQL'de sayfa sınırında öğe kaybolurdu (Onaylananlar'ın
+        /// birleşimiyle aynı ders, <see cref="AssertMerged"/>). Pencere dolmadı.</summary>
+        public void AssertSearch(SearchResults r, IReadOnlyList<BankTransferPage> mergeApproved, bool relational)
+        {
+            r.ByName.Items.Select(h => (h.State, h.Transfer.Id)).Should().Equal(
+                ("unmatched", _declined), ("awaiting", _conflict), ("awaiting", _proposed));
+            r.ByName.Items[2].Transfer.Description.Should().Be(BankDescriptionMasker.Mask($"HAVALE {_usernameA} {_iban}"))
+                .And.NotContain(_iban);
+            r.Closures.Items.Select(h => (h.State, h.Transfer.Id)).Should().Equal(("approved", _h47), ("approved", _h49));
+            r.Closures.NextCursor.Should().NotBeNull();
+            r.Rest.Items.Select(h => (h.State, h.Transfer.Id)).Should().Equal(("approved", _d29));
+            r.Rest.NextCursor.Should().BeNull();
+
+            var tied = relational ? new[] { _mergeBank, _mergeClosed } : new[] { _mergeClosed, _mergeBank };
+            var expected = tied.Append(_mergeOlder).ToList();
+            var because = relational ? "SQL Server'ın uniqueidentifier sırası" : "InMemory'nin Guid.CompareTo sırası";
+            r.Merged.Items.Select(h => (h.State, h.Transfer.Id)).Should().Equal(expected.Select(id => ("approved", id)), because);
+            r.MergedPages.SelectMany(p => p.Items.Select(h => h.Transfer.Id)).Should().Equal(expected,
+                "{0}; sayfa sınırında kayıp ve tekrar yok", because);
+            r.MergedPages.Should().HaveCount(expected.Count).And.AllSatisfy(p => p.Items.Should().ContainSingle());
+            foreach (var page in r.MergedPages.SkipLast(1))
+                page.NextCursor.Should().Be(TickCursor.Encode(page.Items[0].Transfer.OccurredAt, page.Items[0].Transfer.Id));
+            r.MergedPages[^1].NextCursor.Should().BeNull();
+            var listed = mergeApproved.SelectMany(p => p.Items).ToDictionary(i => i.Id);
+            foreach (var hit in r.Merged.Items)
+                hit.Transfer.Should().BeEquivalentTo(listed[hit.Transfer.Id], "Onaylananlar'daki öğenin aynısı");
+            new[] { r.ByName, r.Closures, r.Rest, r.Merged }.Concat(r.MergedPages)
+                .Should().OnlyContain(page => !page.OlderNotSearched, "pencere dolmadı");
         }
 
         private void AddLicense(LicenseDbContext db, Guid id, DateTimeOffset issuedAt, bool flag, DateTimeOffset? since) =>
