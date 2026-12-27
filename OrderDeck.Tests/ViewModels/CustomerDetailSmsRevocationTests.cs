@@ -56,7 +56,7 @@ public sealed class CustomerDetailSmsRevocationTests : IDisposable
 
     public void Dispose() => _db.Dispose();
 
-    private CustomerDetailViewModel Build(IDrawerService drawers)
+    private CustomerDetailViewModel Build(IDrawerService drawers, bool withLicense = true)
     {
         var clock = new Mock<IClock>();
         clock.Setup(c => c.UnixNow()).Returns(1_800_000_000L);
@@ -66,7 +66,7 @@ public sealed class CustomerDetailSmsRevocationTests : IDisposable
         var labelSvc = new LabelService(labels, customerSvc, _db, clock.Object);
         var api = _server.Client();
         var revocations = new SmsRevocationService(api, _queue,
-            new FakeLicense { CurrentLicenseKey = _server.LicenseKey }, clock.Object,
+            new FakeLicense { CurrentLicenseKey = withLicense ? _server.LicenseKey : null }, clock.Object,
             NullLogger<SmsRevocationService>.Instance);
         return new CustomerDetailViewModel(_customers, labels, labelSvc, new GiveawayRepository(_db),
             new StreamSessionService(sessions, clock.Object), api, drawers: drawers,
@@ -114,7 +114,7 @@ public sealed class CustomerDetailSmsRevocationTests : IDisposable
         await vm.RevokeSmsCommand.ExecuteAsync(null);
 
         _server.RecordAttempts.Should().BeEmpty();
-        _queue.FindByPhone(phone).Should().BeNull();
+        _queue.FindByPhone(_server.LicenseKey, phone).Should().BeNull();
         vm.SmsRevocation!.Status.Should().Be(SmsRevocationCardStatus.NotRevoked);
     }
 
@@ -127,7 +127,7 @@ public sealed class CustomerDetailSmsRevocationTests : IDisposable
 
         await vm.RevokeSmsCommand.ExecuteAsync(null);
 
-        _queue.FindByPhone(phone).Should().NotBeNull("bağlantı yokken ret kaybolmaz");
+        _queue.FindByPhone(_server.LicenseKey, phone).Should().NotBeNull("bağlantı yokken ret kaybolmaz");
         vm.SmsRevocation!.Status.Should().Be(SmsRevocationCardStatus.Pending);
         vm.RevokeSmsCommand.CanExecute(null).Should().BeFalse();
     }
@@ -151,6 +151,21 @@ public sealed class CustomerDetailSmsRevocationTests : IDisposable
 
         vm.SmsRevocation!.Status.Should().Be(SmsRevocationCardStatus.InvalidPhone);
         vm.RevokeSmsCommand.CanExecute(null).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Lisans_secili_degilken_ret_kuyruga_girmez_ve_kart_numarayi_suclamaz()
+    {
+        var phone = TestPhone.NewE164();
+        var vm = await OpenAsync(Build(new AnsweringDrawers(answer: true), withLicense: false), SeedCustomer(phone));
+        vm.SmsRevocation!.Status.Should().Be(SmsRevocationCardStatus.Unknown);
+
+        await vm.RevokeSmsCommand.ExecuteAsync(null);
+
+        _queue.FindByPhone(_server.LicenseKey, phone).Should().BeNull();
+        _server.RecordAttempts.Should().BeEmpty();
+        vm.SmsRevocation!.Status.Should().Be(SmsRevocationCardStatus.Unknown,
+            "kuyruğa alınamamasının nedeni numara değil seçili lisansın olmaması");
     }
 
     [Fact]

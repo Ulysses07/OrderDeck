@@ -44,7 +44,7 @@ public sealed class SmsRevocationPushHostedServiceTests : IDisposable
         try
         {
             var deadline = DateTime.UtcNow + TestPatience.Upper;
-            while (queue.FindByPhone(item.Phone) is not null && DateTime.UtcNow < deadline)
+            while (queue.FindByPhone(server.LicenseKey, item.Phone) is not null && DateTime.UtcNow < deadline)
                 await Task.Delay(20);
         }
         finally
@@ -53,6 +53,6 @@ public sealed class SmsRevocationPushHostedServiceTests : IDisposable
         }
 
         server.Recorded.Should().ContainKey(item.RequestId);
-        queue.FindByPhone(item.Phone).Should().BeNull();
+        queue.FindByPhone(server.LicenseKey, item.Phone).Should().BeNull();
     }
 }

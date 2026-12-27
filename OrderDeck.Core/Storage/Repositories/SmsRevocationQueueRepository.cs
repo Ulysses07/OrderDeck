@@ -5,11 +5,13 @@ namespace OrderDeck.Core.Storage.Repositories;
 
 /// <summary>Masaüstünde girilmiş, sunucuya henüz ulaşmamış bir SMS reddi.</summary>
 /// <param name="RequestId">Sunucunun tekrarı tanıdığı anahtar; yeniden denemede değişmez.</param>
+/// <param name="LicenseKey">Reddin girildiği lisans — ret o lisansın markasına aittir ve yalnız o lisans seçiliyken
+/// gönderilir.</param>
 /// <param name="Phone">E.164 — kayıt anında karttaki numara.</param>
 /// <param name="RecordedAt">Yayıncının reddi girdiği an (unix saniye).</param>
 /// <param name="NextAttemptAt">Boşsa hemen; doluysa o andan (unix saniye) önce denenmez.</param>
 public sealed record PendingSmsRevocation(
-    Guid RequestId, string Phone, long RecordedAt, int Attempts, long? NextAttemptAt, string? LastError);
+    Guid RequestId, string LicenseKey, string Phone, long RecordedAt, int Attempts, long? NextAttemptAt, string? LastError);
 
 /// <summary>
 /// Yayıncının müşteri kartından girdiği SMS reddinin gönderim kuyruğu. Ret sunucuya ulaşana kadar burada
@@ -24,6 +26,10 @@ public sealed record PendingSmsRevocation(
 /// (kart durumu oradan okur, her bilgisayar aynısını görür), yani yerelde telefon birikmez — KVKK silmesi de
 /// bu yüzden ayrıca bu tabloya inmek zorunda değil. Bekleyen ret silinmiş bir kişiye ait olsa da gider:
 /// reddi iletmek hukuki yükümlülük.</para>
+///
+/// <para><b>Kalem girildiği lisansa bağlı</b>: yerel veritabanı lisans değişiminde korunur. Okumalar yalnız verilen
+/// lisansın kalemlerini döner; A'da girilen ret B seçiliyken ne gönderilir ne kartta görünür (sync imleçlerinin
+/// lisans anahtarına bağlanmasıyla aynı gerekçe, R6-04).</para>
 /// </summary>
 public sealed class SmsRevocationQueueRepository
 {
@@ -36,28 +42,30 @@ public sealed class SmsRevocationQueueRepository
     public SmsRevocationQueueRepository(IDbConnectionFactory factory) => _factory = factory;
 
     /// <summary>Değer satırının biçimi. Anahtar istek kimliğini taşır; değerde tekrarlanmaz.</summary>
-    private sealed record StoredValue(string Phone, long RecordedAt, int Attempts, long? NextAttemptAt, string? LastError);
+    private sealed record StoredValue(
+        string LicenseKey, string Phone, long RecordedAt, int Attempts, long? NextAttemptAt, string? LastError);
 
     private sealed record Row(string Key, string Value);
 
     /// <summary>
-    /// Reddi kuyruğa yazar. Aynı numara için bekleyen kalem varsa YENİSİ AÇILMAZ, o döner: çift tıklama ya da
-    /// kartın yeniden açılması ikinci bir beyan değildir. Denetim ve yazım aynı yazma işleminde (BEGIN
-    /// IMMEDIATE) — iki pencere aynı anda giremez.
+    /// Reddi kuyruğa yazar. Aynı lisansta aynı numara için bekleyen kalem varsa YENİSİ AÇILMAZ, o döner: çift
+    /// tıklama ya da kartın yeniden açılması ikinci bir beyan değildir. Başka lisansın kalemi ayrıdır — ret marka
+    /// başınadır. Denetim ve yazım aynı yazma işleminde (BEGIN IMMEDIATE) — iki pencere aynı anda giremez.
     /// </summary>
     /// <param name="phoneE164">Çağıran normalize eder (<see cref="Customers.PhoneNormalizer.NormalizeTr"/>).</param>
-    public PendingSmsRevocation Enqueue(string phoneE164, long recordedAt)
+    public PendingSmsRevocation Enqueue(string licenseKey, string phoneE164, long recordedAt)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(licenseKey);
         ArgumentException.ThrowIfNullOrWhiteSpace(phoneE164);
         using var write = DbWrite.Begin(_factory);
-        var existing = ReadAll(write).FirstOrDefault(i => i.Phone == phoneE164);
+        var existing = ReadAll(write).FirstOrDefault(i => i.LicenseKey == licenseKey && i.Phone == phoneE164);
         if (existing is not null)
         {
             write.Commit();
             return existing;
         }
 
-        var item = new PendingSmsRevocation(Guid.NewGuid(), phoneE164, recordedAt, 0, null, null);
+        var item = new PendingSmsRevocation(Guid.NewGuid(), licenseKey, phoneE164, recordedAt, 0, null, null);
         write.Connection.Execute(
             "INSERT INTO Settings (Key, Value) VALUES (@key, @value)",
             new { key = KeyOf(item.RequestId), value = Serialize(item) }, write.Transaction);
@@ -65,13 +73,14 @@ public sealed class SmsRevocationQueueRepository
         return item;
     }
 
-    public PendingSmsRevocation? FindByPhone(string phoneE164)
-        => ReadAll(write: null).FirstOrDefault(i => i.Phone == phoneE164);
+    /// <summary>Bu lisansta bu numara için bekleyen kalem.</summary>
+    public PendingSmsRevocation? FindByPhone(string licenseKey, string phoneE164)
+        => ReadAll(write: null).FirstOrDefault(i => i.LicenseKey == licenseKey && i.Phone == phoneE164);
 
-    /// <summary>Zamanı gelmiş kalemler, en eski girilen önce (ret sırasıyla bildirilsin).</summary>
-    public IReadOnlyList<PendingSmsRevocation> GetDue(long now, int limit)
+    /// <summary>Bu lisansın zamanı gelmiş kalemleri, en eski girilen önce (ret sırasıyla bildirilsin).</summary>
+    public IReadOnlyList<PendingSmsRevocation> GetDue(string licenseKey, long now, int limit)
         => ReadAll(write: null)
-            .Where(i => i.NextAttemptAt is null || i.NextAttemptAt <= now)
+            .Where(i => i.LicenseKey == licenseKey && (i.NextAttemptAt is null || i.NextAttemptAt <= now))
             .OrderBy(i => i.RecordedAt)
             .ThenBy(i => i.RequestId)
             .Take(limit)
@@ -113,7 +122,7 @@ public sealed class SmsRevocationQueueRepository
 
     private static string Serialize(PendingSmsRevocation item)
         => JsonSerializer.Serialize(
-            new StoredValue(item.Phone, item.RecordedAt, item.Attempts, item.NextAttemptAt, item.LastError), Json);
+            new StoredValue(item.LicenseKey, item.Phone, item.RecordedAt, item.Attempts, item.NextAttemptAt, item.LastError), Json);
 
     /// <summary>Anahtarı GUID olmayan ya da değeri çözülemeyen satır yok sayılır: bir bozuk satır kuyruğun
     /// geri kalanını rehin almasın.</summary>
@@ -125,9 +134,9 @@ public sealed class SmsRevocationQueueRepository
         try
         {
             var v = JsonSerializer.Deserialize<StoredValue>(raw, Json);
-            return v is null || string.IsNullOrWhiteSpace(v.Phone)
+            return v is null || string.IsNullOrWhiteSpace(v.Phone) || string.IsNullOrWhiteSpace(v.LicenseKey)
                 ? null
-                : new PendingSmsRevocation(requestId, v.Phone, v.RecordedAt, v.Attempts, v.NextAttemptAt, v.LastError);
+                : new PendingSmsRevocation(requestId, v.LicenseKey, v.Phone, v.RecordedAt, v.Attempts, v.NextAttemptAt, v.LastError);
         }
         catch (JsonException)
         {

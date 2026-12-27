@@ -42,6 +42,11 @@ public sealed record SmsRevocationCardState(SmsRevocationCardStatus Status, Date
 ///
 /// <para><b>Kartın durumu sunucudan</b>: reddin kalıcı kaynağı orası; başka bilgisayarın ya da müşterinin
 /// uygulamasının yazdığı ret de böyle görünür. Yalnız bu bilgisayarda bekleyen ret yerelden okunur.</para>
+///
+/// <para><b>Kalem girildiği lisansa bağlı.</b> Yerel veritabanı lisans değişiminde korunur (aynı dosya): A lisansında
+/// girilip gönderilemeden B'ye geçilirse A'nın reddi B'nin markasına GİTMEZ — ret marka başınadır, B'de kişinin
+/// iznini yanlışlıkla kapatır, A'daki gerçek ret ise hiç iletilmezdi. Gönderim ve kartın bekleyen kalem okuması
+/// yalnız seçili lisansın kalemlerini görür; A'nın kalemi A yeniden seçilene kadar kuyrukta bekler.</para>
 /// </summary>
 public sealed class SmsRevocationService
 {
@@ -57,8 +62,11 @@ public sealed class SmsRevocationService
     /// <summary>Tek tur kuralı: zamanlayıcı ile kartın "hemen gönder" çağrısı aynı kalemi iki kez göndermesin.</summary>
     private readonly SemaphoreSlim _gate = new(1, 1);
 
-    private Guid? _cachedLicenseId;
-    private string? _cachedLicenseKey;
+    /// <summary>Çözülmüş lisans: anahtar ve kimlik TEK nesnede, tek atomik yazımla. İki ayrı alan olsaydı kart ve
+    /// arka plan aynı anda okurken bir anahtar başka lisansın kimliğiyle eşleşebilir, ret yanlış markaya giderdi.</summary>
+    private sealed record ResolvedLicense(string Key, Guid Id);
+
+    private ResolvedLicense? _resolved;
 
     public SmsRevocationService(
         LicenseApiClient api, SmsRevocationQueueRepository queue, ICurrentLicenseProvider license,
@@ -74,12 +82,14 @@ public sealed class SmsRevocationService
     /// <summary>
     /// Reddi kuyruğa yazar (gönderim <see cref="PushDueAsync"/>'te). Aynı numara için bekleyen ret varsa o döner.
     /// </summary>
-    /// <returns>Kuyruktaki kalem; numara cep telefonu değilse null (İYS'ye yazılamaz).</returns>
+    /// <returns>Kuyruktaki kalem; numara cep telefonu değilse (İYS'ye yazılamaz) ya da seçili lisans yoksa
+    /// (retin sahibi marka bilinmez) null — kart o zaman durumu yeniden okur.</returns>
     public PendingSmsRevocation? Enqueue(string? rawPhone)
     {
+        var licenseKey = _license.CurrentLicenseKey;
         var phone = PhoneNormalizer.NormalizeTr(rawPhone);
-        if (phone is null) return null;
-        var item = _queue.Enqueue(phone, recordedAt: _clock.UnixNow());
+        if (phone is null || string.IsNullOrWhiteSpace(licenseKey)) return null;
+        var item = _queue.Enqueue(licenseKey, phone, recordedAt: _clock.UnixNow());
         _log.LogInformation("SMS reddi kuyruğa alındı (istek {RequestId})", item.RequestId);
         return item;
     }
@@ -94,10 +104,13 @@ public sealed class SmsRevocationService
 
     private async Task<int> PushCoreAsync(CancellationToken ct)
     {
-        var due = _queue.GetDue(_clock.UnixNow(), BatchSize);
+        // Anahtar BİR kez okunur: kalemler ve çözülen lisans kimliği aynı lisansa ait olsun.
+        var licenseKey = _license.CurrentLicenseKey;
+        if (string.IsNullOrWhiteSpace(licenseKey)) return 0;
+        var due = _queue.GetDue(licenseKey, _clock.UnixNow(), BatchSize);
         if (due.Count == 0) return 0;
 
-        var licenseId = await ResolveLicenseIdAsync(ct).ConfigureAwait(false);
+        var licenseId = await ResolveLicenseIdAsync(licenseKey, ct).ConfigureAwait(false);
         if (licenseId is null)
         {
             _log.LogDebug("SMS reddi gönderimi atlandı — lisans çözülemedi ({Count} kalem bekliyor)", due.Count);
@@ -130,7 +143,7 @@ public sealed class SmsRevocationService
                 var code = ex is LicenseApiUnknownException unknown ? $"http-{unknown.StatusCode}" : ex.Code;
                 _queue.Defer(item.RequestId, _clock.UnixNow() + delay, code);
                 if (ex is ValidationException { Code: "http-404" })
-                    _cachedLicenseId = null; // lisans bu hesaptan çıkmış olabilir: sonraki tur yeniden çözer
+                    Volatile.Write(ref _resolved, null); // lisans bu hesaptan çıkmış olabilir: sonraki tur yeniden çözer
 
                 if (ex is LicenseApiNetworkException)
                 {
@@ -152,11 +165,14 @@ public sealed class SmsRevocationService
         var phone = PhoneNormalizer.NormalizeTr(rawPhone);
         if (phone is null) return new SmsRevocationCardState(SmsRevocationCardStatus.InvalidPhone);
 
-        if (_queue.FindByPhone(phone) is { } pending)
+        var licenseKey = _license.CurrentLicenseKey;
+        if (string.IsNullOrWhiteSpace(licenseKey)) return new SmsRevocationCardState(SmsRevocationCardStatus.Unknown);
+
+        if (_queue.FindByPhone(licenseKey, phone) is { } pending)
             return new SmsRevocationCardState(SmsRevocationCardStatus.Pending,
                 DateTimeOffset.FromUnixTimeSeconds(pending.RecordedAt));
 
-        var licenseId = await ResolveLicenseIdAsync(ct).ConfigureAwait(false);
+        var licenseId = await ResolveLicenseIdAsync(licenseKey, ct).ConfigureAwait(false);
         if (licenseId is null) return new SmsRevocationCardState(SmsRevocationCardStatus.Unknown);
         try
         {
@@ -185,19 +201,18 @@ public sealed class SmsRevocationService
         _ => 3_600,
     };
 
-    private async Task<Guid?> ResolveLicenseIdAsync(CancellationToken ct)
+    /// <summary>Verilen lisans anahtarının sunucudaki kimliği (oturumdaki hesabın lisanslarından). Hesapta yoksa
+    /// null: o lisansın kalemi bu hesapla gönderilemez, kuyrukta bekler.</summary>
+    private async Task<Guid?> ResolveLicenseIdAsync(string key, CancellationToken ct)
     {
-        var key = _license.CurrentLicenseKey;
-        if (string.IsNullOrWhiteSpace(key)) return null;
-        if (_cachedLicenseId is { } cached && _cachedLicenseKey == key) return cached;
+        if (Volatile.Read(ref _resolved) is { } cached && cached.Key == key) return cached.Id;
 
         try
         {
             var licenses = await _api.GetMyLicensesAsync(ct).ConfigureAwait(false);
             var match = licenses.FirstOrDefault(l => l.LicenseKey == key);
             if (match?.Id is not { } id) return null;
-            _cachedLicenseId = id;
-            _cachedLicenseKey = key;
+            Volatile.Write(ref _resolved, new ResolvedLicense(key, id));
             return id;
         }
         catch (LicenseApiException ex)

@@ -58,7 +58,7 @@ public sealed class SmsRevocationServiceTests : IDisposable
     {
         _svc.Enqueue(TestPhone.Digits(7)).Should().BeNull();
 
-        _queue.GetDue(Now + 1_000_000, limit: 10).Should().BeEmpty();
+        _queue.GetDue(_server.LicenseKey, Now + 1_000_000, limit: 10).Should().BeEmpty();
     }
 
     [Fact]
@@ -75,7 +75,7 @@ public sealed class SmsRevocationServiceTests : IDisposable
         body.GetProperty("requestId").GetGuid().Should().Be(item.RequestId);
         body.GetProperty("phone").GetString().Should().Be("+90" + national);
         body.GetProperty("recordedAt").GetDateTimeOffset().Should().Be(DateTimeOffset.FromUnixTimeSeconds(Now));
-        _queue.FindByPhone("+90" + national).Should().BeNull("kabul edilen ret yerelde tutulmaz; durumun kaynağı sunucu");
+        _queue.FindByPhone(_server.LicenseKey,"+90" + national).Should().BeNull("kabul edilen ret yerelde tutulmaz; durumun kaynağı sunucu");
     }
 
     [Fact]
@@ -87,7 +87,7 @@ public sealed class SmsRevocationServiceTests : IDisposable
 
         (await _svc.PushDueAsync(CancellationToken.None)).Should().Be(0);
 
-        var waiting = _queue.FindByPhone(item.Phone)!;
+        var waiting = _queue.FindByPhone(_server.LicenseKey,item.Phone)!;
         waiting.Attempts.Should().Be(1);
         waiting.NextAttemptAt.Should().BeGreaterThan(Now);
 
@@ -99,7 +99,7 @@ public sealed class SmsRevocationServiceTests : IDisposable
         _clock.Value = waiting.NextAttemptAt.Value;
         (await _svc.PushDueAsync(CancellationToken.None)).Should().Be(1);
         _server.Recorded.Should().ContainKey(item.RequestId);
-        _queue.FindByPhone(item.Phone).Should().BeNull();
+        _queue.FindByPhone(_server.LicenseKey,item.Phone).Should().BeNull();
     }
 
     [Fact]
@@ -109,13 +109,13 @@ public sealed class SmsRevocationServiceTests : IDisposable
         _server.LoseNextRecordResponse = true;
 
         (await _svc.PushDueAsync(CancellationToken.None)).Should().Be(0);
-        _clock.Value = _queue.FindByPhone(item.Phone)!.NextAttemptAt!.Value;
+        _clock.Value = _queue.FindByPhone(_server.LicenseKey,item.Phone)!.NextAttemptAt!.Value;
         (await _svc.PushDueAsync(CancellationToken.None)).Should().Be(1);
 
         _server.RecordAttempts.Select(b => b.GetProperty("requestId").GetGuid())
             .Should().Equal(item.RequestId, item.RequestId);
         _server.Recorded.Should().ContainSingle("sunucu tekrarı tanıdı: tek beyan");
-        _queue.FindByPhone(item.Phone).Should().BeNull();
+        _queue.FindByPhone(_server.LicenseKey,item.Phone).Should().BeNull();
     }
 
     [Theory]
@@ -128,7 +128,7 @@ public sealed class SmsRevocationServiceTests : IDisposable
 
         (await _svc.PushDueAsync(CancellationToken.None)).Should().Be(0);
 
-        _queue.FindByPhone(item.Phone)!.Attempts.Should().Be(1);
+        _queue.FindByPhone(_server.LicenseKey,item.Phone)!.Attempts.Should().Be(1);
         _server.Recorded.Should().BeEmpty();
     }
 
@@ -143,8 +143,8 @@ public sealed class SmsRevocationServiceTests : IDisposable
 
         await _svc.PushDueAsync(CancellationToken.None);
 
-        _queue.FindByPhone(first.Phone)!.Attempts.Should().Be(1);
-        _queue.FindByPhone(second.Phone)!.Attempts.Should().Be(0,
+        _queue.FindByPhone(_server.LicenseKey,first.Phone)!.Attempts.Should().Be(1);
+        _queue.FindByPhone(_server.LicenseKey,second.Phone)!.Attempts.Should().Be(0,
             "bağlantı yokken sıradaki kalemi de denemek boşuna; sonraki tur hepsini alır");
     }
 
@@ -156,8 +156,8 @@ public sealed class SmsRevocationServiceTests : IDisposable
 
         (await _svc.PushDueAsync(CancellationToken.None)).Should().Be(0);
 
-        _queue.FindByPhone(item.Phone)!.Attempts.Should().Be(0);
-        _queue.FindByPhone(item.Phone)!.NextAttemptAt.Should().BeNull("ilk bağlantıda beklemeden gitmeli");
+        _queue.FindByPhone(_server.LicenseKey,item.Phone)!.Attempts.Should().Be(0);
+        _queue.FindByPhone(_server.LicenseKey,item.Phone)!.NextAttemptAt.Should().BeNull("ilk bağlantıda beklemeden gitmeli");
     }
 
     [Fact]
@@ -169,7 +169,65 @@ public sealed class SmsRevocationServiceTests : IDisposable
         (await _svc.PushDueAsync(CancellationToken.None)).Should().Be(0);
 
         _server.RecordAttempts.Should().BeEmpty();
-        _queue.FindByPhone(item.Phone)!.Attempts.Should().Be(0, "lisans yokluğu reddin hatası değil");
+        _queue.FindByPhone(_server.LicenseKey,item.Phone)!.Attempts.Should().Be(0, "lisans yokluğu reddin hatası değil");
+    }
+
+    /// <summary>Aynı bilgisayarda (aynı yerel veritabanı) başka hesabın lisansına geçiş.</summary>
+    private (Guid Id, string Key) SwitchToOtherAccount()
+    {
+        var other = _server.NewLicense();
+        _server.AccountLicenses.Clear();
+        _server.AccountLicenses.Add(other);
+        _license.CurrentLicenseKey = other.Key;
+        return other;
+    }
+
+    private void SwitchBackToFirstAccount()
+    {
+        _server.AccountLicenses.Clear();
+        _server.AccountLicenses.Add((_server.LicenseId, _server.LicenseKey));
+        _license.CurrentLicenseKey = _server.LicenseKey;
+    }
+
+    [Fact]
+    public async Task PushDue_baska_lisansa_gecilince_onceki_lisansin_reddini_gondermez_ve_kaybetmez()
+    {
+        var item = _svc.Enqueue(TestPhone.NewE164())!;
+        SwitchToOtherAccount();
+
+        (await _svc.PushDueAsync(CancellationToken.None)).Should().Be(0);
+
+        _server.RecordAttempts.Should().BeEmpty("A'da girilen ret B'nin markasına yazılmamalı");
+        _queue.FindByPhone(_server.LicenseKey, item.Phone).Should().NotBeNull("A'nın reddi kaybolmamalı");
+
+        SwitchBackToFirstAccount();
+        (await _svc.PushDueAsync(CancellationToken.None)).Should().Be(1);
+        _server.Recorded[item.RequestId].LicenseId.Should().Be(_server.LicenseId);
+    }
+
+    [Fact]
+    public async Task GetState_baska_lisansta_bekleyen_ret_bu_lisansin_kartinda_gorunmez()
+    {
+        var phone = TestPhone.NewE164();
+        _server.Offline = true;
+        _svc.Enqueue(phone);
+        _server.Offline = false;
+        SwitchToOtherAccount();
+
+        (await _svc.GetStateAsync(phone, CancellationToken.None)).Status
+            .Should().Be(SmsRevocationCardStatus.NotRevoked, "ret marka başınadır; B'nin markasında ret yok");
+    }
+
+    [Fact]
+    public void Enqueue_lisans_secili_degilken_kuyruga_almaz()
+    {
+        _license.CurrentLicenseKey = null;
+
+        _svc.Enqueue(TestPhone.NewE164()).Should().BeNull("ret sahibi markası bilinmeden kuyruğa giremez");
+
+        using var conn = _db.Open();
+        Dapper.SqlMapper.ExecuteScalar<long>(conn, "SELECT COUNT(*) FROM Settings WHERE Key LIKE 'sms-revocation:%'")
+            .Should().Be(0);
     }
 
     [Fact]

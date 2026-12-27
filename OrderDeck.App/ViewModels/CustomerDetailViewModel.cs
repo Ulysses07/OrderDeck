@@ -254,7 +254,9 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         var item = _smsRevocations.Enqueue(phone);
         if (item is null)
         {
-            SmsRevocation = new Services.Sms.SmsRevocationCardState(Services.Sms.SmsRevocationCardStatus.InvalidPhone);
+            // Numara cep değil ya da seçili lisans yok (retin sahibi marka bilinmez): kart nedeni uydurmaz, gerçek
+            // durumu yeniden okur.
+            await ReloadSmsRevocationAsync();
             return;
         }
         SmsRevocation = new Services.Sms.SmsRevocationCardState(
