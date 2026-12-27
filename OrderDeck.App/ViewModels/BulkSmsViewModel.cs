@@ -163,11 +163,15 @@ public sealed partial class BulkSmsViewModel : ViewModelBase
             FinalMessage = resp.FinalMessage;
             PreviewDone = true;
 
-            if (resp.RecipientCount == 0)
-                StatusMessage = "SMS izinli, bağlı ve telefonu olan müşteri yok.";
+            // Engel alıcı sayısından önce: doğrulanmış gönderici yokken sunucu
+            // alıcıyı 0 döner, asıl eksik "müşteri yok" değil kurulumdur.
+            if (resp.Blocker == "netgsm-account-missing")
+                StatusMessage = "Netgsm kurulumu doğrulanmamış — panelden Netgsm bilgilerini girip doğrulayın. Gönderim o zamana dek kapalı.";
             else if (resp.Blocker == "sms-sender-identity-missing")
                 StatusMessage = "SMS'te görünecek işletme bilgileri eksik — panelde Netgsm kurulum ekranından girin. Gönderim o zamana dek kapalı.";
-            else if (!resp.Sufficient)
+            else if (resp.RecipientCount == 0)
+                StatusMessage = "SMS izinli, bağlı ve telefonu olan müşteri yok.";
+            else if (!resp.Sufficient) // engel alanı göndermeyen eski sunucu
                 StatusMessage = "Netgsm kurulumu doğrulanmamış — panelden Netgsm bilgilerini girip doğrulayın. Gönderim o zamana dek kapalı.";
             else
                 StatusMessage = $"{resp.RecipientCount} alıcı × {resp.SegmentsPerMessage} segment = {resp.TotalCredits} SMS.";
