@@ -348,6 +348,7 @@ public class Program
                 OrderDeck.LicenseServer.Services.Sms.LogTenantSmsSender>();
         }
         builder.Services.AddSingleton<OrderDeck.LicenseServer.Services.Sms.SmsOptOutLinks>();
+        builder.Services.AddSingleton<OrderDeck.LicenseServer.Services.Sms.CampaignSmsText>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sms.SmsCampaignSendJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sms.SmsCampaignRecoveryJob>();
 
