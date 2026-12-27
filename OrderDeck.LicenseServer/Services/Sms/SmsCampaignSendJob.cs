@@ -31,6 +31,12 @@ namespace OrderDeck.LicenseServer.Services.Sms;
 /// Ret bağlantısı (spec 2026-12-25): her mesajın sonuna alıcıya özel
 /// <c>Ret: {adres}/ret/{kod}</c> satırı eklenir; kod talep anında atanır ve
 /// gönderimden önce diskte olur (<see cref="Domain.SmsCampaignRecipient.OptOutCode"/>).
+///
+/// m.8 içerik (spec 2026-12-25-sms-kampanya-m8-icerik §6.2): giden metni yalnız
+/// <see cref="CampaignSmsText"/> kurar — <c>Kampanya: {gövde}</c>, kimlik
+/// satırı, ret satırı. İbare ve kimlik satırı canlı beyandan değil, kampanyanın
+/// açılışta yazılan kopyalarından okunur. Kopyası boş kampanya gönderilmez,
+/// duraklatılır.
 /// </summary>
 public sealed class SmsCampaignSendJob
 {
@@ -44,20 +50,20 @@ public sealed class SmsCampaignSendJob
     private readonly LicenseDbContext _db;
     private readonly ITenantSmsSender _tenantSms;
     private readonly NetgsmAccountService _accounts;
-    private readonly SmsOptOutLinks _links;
+    private readonly CampaignSmsText _text;
     private readonly ILogger<SmsCampaignSendJob> _log;
 
     public SmsCampaignSendJob(
         LicenseDbContext db,
         ITenantSmsSender tenantSms,
         NetgsmAccountService accounts,
-        SmsOptOutLinks links,
+        CampaignSmsText text,
         ILogger<SmsCampaignSendJob> log)
     {
         _db = db;
         _tenantSms = tenantSms;
         _accounts = accounts;
-        _links = links;
+        _text = text;
         _log = log;
     }
 
@@ -290,6 +296,34 @@ public sealed class SmsCampaignSendJob
         // sessizce düşer ve bir sonraki koşu güncel hesabı baştan doğrular.
         var accountVersion = account.UpdatedAt;
 
+        // m.8 içerik (spec 2026-12-25-sms-kampanya-m8-icerik §6.2): ibare ve
+        // kimlik satırı kampanyanın AÇILIŞTA yazılan kopyalarından gelir. Canlı
+        // beyan (SmsSenderIdentity) BİLİNÇLİ olarak okunmaz: kimlik sonradan
+        // değişse de kampanya yayıncının önizlediği metinle ve önizlenen segment
+        // sayısıyla biter.
+        //
+        // Kopyası boş kampanya, bu işten önce açılmış olandır (açılış ikisini
+        // de yazar). Ona bugünkü kimliği eklemek önizlenmemiş bir metin ve SMS
+        // sayısı göndermek olurdu; kopyasız göndermek ise ibaresiz, kimliksiz
+        // ticari SMS. İkisi de yok: kampanya duraklar, kitle pending korunur —
+        // eksik kampanyanın, alıcının değil (yukarıdaki hesap kapısının gerekçesi).
+        // Devam ettirme kopyayı getirmez: hesap yeniden doğrulanıp kampanya
+        // pending'e dönse de bu kapı onu yine durdurur. Gönderim için kampanya
+        // yeniden açılmalı; açılış kopyaları yazar.
+        //
+        // Yeri: hesap kapılarından sonra — hesap sorunu kendi yolundan
+        // (duraklatma ya da kapatma) görünür olsun. Alıcılar okunmadan önce —
+        // tek alıcı satırı bile talep edilmez, ret kodu üretilmez.
+        var parts = CampaignSmsText.PartsOf(campaign);
+        if (parts is null)
+        {
+            _log.LogWarning(
+                "SmsCampaignSendJob: campaign {Id} ibare/kimlik satırı kopyası boş (m.8) — duraklatılıyor",
+                campaignId);
+            await TryPauseCampaignAsync(campaign, ct);
+            return;
+        }
+
         var recipients = await _db.SmsCampaignRecipients
             .Where(r => r.CampaignId == campaignId && r.Status == "pending")
             .ToListAsync(ct);
@@ -368,10 +402,12 @@ public sealed class SmsCampaignSendJob
 
             try
             {
-                // Giden metin = kampanya metni + alıcıya özel ret satırı
-                // (SmsOptOutLinks, tek kurucu; önizleme aynı yeri sayar).
+                // Giden metin = "Kampanya: " + gövde + kimlik satırı (kopyalar)
+                // + alıcıya özel ret satırı. Tek kurucu CampaignSmsText:
+                // önizleme ve segment hesabı aynı metni sayar. Gönderici başka
+                // bir metin kabul etmez (ITenantSmsSender'daki yapısal kilit).
                 var jobId = await _tenantSms.SendAsync(
-                    creds, recipient.Phone, _links.Compose(campaign.MessageBody, optOutCode), ct);
+                    creds, recipient.Phone, _text.Compose(parts, optOutCode), ct);
 
                 recipient.Status = "sent";
                 recipient.SentAt = DateTimeOffset.UtcNow;

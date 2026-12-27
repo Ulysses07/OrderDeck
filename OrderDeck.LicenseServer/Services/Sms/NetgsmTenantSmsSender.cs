@@ -30,7 +30,7 @@ public sealed class NetgsmTenantSmsSender : ITenantSmsSender
     }
 
     public async Task<string?> SendAsync(
-        TenantSmsCredentials credentials, string toPhone, string message,
+        TenantSmsCredentials credentials, string toPhone, CommercialSmsText message,
         CancellationToken ct = default)
     {
         var no = ToNetgsmNo(toPhone);
@@ -38,7 +38,7 @@ public sealed class NetgsmTenantSmsSender : ITenantSmsSender
         var payload = new Dictionary<string, object?>
         {
             ["msgheader"] = credentials.Header,
-            ["messages"] = new[] { new { msg = message, no } },
+            ["messages"] = new[] { new { msg = message.Value, no } },
             // Bu yol tanımı gereği ticari: Netgsm alıcıyı kendi İYS kaydına
             // göre de eler (çift kapı — bizim IysConsentGate + Netgsm filtresi).
             ["iysfilter"] = _opt.CommercialIysFilter,

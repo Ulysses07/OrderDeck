@@ -165,6 +165,10 @@ public sealed class SmsCampaignPauseRaceRelationalTests : IAsyncLifetime
             Status = "pending",
             SegmentsPerMessage = 1,
             RecipientCount = phones.Length,
+            // m.8 kopyaları açılışta yazılır; kopyasız kampanya ilk alıcıdan
+            // önce duraklar ve yarış hiç kurulmazdı (SmsCampaignM8SendTests).
+            NatureLabel = CampaignSmsText.NatureLabel,
+            SenderIdentityLine = SmsSenderIdentitySeed.NewLine(),
             CreatedAt = now,
         });
         foreach (var p in phones)

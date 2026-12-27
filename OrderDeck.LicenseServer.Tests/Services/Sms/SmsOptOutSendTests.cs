@@ -30,15 +30,19 @@ public sealed class SmsOptOutSendTests : IClassFixture<ApiFactory>
         var license = await SmsOptOutSeed.LicenseAsync(db, accounts);
         var phone = TestPhone.NewE164();
         await SmsOptOutSeed.ConsentAsync(db, license.BrandCode, phone);
-        var recipient = await SmsOptOutSeed.CampaignAsync(db, license, phone, body: "Bugun canli yayindayiz");
+        var line = SmsSenderIdentitySeed.NewLine();
+        var recipient = await SmsOptOutSeed.CampaignAsync(
+            db, license, phone, body: "Bugun canli yayindayiz", identityLine: line);
 
         await job.RunAsync(recipient.CampaignId);
 
         var saved = await db.SmsCampaignRecipients.AsNoTracking().SingleAsync(r => r.Id == recipient.Id);
         saved.Status.Should().Be("sent");
         saved.OptOutCode.Should().MatchRegex("^[0-9A-Za-z]{8}$");
+        // Ret satırı en sonda, m.8 içeriğinden (ibare + kimlik satırı) sonra.
         _factory.TenantSms.Sent.Should().ContainSingle(m => m.Phone == phone)
-            .Which.Text.Should().Be("Bugun canli yayindayiz\nRet: test.local/ret/" + saved.OptOutCode);
+            .Which.Text.Should().Be(
+                $"Kampanya: Bugun canli yayindayiz\n{line}\nRet: test.local/ret/{saved.OptOutCode}");
     }
 
     [Fact]

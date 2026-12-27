@@ -13,6 +13,10 @@ namespace OrderDeck.LicenseServer.Tests.TestHelpers;
 /// (<see cref="SmsOptOutLinks"/>) almaz: sayfa testleri kodun nasıl
 /// üretildiğinden bağımsız kalsın. Telefon her zaman
 /// <see cref="TestPhone.NewE164"/>; repo public.</para>
+///
+/// <para>Kampanya, açılışın yazdığı m.8 kopyalarıyla (ibare + kimlik satırı)
+/// doğar: gönderim işi kopyası boş kampanyayı göndermez, duraklatır.
+/// <c>snapshot: false</c> bu işten önce açılmış, kopyasız kampanyayı kurar.</para>
 /// </summary>
 internal static class SmsOptOutSeed
 {
@@ -77,13 +81,18 @@ internal static class SmsOptOutSeed
     internal static async Task<SmsCampaignRecipient> CampaignAsync(
         LicenseDbContext db, SeededLicense license, string phone,
         string? code = null, string status = "pending", string? senderHeader = null,
-        string body = "Kampanya")
-        => (await CampaignAsync(db, license, [(phone, code)], status, senderHeader, body))[0];
+        string body = "Kampanya", string? identityLine = null, bool snapshot = true)
+        => (await CampaignAsync(db, license, [(phone, code)], status, senderHeader, body, identityLine, snapshot))[0];
 
+    /// <param name="identityLine">Kampanyaya kopyalanan kimlik satırı; null ise
+    /// <see cref="SmsSenderIdentitySeed.NewLine"/> üretir.</param>
+    /// <param name="snapshot">false: ibare ve kimlik satırı kopyası boş — bu
+    /// işten önce açılmış kampanya.</param>
     internal static async Task<IReadOnlyList<SmsCampaignRecipient>> CampaignAsync(
         LicenseDbContext db, SeededLicense license,
         IReadOnlyList<(string Phone, string? Code)> recipients,
-        string status = "pending", string? senderHeader = null, string body = "Kampanya")
+        string status = "pending", string? senderHeader = null, string body = "Kampanya",
+        string? identityLine = null, bool snapshot = true)
     {
         var now = DateTimeOffset.UtcNow;
         var campaign = new SmsCampaign
@@ -95,6 +104,8 @@ internal static class SmsOptOutSeed
             RecipientCount = recipients.Count,
             Status = "pending",
             SenderHeader = senderHeader,
+            NatureLabel = snapshot ? CampaignSmsText.NatureLabel : null,
+            SenderIdentityLine = snapshot ? identityLine ?? SmsSenderIdentitySeed.NewLine() : null,
             CreatedByCustomerId = license.CustomerId,
             CreatedAt = now,
         };

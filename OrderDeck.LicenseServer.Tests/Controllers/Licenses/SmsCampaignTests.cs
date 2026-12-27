@@ -497,9 +497,13 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
         }
 
         _factory.TenantSms.Sent.Should().HaveCount(4);
-        // Her ticari SMS gövde + alıcıya özel ret satırıyla gider (m.9/4;
-        // spec 2026-12-25 §6.1). Satırın kendisi SmsOptOutSendTests'te.
-        _factory.TenantSms.Sent.Should().OnlyContain(m => m.Text.StartsWith("Indirim!\nRet: test.local/ret/"));
+        // Her ticari SMS ibare + gövde + kimlik satırı (m.8, açılışın
+        // kopyası) + alıcıya özel ret satırıyla gider (m.9/4; spec 2026-12-25
+        // §6.1). Ret satırı SmsOptOutSendTests'te, metnin tamamı
+        // SmsCampaignM8SendTests'te.
+        var line = await IdentityLineAsync(licenseId);
+        _factory.TenantSms.Sent.Should().OnlyContain(
+            m => m.Text.StartsWith($"Kampanya: Indirim!\n{line}\nRet: test.local/ret/"));
 
         var status = await client.GetFromJsonAsync<StatusResponse>(
             $"/api/v1/licenses/{licenseId}/sms-campaigns/{create.CampaignId}");

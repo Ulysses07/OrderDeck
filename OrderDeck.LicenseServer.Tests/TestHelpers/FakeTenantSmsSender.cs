@@ -10,6 +10,8 @@ namespace OrderDeck.LicenseServer.Tests.TestHelpers;
 /// </summary>
 public sealed class FakeTenantSmsSender : ITenantSmsSender
 {
+    /// <param name="Text">Giden metnin tamamı (<see cref="CommercialSmsText.Value"/>):
+    /// ibare, gövde, kimlik satırı ve ret satırı.</param>
     public sealed record Message(TenantSmsCredentials Creds, string Phone, string Text);
 
     private readonly List<Message> _sent = new();
@@ -53,7 +55,7 @@ public sealed class FakeTenantSmsSender : ITenantSmsSender
     }
 
     public Task<string?> SendAsync(
-        TenantSmsCredentials credentials, string toPhone, string message,
+        TenantSmsCredentials credentials, string toPhone, CommercialSmsText message,
         CancellationToken ct = default)
     {
         if (FailAllWith is not null) throw FailAllWith;
@@ -63,7 +65,7 @@ public sealed class FakeTenantSmsSender : ITenantSmsSender
             throw ex;
         }
 
-        var msg = new Message(credentials, toPhone, message);
+        var msg = new Message(credentials, toPhone, message.Value);
         lock (_lock) _sent.Add(msg);
         OnSent?.Invoke(msg);
         return Task.FromResult(NextJobId);

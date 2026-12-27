@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Services.Sms;
@@ -59,14 +60,25 @@ public class NetgsmTenantSmsSenderTests
     private static TenantSmsCredentials NewCreds()
         => new($"u-{Guid.NewGuid():N}", $"p-{Guid.NewGuid():N}", "BASLIK");
 
+    // Gönderici yalnız tek girişin ürettiği metni kabul eder (yapısal kilit:
+    // CommercialSmsText'in yapıcısı sunucu derlemesi dışına kapalı), test de
+    // mesajı oradan kurar. Adres CampaignSmsTextTests'teki gibi.
+    private static CommercialSmsText NewMessage(string body = "msg")
+        => new CampaignSmsText(new SmsOptOutLinks(new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["App:PublicBaseUrl"] = "https://test.local" })
+                .Build()))
+            .Compose(new CampaignSmsParts(CampaignSmsText.NatureLabel, body, SmsSenderIdentitySeed.NewLine()),
+                SmsOptOutLinks.NewCode());
+
     [Fact]
     public async Task SendAsync_basari_jobid_doner_ve_kimlikler_parametreden_gelir()
     {
         var creds = NewCreds();
         var (sender, handler) = Build(Opt(),
             respBody: "{\"code\":\"00\",\"jobid\":\"12345\"}");
+        var message = NewMessage("Indirim!");
 
-        var jobId = await sender.SendAsync(creds, TestPhone.NewE164(), "Kampanya!");
+        var jobId = await sender.SendAsync(creds, TestPhone.NewE164(), message);
 
         jobId.Should().Be("12345");
         handler.Request!.Method.Should().Be(HttpMethod.Post);
@@ -84,7 +96,8 @@ public class NetgsmTenantSmsSenderTests
         doc.RootElement.GetProperty("msgheader").GetString().Should().Be(creds.Header);
         var messages = doc.RootElement.GetProperty("messages");
         messages.GetArrayLength().Should().Be(1);
-        messages[0].GetProperty("msg").GetString().Should().Be("Kampanya!");
+        // Metin olduğu gibi gider: segment hesabı bu metinden yapıldı.
+        messages[0].GetProperty("msg").GetString().Should().Be(message.Value);
     }
 
     [Fact]
@@ -92,7 +105,7 @@ public class NetgsmTenantSmsSenderTests
     {
         var (sender, _) = Build(Opt(), respBody: "{\"code\":\"00\"}");
 
-        var jobId = await sender.SendAsync(NewCreds(), TestPhone.NewE164(), "msg");
+        var jobId = await sender.SendAsync(NewCreds(), TestPhone.NewE164(), NewMessage());
 
         jobId.Should().BeNull();
     }
@@ -104,7 +117,7 @@ public class NetgsmTenantSmsSenderTests
         // iysfilter koşulsuz CommercialIysFilter ("11") ile gider.
         var (sender, handler) = Build(Opt());
 
-        await sender.SendAsync(NewCreds(), TestPhone.NewE164(), "msg");
+        await sender.SendAsync(NewCreds(), TestPhone.NewE164(), NewMessage());
 
         using var doc = JsonDocument.Parse(handler.Body!);
         doc.RootElement.GetProperty("iysfilter").GetString().Should().Be("11");
@@ -116,7 +129,7 @@ public class NetgsmTenantSmsSenderTests
         var (sender, _) = Build(Opt(), status: HttpStatusCode.NotAcceptable,
             respBody: "{\"code\":\"30\",\"description\":\"gecersiz kimlik\"}");
 
-        var act = async () => await sender.SendAsync(NewCreds(), TestPhone.NewE164(), "msg");
+        var act = async () => await sender.SendAsync(NewCreds(), TestPhone.NewE164(), NewMessage());
 
         (await act.Should().ThrowAsync<NetgsmSmsException>())
             .Which.Code.Should().Be("30");
@@ -128,7 +141,7 @@ public class NetgsmTenantSmsSenderTests
         var (sender, _) = Build(Opt(), status: HttpStatusCode.NotAcceptable,
             respBody: "40");
 
-        var act = async () => await sender.SendAsync(NewCreds(), TestPhone.NewE164(), "msg");
+        var act = async () => await sender.SendAsync(NewCreds(), TestPhone.NewE164(), NewMessage());
 
         (await act.Should().ThrowAsync<NetgsmSmsException>())
             .Which.Code.Should().Be("40");
@@ -140,7 +153,7 @@ public class NetgsmTenantSmsSenderTests
         // Yanıt alındı ama kabul kodu yok → iş kabul edilmedi varsayılır.
         var (sender, _) = Build(Opt(), respBody: "garip");
 
-        var act = async () => await sender.SendAsync(NewCreds(), TestPhone.NewE164(), "msg");
+        var act = async () => await sender.SendAsync(NewCreds(), TestPhone.NewE164(), NewMessage());
 
         (await act.Should().ThrowAsync<NetgsmSmsException>())
             .Which.Code.Should().BeNull();
@@ -154,7 +167,7 @@ public class NetgsmTenantSmsSenderTests
         var (sender, handler) = Build(Opt());
         handler.ThrowOnSend = new HttpRequestException("connection refused");
 
-        var act = async () => await sender.SendAsync(NewCreds(), TestPhone.NewE164(), "msg");
+        var act = async () => await sender.SendAsync(NewCreds(), TestPhone.NewE164(), NewMessage());
 
         var thrown = await act.Should().ThrowAsync<HttpRequestException>();
         thrown.Which.Should().NotBeOfType<NetgsmSmsException>();
@@ -166,7 +179,7 @@ public class NetgsmTenantSmsSenderTests
         var (sender, handler) = Build(Opt());
         var telefon = TestPhone.NewE164();
 
-        await sender.SendAsync(NewCreds(), telefon, "msg");
+        await sender.SendAsync(NewCreds(), telefon, NewMessage());
 
         using var doc = JsonDocument.Parse(handler.Body!);
         doc.RootElement.GetProperty("messages")[0]
