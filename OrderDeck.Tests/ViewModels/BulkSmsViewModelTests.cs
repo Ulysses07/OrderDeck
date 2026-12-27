@@ -290,6 +290,37 @@ public sealed class BulkSmsViewModelTests
         vm.SendCommand.CanExecute(null).Should().BeFalse();
     }
 
+    /// <summary>Önizleme yoldayken gövde değişirse gelen yanıt eski metnindir:
+    /// yeni gövdeye uygulanmamalı.</summary>
+    [Fact]
+    public async Task Gec_gelen_onizleme_yeni_metne_uygulanmaz()
+    {
+        BulkSmsViewModel? vm = null;
+        (vm, _) = Build(req =>
+        {
+            var path = req.RequestUri!.PathAndQuery;
+            if (path.StartsWith("/api/v1/me/licenses"))
+                return FakeHttpMessageHandler.Json(200, LicensesJson());
+            vm!.MessageBody = "Başka bir mesaj";
+            return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new
+            {
+                recipientCount = 5,
+                segmentsPerMessage = 1,
+                totalCredits = 5,
+                creditsRemaining = 0,
+                sufficient = true,
+                finalMessage = FinalText,
+            }));
+        });
+
+        await vm.PreviewCommand.ExecuteAsync(null);
+
+        vm.PreviewDone.Should().BeFalse();
+        vm.FinalMessage.Should().BeNull();
+        vm.StatusMessage.Should().BeNull();
+        vm.ErrorMessage.Should().BeNull();
+    }
+
     [Fact]
     public async Task Mesaj_degisince_final_message_temizlenir()
     {

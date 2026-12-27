@@ -7,7 +7,8 @@ namespace OrderDeck.LicenseServer.Services.Sms;
 
 /// <summary>Panelde gösterilen gönderici kimliği.</summary>
 /// <param name="Status">"no-account" (lisansın Netgsm hesabı yok) | "none" (kimlik beyan edilmemiş) | "ok" |
-/// "brand-changed" (beyandan sonra hesabın markası değişti; alanlar ve satır formu doldurmak için yine döner).</param>
+/// "brand-changed" (beyandan sonra hesabın markası değişti; alanlar ve satır formu doldurmak için yine döner). "none" saklanan TCKN çözülemediğinde de döner; o durumda Kind,
+/// FullName ve ContactPhone dolu, TaxNumber ile SmsLine null'dur.</param>
 /// <param name="Kind">"tacir" | "esnaf".</param>
 /// <param name="TaxNumber">VKN ya da çözülmüş TCKN.</param>
 /// <param name="ContactPhone">E.164.</param>

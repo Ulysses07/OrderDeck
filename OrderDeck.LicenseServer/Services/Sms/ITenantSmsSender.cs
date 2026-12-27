@@ -13,12 +13,11 @@ public sealed record TenantSmsCredentials(string UserCode, string Password, stri
 /// iysfilter daima ticari filtre ile gider.
 ///
 /// <para><b>Yapısal kilit (m.8 içerik tasarımı §6.2).</b> Mesaj düz
-/// <c>string</c> değil <see cref="CommercialSmsText"/>: yapıcısı
-/// <c>internal</c>, sunucu derlemesi dışında hiç kurulamaz, içeride tek
-/// üreticisi <see cref="CampaignSmsText.Compose"/>. Yani bu arayüzden giden her
-/// ticari SMS ibareyi, kimlik satırını ve ret satırını taşır; tek girişi atlayıp
-/// düz metinle ticari SMS göndermeye kalkan yeni bir yol derlenmez. Kural
-/// çalışma anında hatırlanacak bir şey olmaktan çıkar.</para>
+/// <c>string</c> değil <see cref="CommercialSmsText"/>: bu tipi yalnız
+/// <see cref="CampaignSmsText.Compose"/> üretir ve o, boş ibareyi ya da boş
+/// kimlik satırını reddeder. Sunucu derlemesi dışında tip hiç kurulamaz;
+/// içeride yalnız <c>internal</c> yapıcıyı bilerek çağırmak bunu atlar. Düz
+/// metinle ticari SMS göndermeye kalkan bir yol derlenmez.</para>
 /// </summary>
 public interface ITenantSmsSender
 {

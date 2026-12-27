@@ -89,6 +89,19 @@ public sealed class CampaignSmsTextTests
     }
 
     [Theory]
+    [InlineData("", "kimlik")]
+    [InlineData(" ", "kimlik")]
+    [InlineData("Kampanya", "")]
+    [InlineData("Kampanya", " ")]
+    public void Compose_bos_ibare_ya_da_kimlik_reddedilir(string natureLabel, string identityLine)
+    {
+        var act = () => Text().Compose(
+            new CampaignSmsParts(natureLabel, "Merhaba", identityLine), SmsOptOutLinks.NewCode());
+
+        act.Should().Throw<ArgumentException>();
+    }
+
+    [Theory]
     [InlineData(null, "kimlik")]
     [InlineData("", "kimlik")]
     [InlineData("Kampanya", null)]

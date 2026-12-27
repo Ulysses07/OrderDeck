@@ -22,6 +22,15 @@ public sealed class SmsCampaignM8SendTests : IClassFixture<ApiFactory>
     private readonly ApiFactory _factory;
     public SmsCampaignM8SendTests(ApiFactory factory) => _factory = factory;
 
+    /// <summary>Hesaba geçerli bir canlı kimlik beyanı yazar: boş kopyayı canlı kimlikten dolduran bir gerileme
+    /// kopyasız kampanya testlerini düşürsün.</summary>
+    private static async Task DeclareIdentityAsync(LicenseDbContext db, SmsOptOutSeed.SeededLicense license)
+    {
+        var accountId = await db.NetgsmAccounts
+            .Where(a => a.LicenseId == license.LicenseId).Select(a => a.Id).SingleAsync();
+        await SmsSenderIdentitySeed.AddAsync(db, accountId, license.BrandCode);
+    }
+
     [Fact]
     public async Task Giden_metin_ibare_govde_kimlik_ret()
     {
@@ -62,6 +71,7 @@ public sealed class SmsCampaignM8SendTests : IClassFixture<ApiFactory>
         foreach (var p in phones) await SmsOptOutSeed.ConsentAsync(db, license.BrandCode, p);
         var rows = await SmsOptOutSeed.CampaignAsync(
             db, license, phones.Select(p => (p, (string?)null)).ToList(), snapshot: false);
+        await DeclareIdentityAsync(db, license);
         var campaignId = rows[0].CampaignId;
 
         await job.RunAsync(campaignId);
@@ -193,6 +203,7 @@ public sealed class SmsCampaignM8SendTests : IClassFixture<ApiFactory>
             var phone = TestPhone.NewE164();
             await SmsOptOutSeed.ConsentAsync(db, license.BrandCode, phone);
             var recipient = await SmsOptOutSeed.CampaignAsync(db, license, phone, snapshot: false);
+            await DeclareIdentityAsync(db, license);
             (campaignId, recipientId, licenseId) = (recipient.CampaignId, recipient.Id, license.LicenseId);
 
             // Duraklatma damgayı ilerletir (CloseAccountAndPauseCampaignsAsync).

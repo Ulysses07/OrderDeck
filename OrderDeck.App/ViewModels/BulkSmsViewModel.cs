@@ -153,8 +153,11 @@ public sealed partial class BulkSmsViewModel : ViewModelBase
             var licenseId = await ResolveLicenseIdAsync(CancellationToken.None);
             if (licenseId is null) { ErrorMessage = "Aktif lisans bulunamadı."; return; }
 
+            var body = MessageBody.Trim();
             var resp = await _api.PreviewSmsCampaignAsync(
-                licenseId.Value, new SmsPreviewRequest(MessageBody.Trim()), CancellationToken.None);
+                licenseId.Value, new SmsPreviewRequest(body), CancellationToken.None);
+            // Yanıt yoldayken gövde düzenlendiyse bu önizleme eski metnin.
+            if (MessageBody.Trim() != body) return;
 
             RecipientCount = resp.RecipientCount;
             Segments = resp.SegmentsPerMessage;

@@ -1,9 +1,12 @@
 # Toplu SMS'te zorunlu içerik (m.8/3, m.8/5, m.8/6) — tasarım
 
-Tarih: 2026-12-25. Durum: **ONAYLANDI (Burak, 25.12.2026).** Dal
-`docs/sms-kampanya-m8-icerik` (origin/master `69dad8f2` üstünden). Uygulama
-planı ayrı yazılacak. Bağlantılı iş: kampanya SMS'inde ret bağlantısı, uygulandı, DRAFT
-PR #618 (`feat/iys-sms-ret-baglantisi`). Bu tasarım onun üstüne kurulur.
+Tarih: 2026-12-25. Durum: **ONAYLANDI (Burak, 25.12.2026).** 27.12 eki,
+uygulama sırasında yapıldı ve Burak'ın onayını bekliyor: kampanya kopyası markaya
+bağlandı (§6.2, `SenderBrandCode`) ve yapısal kilidin sınırı açık yazıldı (§6.2).
+Plan: `docs/superpowers/plans/2026-12-25-sms-kampanya-m8-icerik.md`. Dal
+`docs/sms-kampanya-m8-icerik` (origin/master `69dad8f2` üstünden). Bağlantılı iş:
+kampanya SMS'inde ret bağlantısı, uygulandı, DRAFT PR #618
+(`feat/iys-sms-ret-baglantisi`). Bu tasarım onun üstüne kurulur.
 
 ## 1. Neden
 
@@ -294,6 +297,10 @@ yardımcısıyla üretilir. Gerçek ya da gerçek görünen numara ve ad yazılm
 - Önizleme ile Gönder arasında hesap sahibi kimliği değiştirirse kampanya yeni
   kimlikle ve önizlenenden farklı SMS sayısıyla açılır. Bugün alıcı sayısındaki
   kayma da böyle; kampanya açılışı gerçek sayıyı döner.
+- Kopyası boş ya da markası hesabınkinden farklı kampanya duraklar ve öyle
+  kalır: panelde hesap sorunundan ayırt edilmez, iptal düğmesi yok, her hesap
+  doğrulamasında yeniden sıraya girip yine durur. Yayından önce prod'da bekleyen
+  ya da duraklatılmış kampanya olup olmadığına salt okunur bakılmalı.
 - m.8/7–8 yayıncıda. WPF'e ileride tek satırlık bir hatırlatma konabilir.
 - WhatsApp pazarlama şablonları da m.8/2 kapsamında olabilir (başlıkta ya da
   içerikte MERSİS ve unvan). Bu tasarım yalnız SMS'i kapsıyor.

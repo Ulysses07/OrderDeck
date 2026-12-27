@@ -46,6 +46,8 @@ public static partial class SmsSenderIdentityRules
                 return $"Ad soyad zorunlu, {FullNameMin}-{FullNameMax} karakter olmalı.";
             if (!name.All(c => char.IsLetter(c) || c is ' ' or '-'))
                 return "Ad soyad yalnız harf, boşluk ve kısa çizgi içerebilir.";
+            if (name.Count(char.IsLetter) < 2)
+                return "Ad soyadda en az iki harf olmalı.";
             // Sadeleşmeyen bir harf bütün SMS'i UCS-2'ye düşürür.
             if (SmsSegmentCalculator.Calculate(FoldName(name)).Encoding != SmsSegmentCalculator.Encoding.Gsm7)
                 return "Ad soyadda SMS'te kullanılamayan bir harf var.";

@@ -104,6 +104,9 @@ public class SmsSenderIdentityRulesTests
     [InlineData("vkn-yanlis-kontrol")]
     [InlineData("tckn-yanlis-kontrol")]
     [InlineData("telefon-906")]
+    [InlineData("ad-iki-cizgi")]
+    [InlineData("ad-cizgi-bosluk")]
+    [InlineData("ad-tek-harf")]
     public void Gecersiz_girdiler(string durum)
     {
         var phone = "0" + TestTaxIds.NewMobileNational();
@@ -117,6 +120,9 @@ public class SmsSenderIdentityRulesTests
             "ad-yok" => esnaf with { FullName = null },
             "ad-51-harf" => esnaf with { FullName = TestTaxIds.NewLetters(SmsSenderIdentityRules.FullNameMax + 1) },
             "ad-rakamli" => esnaf with { FullName = NewName() + TestPhone.Digits(1) },
+            "ad-iki-cizgi" => esnaf with { FullName = "--" },
+            "ad-cizgi-bosluk" => esnaf with { FullName = "- -" },
+            "ad-tek-harf" => esnaf with { FullName = TestTaxIds.NewLetters(1) + "-" },
             "vergi-no-9-hane" => esnaf with { TaxNumber = TestPhone.Digits(9) },
             "vkn-yanlis-kontrol" => esnaf with { TaxNumber = BumpLast(TestTaxIds.NewVkn()) },
             "tckn-yanlis-kontrol" => esnaf with { TaxNumber = BumpLast(TestTaxIds.NewTckn()) },

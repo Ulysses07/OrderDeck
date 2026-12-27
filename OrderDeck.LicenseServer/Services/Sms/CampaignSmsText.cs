@@ -24,8 +24,13 @@ public sealed class CampaignSmsText(SmsOptOutLinks links)
             ? null
             : new CampaignSmsParts(campaign.NatureLabel, campaign.MessageBody, campaign.SenderIdentityLine);
 
+    /// <exception cref="ArgumentException">İbare ya da kimlik satırı boş.</exception>
     public CommercialSmsText Compose(CampaignSmsParts parts, string optOutCode)
-        => new(links.Compose(Content(parts), optOutCode));
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(parts.NatureLabel);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parts.IdentityLine);
+        return new(links.Compose(Content(parts), optOutCode));
+    }
 
     /// <summary>Giden metnin, yer tutucu ret koduyla, aynı uzunluktaki hâli.</summary>
     public string Preview(CampaignSmsParts parts) => links.ComposePreview(Content(parts));

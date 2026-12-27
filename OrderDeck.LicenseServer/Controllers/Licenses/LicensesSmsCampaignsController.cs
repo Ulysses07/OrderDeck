@@ -106,7 +106,7 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
 
         // Sufficient "kurulum hazır mı" demek: doğrulanmış hesap VE markasına
         // ait gönderici kimliği. Eski WPF CanSend()'i bu alana bağlı
-        // (BulkSmsViewModel.cs:182) — alan false'ken düğme kapalı, yani eksik
+        // (BulkSmsViewModel.CanSend) — alan false'ken düğme kapalı, yani eksik
         // kurulumda eski istemci de doğru şekilde bloklanır; "panelden Netgsm
         // bilgilerini girin" uyarısı kimlik için de doğru yeri gösterir. Hangi
         // eksik olduğunu Blocker söyler.
