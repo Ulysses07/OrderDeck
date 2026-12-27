@@ -53,6 +53,20 @@ public sealed class SmsCampaign
     /// </summary>
     public string? SenderHeader { get; set; }
 
+    /// <summary>
+    /// Mesajın başına eklenen nitelik ibaresi (m.8/6), kampanya açılırken kopyalanır. Null: bu sütundan önce açılmış
+    /// kampanya. Kopyası boş kampanya gönderilmez (spec 2026-12-25 §6.2).
+    /// </summary>
+    public string? NatureLabel { get; set; }
+
+    /// <summary>
+    /// Gövdeden sonra eklenen kimlik + iletişim satırı (m.8/3, m.8/5), kampanya açılırken
+    /// <see cref="SmsSenderIdentity"/>'den kurulup kopyalanır. Gönderim yalnız kopyayı okur: kimlik sonradan değişse de
+    /// kampanya önizlenen metinle biter. Düz metin: değer zaten her SMS'te yayımlanıyor ve kopya m.13/2 kaydının
+    /// parçası, kampanya satırıyla yaşar. Null: bu sütundan önce açılmış kampanya; kopyası boş kampanya gönderilmez.
+    /// </summary>
+    public string? SenderIdentityLine { get; set; }
+
     public Guid CreatedByCustomerId { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }

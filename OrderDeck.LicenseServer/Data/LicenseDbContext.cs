@@ -96,6 +96,7 @@ public class LicenseDbContext : DbContext
     public DbSet<SmsCampaignRecipient> SmsCampaignRecipients => Set<SmsCampaignRecipient>();
     public DbSet<WhatsAppAccount> WhatsAppAccounts => Set<WhatsAppAccount>();
     public DbSet<NetgsmAccount> NetgsmAccounts => Set<NetgsmAccount>();
+    public DbSet<SmsSenderIdentity> SmsSenderIdentities => Set<SmsSenderIdentity>();
     public DbSet<NetgsmDeparture> NetgsmDepartures => Set<NetgsmDeparture>();
     public DbSet<InstagramAccount> InstagramAccounts => Set<InstagramAccount>();
     public DbSet<WaConversation> WaConversations => Set<WaConversation>();
@@ -1247,6 +1248,10 @@ public class LicenseDbContext : DbContext
             b.Property(c => c.Status).HasMaxLength(16).IsRequired();
             // NetgsmAccount.Header ile aynı sınır: değer oradan kopyalanıyor.
             b.Property(c => c.SenderHeader).HasMaxLength(11);
+            // m.8 kopyaları (spec 2026-12-25 §6.2): ibare ve kimlik satırı açılışta yazılır, gönderim yalnız
+            // bunları okur. Kimlik satırının en uzunu (esnaf, 50 harflik ad, TCKN) 83 karakter.
+            b.Property(c => c.NatureLabel).HasMaxLength(16);
+            b.Property(c => c.SenderIdentityLine).HasMaxLength(120);
             // F08: iki job aynı kampanyayı aynı anda üstlenemesin — claim
             // yazımı CAS olur, kaybeden DbUpdateConcurrencyException alır.
             b.Property(c => c.ClaimedAt).IsConcurrencyToken();
@@ -1346,6 +1351,32 @@ public class LicenseDbContext : DbContext
             // GetVerifiedByLicenseAsync, ListVerifiedAsync) zaten Verified süzüyor,
             // yani indeksin kapsamı aramanın kapsamıyla birebir.
             b.HasIndex(a => a.BrandCode).IsUnique().HasFilter("[Status] = 'Verified'");
+        });
+
+        // Toplu SMS'in gönderici kimliği (m.8, spec 2026-12-25 §6.3): hesap başına bir satır, PK = FK. Tek yabancı
+        // anahtar hesaba, Cascade: hesap silinince (ayrılış temizliği, KVKK silmesinde lisans → hesap) kimlik de gider.
+        // Hesaba yeni sütun değil ayrı tablo: NetgsmAccount.UpdatedAt jeton, kimlik yazımı onu ilerletmemeli.
+        mb.Entity<SmsSenderIdentity>(b =>
+        {
+            b.HasKey(i => i.NetgsmAccountId);
+            b.HasOne(i => i.NetgsmAccount).WithOne()
+             .HasForeignKey<SmsSenderIdentity>(i => i.NetgsmAccountId)
+             .OnDelete(DeleteBehavior.Cascade);
+            // NetgsmAccount.Status gibi STRING: admin SQL'inde "Tacir" okunur, "1" değil.
+            b.Property(i => i.Kind).HasConversion<string>().HasMaxLength(16).IsRequired();
+            b.Property(i => i.MersisNo).HasMaxLength(16);
+            b.Property(i => i.FullName).HasMaxLength(Services.Sms.SmsSenderIdentityRules.FullNameMax);
+            b.Property(i => i.Vkn).HasMaxLength(10);
+            b.Property(i => i.TcknProtected).HasMaxLength(4000);
+            // E.164: "+" ve en çok 15 hane.
+            b.Property(i => i.ContactPhone).HasMaxLength(16).IsRequired();
+            // NetgsmAccount.BrandCode ile aynı sınır: değer oradan kopyalanıyor.
+            b.Property(i => i.BrandCode).HasMaxLength(16).IsRequired();
+            // Satır SMS satırını kurabilmeli: tacir MERSİS'le, esnaf ad soyad ve VKN ya da TCKN ile tanıtılır (m.8/3).
+            // Bilinmeyen tür değeri iki koşulu da geçemez.
+            b.ToTable(t => t.HasCheckConstraint("CK_SmsSenderIdentities_Kind",
+                "([Kind] = N'Tacir' AND [MersisNo] IS NOT NULL)"
+                + " OR ([Kind] = N'Esnaf' AND [FullName] IS NOT NULL AND ([Vkn] IS NOT NULL OR [TcknProtected] IS NOT NULL))"));
         });
 
         // Banka (Obifin) tabloları. Lisansa DOĞRUDAN bağlı olanlar (ObifinConnections, BankAccounts,

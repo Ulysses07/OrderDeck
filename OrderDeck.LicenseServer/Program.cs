@@ -370,6 +370,8 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sms.NetgsmAccountService>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sms.NetgsmAccountVerifier>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sms.NetgsmAccountVerifyJob>();
+        // Toplu SMS'in gönderici kimliği kaydı (m.8, spec 2026-12-25 §6.3). Netgsm hesap satırına dokunmaz.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sms.SmsSenderIdentityService>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Privacy.TcknBackfillJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.IdentityKeyRepairJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Iys.IysConsentCollector>();
