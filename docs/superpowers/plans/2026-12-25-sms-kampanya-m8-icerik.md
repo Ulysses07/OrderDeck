@@ -20,7 +20,7 @@
 - Problem başlıkları: `sms-sender-identity-missing` (409), `netgsm-account-missing` (409), `invalid-sender-identity` (400), `owner-only` (403), `no-active-license` (400).
 - Önizleme yeni alanları: `blocker` (`netgsm-account-missing` | `sms-sender-identity-missing` | null), `finalMessage` (string | null).
 - Kopyası (`NatureLabel` ya da `SenderIdentityLine`) boş kampanya gönderilmez; iş onu duraklatır.
-- Göç adı `SmsSenderIdentity`, `20261225133408_SmsOptOutLink`'in üstüne; yalnız ekleme (yeni tablo + iki boş olabilir sütun).
+- Göç adı `SmsSenderIdentity`, `20261225133408_SmsOptOutLink`'in üstüne; yalnız ekleme (yeni tablo + üç boş olabilir sütun: `NatureLabel`, `SenderIdentityLine`, `SenderBrandCode` — üçüncüsü Görev 6'nın düzeltme turunda eklendi, kopya markaya bağlı).
 - Repo PUBLIC: testlerde telefon `TestPhone.NewE164()`, VKN/TCKN/MERSİS/ad `TestTaxIds` ile üretilir. Gerçek ya da gerçek görünen numara, ad, kimlik bilgisi yazılmaz (doc yorumları dahil).
 - Aynı anda tek `dotnet` süreci. Sunucu testleri hedefli filtreyle koşar (`--filter`); InMemory paketini tek süreçte bütün koşma. Gerçek SQL Server testleri Docker ister: Docker durumu belirsizse koşma, CI'ye bırak ve söyle.
 - Commit mesajı Türkçe, emir kipi, sonu `Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>`. Push, merge, deploy yok (push ve DRAFT PR yalnız Görev 9'da).

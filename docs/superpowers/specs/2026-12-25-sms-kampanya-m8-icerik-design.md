@@ -136,13 +136,21 @@ hane).
   `CampaignSmsText`'i çağırır. `SmsOptOutLinks` ret satırının ve kodun sahibi
   olarak kalır.
 - Yapısal kilit: `ITenantSmsSender.SendAsync` düz `string` yerine yalnız
-  `CampaignSmsText`'in üretebildiği bir tip alır (yapıcısı dışarı kapalı).
-  İleride ticari SMS gönderen yeni bir yol yazıcıyı atlarsa derlenmez.
-- Kampanya açılırken kopya: `SmsCampaign.NatureLabel` ve
-  `SmsCampaign.SenderIdentityLine`, #618'in `SenderHeader`'ının yanına. Yalnız
-  ekleme yapan yeni bir göç, `20261225133408_SmsOptOutLink`'in üstüne.
-  Gönderim işi yalnız kopyayı okur. Kimlik sonradan değişse de kampanya
-  önizlenen metinle biter.
+  `CampaignSmsText`'in ürettiği `CommercialSmsText` tipini alır. Yapıcısı
+  `internal`: sunucu dışından kimse üretemez, sunucu içinde tek üretici
+  `CampaignSmsText.Compose`. İleride ticari SMS gönderen yeni bir yol yazıcıyı
+  atlamak isterse yapıcıyı bilerek çağırmak zorunda kalır.
+- Kampanya açılırken kopya: `SmsCampaign.NatureLabel`,
+  `SmsCampaign.SenderIdentityLine` ve `SmsCampaign.SenderBrandCode` (kimlik
+  satırının çözüldüğü marka), #618'in `SenderHeader`'ının yanına. Yalnız ekleme
+  yapan yeni bir göç, `20261225133408_SmsOptOutLink`'in üstüne. Gönderim işi
+  yalnız kopyayı okur. Kimlik sonradan değişse de kampanya önizlenen metinle
+  biter.
+- Kopya markaya bağlı: hesabın o anki markası `SenderBrandCode`'dan farklıysa
+  (ya da kopyada marka yoksa) kampanya gönderilmez, iş onu duraklatır. §6.3'teki
+  "marka değişirse kimlik yok sayılır" kuralının açık kampanyadaki karşılığı;
+  yoksa A markasıyla açılıp B markasına geçen hesaptan A'nın MERSİS'i B'nin
+  başlığıyla giderdi.
 - Kopya m.13/2 kaydının parçası: gövde, kopya ve alıcının ret kodu giden metnin
   tamamını verir. Kampanya satırıyla yaşar, onunla silinir
   (`IysDepartureRetentionJob` Faz 3).
@@ -258,8 +266,8 @@ değiştirmez.
    `SegmentsPerMessage` ve `FinalMessage` yazıcının çıktısından.
 6. `Create` kopyayı yazar. Sonradan kimlik değişince açık kampanyanın giden
    metni değişmez.
-7. Gönderim işi: Netgsm'e giden metin yazıcının çıktısı; kopyası boş kampanya
-   duraklar ve SMS göndermez.
+7. Gönderim işi: Netgsm'e giden metin yazıcının çıktısı; kopyası boş ya da
+   markası hesabınkinden farklı kampanya duraklar ve SMS göndermez.
 8. Panel ucu: operatöre 403; geçersiz girdi 400; yazım `NetgsmAccount.UpdatedAt`'i
    değiştirmez.
 9. Saklama işi hesabı silince kimlik de silinir; marka değişince kimlik yok
