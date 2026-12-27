@@ -539,7 +539,7 @@ else
 
     // (a) Kullanici adi normalize: bastaki at-isaretini + DIS bosluklari temizle
     // (chat'teki halle eslessin, gruplama saglam olsun).
-    // IC bosluk bilerek KORUNUR: "Musa Sevinc" sessizce "MusaSevinc"e donusurse
+    // IC bosluk bilerek KORUNUR: "Ornek Ad" sessizce "OrnekAd"a donusurse
     // kullanici hatasini goremez, ustelik var olmayan ama gecerli gorunen bir
     // kullanici adi uretilir. Boslugu birakip asagidaki kural kontrolune
     // yakalatiyoruz. Sunucu tarafi ayni kurali HandleValidator ile uyguluyor.
@@ -674,7 +674,7 @@ else
 
     // Platform kurallari — sunucudaki HandleValidator ile ayni.
     // facebook YOK: canli yorumlarda gelen sey kullanici adi degil GORUNEN AD
-    // ("Musa Sevinc"), oraya handle kurali koymak eslesmeyi kirar.
+    // ("Ornek Ad"), oraya handle kurali koymak eslesmeyi kirar.
     var RULES = {
         InstagramUsername: { name: 'Instagram', min: 1, max: 30, re: /^[A-Za-z0-9._]+$/,
                              extras: 'nokta ve alt \u00e7izgi',

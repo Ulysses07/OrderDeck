@@ -134,8 +134,8 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
         applied.Last().Should().Be(target);
         (await db.Database.GetPendingMigrationsAsync()).Should()
             .Equal(db.Database.GetMigrations().SkipWhile(m => m != target).Skip(1));
-        // Eklenen küme göçün KENDİSİNDEN ölçülür: sonraki göçlerin eklemeleri (ör. DesktopSmsRevocationIndex)
-        // bu göçe yazılmasın, her yeni göç bu sınamayı kırmasın.
+        // G10'un eklediği küme göçün KENDİSİNDEN, hedefte ölçülür: sonraki göçlerin eklemeleri (ör. SmsOptOutLink,
+        // DesktopSmsRevocationIndex) bu göçe yazılmasın, her yeni göç bu sınamayı kırmasın.
         var schemaAtTarget = await SchemaAsync(db);
         await migrator.MigrateAsync();
         applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();
@@ -146,8 +146,8 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
         (await db.Database.GetAppliedMigrationsAsync()).Should().Equal(applied);
         (await SchemaAsync(db)).Should().Equal(schemaAfter);
 
-        // Mevcut sütun, indeks, kısıt ve yabancı anahtarlar aynen kalır; eklenenler tam bu küme. Sonraki göçler bu
-        // göçün şemasından hiçbir şey düşürmez.
+        // Mevcut sütun, indeks, kısıt ve yabancı anahtarlar aynen kalır; G10'un eklediği tam bu küme. Sonraki göçler
+        // bu göçün şemasından hiçbir şey düşürmez (schemaAfter ⊇ schemaAtTarget ⊇ schemaBefore).
         schemaAtTarget.Should().Contain(schemaBefore);
         schemaAtTarget.Except(schemaBefore).Should().BeEquivalentTo(ExpectedAdditions);
         schemaAfter.Should().Contain(schemaAtTarget);

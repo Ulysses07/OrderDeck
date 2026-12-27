@@ -44,6 +44,7 @@ public sealed class PanelEndpointInventoryTests : IClassFixture<PanelProbeApiFac
         new("GET", "api/panel/bank-transfers", "PanelBankTransfersController.List", "payments"),
         new("GET", "api/panel/bank-transfers/count", "PanelBankTransfersController.Count", "payments"),
         new("POST", "api/panel/bank-transfers/customers", "PanelBankTransfersController.Customers", "payments"),
+        new("POST", "api/panel/bank-transfers/search", "PanelBankTransfersController.Search", "payments"),
         new("GET", "api/panel/bank-transfers/{id:guid}/requests", "PanelBankTransfersController.Requests", "payments"),
         new("POST", "api/panel/bank-transfers/{id:guid}/decline", "PanelBankTransfersController.Decline", "payments"),
         new("POST", "api/panel/bank-transfers/{id:guid}/dismiss", "PanelBankTransfersController.Dismiss", "payments"),
@@ -250,10 +251,10 @@ public sealed class PanelEndpointInventoryTests : IClassFixture<PanelProbeApiFac
         expected.Should().OnlyHaveUniqueItems();
         found.Except(expected).Should().BeEmpty("tabloda olmayan eylem, fiil, rota veya genişlemiş kural");
         expected.Except(found).Should().BeEmpty("tablodaki eylem uygulamada yok ya da kuralı değişmiş");
-        actual.Should().HaveCount(120,
+        actual.Should().HaveCount(121,
             "108 mevcut eylem, Y04 erişim okuması, Y09 seçim kaydı, D10 satış işlemleri okuması, D12 satış araması, "
             + "D13 satış ekleme ile toplu iptal, G22 iade müşteri araması, G23 iade seçenekleri, G27 bekleyen not "
-            + "listesi ile kapatma ve G29 iade kaydı ile sonuç okuması");
+            + "listesi ile kapatma, G29 iade kaydı ile sonuç okuması ve havale araması (25.12)");
         actual.Where(r => r.Rule.Contains('|')).Select(r => (r.Verb, r.Action))
             .Should().BeEquivalentTo(SharedReads.Select(a => ("GET", a)), "yalnız beş ortak GET birden çok bölüm kabul eder");
 
