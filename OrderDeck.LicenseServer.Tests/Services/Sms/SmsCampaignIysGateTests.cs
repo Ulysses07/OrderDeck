@@ -339,10 +339,12 @@ public sealed class SmsCampaignIysGateTests : IClassFixture<ApiFactory>
             SegmentsPerMessage = 1,
             RecipientCount = 1,
             Status = "pending",
-            // m.8 kopyaları açılışta yazılır; kopyasız kampanya kapıya hiç
-            // gelmeden duraklar (SmsCampaignM8SendTests).
+            // m.8 kopyaları açılışta yazılır (marka = hesabın markası); kopyasız
+            // ya da başka markalı kampanya kapıya hiç gelmeden duraklar
+            // (SmsCampaignM8SendTests).
             NatureLabel = CampaignSmsText.NatureLabel,
             SenderIdentityLine = SmsSenderIdentitySeed.NewLine(),
+            SenderBrandCode = brandCode,
             CreatedByCustomerId = customer.Id,
             CreatedAt = DateTimeOffset.UtcNow,
         };

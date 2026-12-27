@@ -12,7 +12,7 @@ using OrderDeck.LicenseServer.Data;
 namespace OrderDeck.LicenseServer.Data.Migrations
 {
     [DbContext(typeof(LicenseDbContext))]
-    [Migration("20261227154059_SmsSenderIdentity")]
+    [Migration("20261227173352_SmsSenderIdentity")]
     partial class SmsSenderIdentity
     {
         /// <inheritdoc />
@@ -3974,6 +3974,10 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.Property<int>("SegmentsPerMessage")
                         .HasColumnType("int");
 
+                    b.Property<string>("SenderBrandCode")
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
                     b.Property<string>("SenderHeader")
                         .HasMaxLength(11)
                         .HasColumnType("nvarchar(11)");
@@ -4083,8 +4087,8 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasColumnType("nvarchar(16)");
 
                     b.Property<string>("TcknProtected")
-                        .HasMaxLength(4000)
-                        .HasColumnType("nvarchar(4000)");
+                        .HasMaxLength(512)
+                        .HasColumnType("nvarchar(512)");
 
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("datetimeoffset");

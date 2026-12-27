@@ -215,6 +215,10 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
             SenderHeader = sender.Header,
             NatureLabel = parts.NatureLabel,
             SenderIdentityLine = parts.IdentityLine,
+            // Kimlik satırı bu marka için çözüldü (ResolveLineAsync yukarıda):
+            // beyan markaya bağlı (§6.3), gönderim işi hesabın bugünkü markası
+            // bu değilse kampanyayı duraklatır.
+            SenderBrandCode = sender.BrandCode,
             ClientRequestId = req.ClientRequestId,
             CreatedByCustomerId = customerId,
             CreatedAt = now,

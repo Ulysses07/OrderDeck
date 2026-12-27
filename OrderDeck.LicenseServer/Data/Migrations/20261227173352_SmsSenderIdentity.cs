@@ -19,6 +19,13 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                 nullable: true);
 
             migrationBuilder.AddColumn<string>(
+                name: "SenderBrandCode",
+                table: "SmsCampaigns",
+                type: "nvarchar(16)",
+                maxLength: 16,
+                nullable: true);
+
+            migrationBuilder.AddColumn<string>(
                 name: "SenderIdentityLine",
                 table: "SmsCampaigns",
                 type: "nvarchar(120)",
@@ -34,7 +41,7 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     MersisNo = table.Column<string>(type: "nvarchar(16)", maxLength: 16, nullable: true),
                     FullName = table.Column<string>(type: "nvarchar(50)", maxLength: 50, nullable: true),
                     Vkn = table.Column<string>(type: "nvarchar(10)", maxLength: 10, nullable: true),
-                    TcknProtected = table.Column<string>(type: "nvarchar(4000)", maxLength: 4000, nullable: true),
+                    TcknProtected = table.Column<string>(type: "nvarchar(512)", maxLength: 512, nullable: true),
                     ContactPhone = table.Column<string>(type: "nvarchar(16)", maxLength: 16, nullable: false),
                     BrandCode = table.Column<string>(type: "nvarchar(16)", maxLength: 16, nullable: false),
                     UpdatedAt = table.Column<DateTimeOffset>(type: "datetimeoffset", nullable: false)
@@ -60,6 +67,10 @@ namespace OrderDeck.LicenseServer.Data.Migrations
 
             migrationBuilder.DropColumn(
                 name: "NatureLabel",
+                table: "SmsCampaigns");
+
+            migrationBuilder.DropColumn(
+                name: "SenderBrandCode",
                 table: "SmsCampaigns");
 
             migrationBuilder.DropColumn(

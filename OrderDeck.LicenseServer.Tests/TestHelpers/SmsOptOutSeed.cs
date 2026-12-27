@@ -14,8 +14,9 @@ namespace OrderDeck.LicenseServer.Tests.TestHelpers;
 /// üretildiğinden bağımsız kalsın. Telefon her zaman
 /// <see cref="TestPhone.NewE164"/>; repo public.</para>
 ///
-/// <para>Kampanya, açılışın yazdığı m.8 kopyalarıyla (ibare + kimlik satırı)
-/// doğar: gönderim işi kopyası boş kampanyayı göndermez, duraklatır.
+/// <para>Kampanya, açılışın yazdığı m.8 kopyalarıyla (ibare + kimlik satırı +
+/// kopyanın markası = lisansın markası) doğar: gönderim işi kopyası boş ya da
+/// markası hesabınkinden farklı kampanyayı göndermez, duraklatır.
 /// <c>snapshot: false</c> bu işten önce açılmış, kopyasız kampanyayı kurar.</para>
 /// </summary>
 internal static class SmsOptOutSeed
@@ -86,8 +87,8 @@ internal static class SmsOptOutSeed
 
     /// <param name="identityLine">Kampanyaya kopyalanan kimlik satırı; null ise
     /// <see cref="SmsSenderIdentitySeed.NewLine"/> üretir.</param>
-    /// <param name="snapshot">false: ibare ve kimlik satırı kopyası boş — bu
-    /// işten önce açılmış kampanya.</param>
+    /// <param name="snapshot">false: ibare, kimlik satırı ve marka kopyası boş —
+    /// bu işten önce açılmış kampanya.</param>
     internal static async Task<IReadOnlyList<SmsCampaignRecipient>> CampaignAsync(
         LicenseDbContext db, SeededLicense license,
         IReadOnlyList<(string Phone, string? Code)> recipients,
@@ -106,6 +107,7 @@ internal static class SmsOptOutSeed
             SenderHeader = senderHeader,
             NatureLabel = snapshot ? CampaignSmsText.NatureLabel : null,
             SenderIdentityLine = snapshot ? identityLine ?? SmsSenderIdentitySeed.NewLine() : null,
+            SenderBrandCode = snapshot ? license.BrandCode : null,
             CreatedByCustomerId = license.CustomerId,
             CreatedAt = now,
         };

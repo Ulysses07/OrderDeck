@@ -390,6 +390,10 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
         // kampanya önizlenen metinle biter.
         campaign.NatureLabel.Should().Be("Kampanya");
         campaign.SenderIdentityLine.Should().Be(line);
+        var brand = await db.NetgsmAccounts
+            .Where(a => a.LicenseId == licenseId).Select(a => a.BrandCode).SingleAsync();
+        campaign.SenderBrandCode.Should().Be(brand,
+            "kimlik satırı bu marka için çözüldü; gönderim işi hesabın bugünkü markasıyla karşılaştırır");
         campaign.SegmentsPerMessage.Should().Be(segments);
         created!.TotalCredits.Should().Be(segments, "tek alıcı × segment");
     }

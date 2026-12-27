@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Privacy;
 using Xunit;
 
 namespace OrderDeck.LicenseServer.Tests.Services.Sms;
@@ -55,7 +56,8 @@ public sealed class SmsSenderIdentitySchemaTests
             [nameof(SmsSenderIdentity.MersisNo)] = (16, true),
             [nameof(SmsSenderIdentity.FullName)] = (50, true),
             [nameof(SmsSenderIdentity.Vkn)] = (10, true),
-            [nameof(SmsSenderIdentity.TcknProtected)] = (4000, true),
+            // Depodaki her TCKN şifreli metni sütunuyla aynı sınır.
+            [nameof(SmsSenderIdentity.TcknProtected)] = (TcknProtector.ProtectedMaxLength, true),
             [nameof(SmsSenderIdentity.ContactPhone)] = (16, false),
             [nameof(SmsSenderIdentity.BrandCode)] = (16, false),
         });
@@ -75,7 +77,8 @@ public sealed class SmsSenderIdentitySchemaTests
     [Fact]
     public void Kampanya_kopya_sutunlari()
     {
-        var campaign = SqlServerDesignModel().FindEntityType(typeof(SmsCampaign))!;
+        var model = SqlServerDesignModel();
+        var campaign = model.FindEntityType(typeof(SmsCampaign))!;
 
         var label = campaign.FindProperty(nameof(SmsCampaign.NatureLabel))!;
         label.IsNullable.Should().BeTrue("bu sütundan önce açılmış kampanyada kopya yok");
@@ -84,5 +87,11 @@ public sealed class SmsSenderIdentitySchemaTests
         var line = campaign.FindProperty(nameof(SmsCampaign.SenderIdentityLine))!;
         line.IsNullable.Should().BeTrue("bu sütundan önce açılmış kampanyada kopya yok");
         line.GetMaxLength().Should().Be(120);
+
+        var brand = campaign.FindProperty(nameof(SmsCampaign.SenderBrandCode))!;
+        brand.IsNullable.Should().BeTrue("bu sütundan önce açılmış kampanyada kopya yok");
+        brand.GetMaxLength().Should().Be(16).And.Be(
+            model.FindEntityType(typeof(NetgsmAccount))!.FindProperty(nameof(NetgsmAccount.BrandCode))!.GetMaxLength(),
+            "değer hesabın markasından kopyalanıyor");
     }
 }

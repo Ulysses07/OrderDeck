@@ -1252,6 +1252,9 @@ public class LicenseDbContext : DbContext
             // bunları okur. Kimlik satırının en uzunu (esnaf, 50 harflik ad, TCKN) 83 karakter.
             b.Property(c => c.NatureLabel).HasMaxLength(16);
             b.Property(c => c.SenderIdentityLine).HasMaxLength(120);
+            // Kopyanın markası: NetgsmAccount.BrandCode ile aynı sınır, değer oradan kopyalanıyor. Beyan markaya bağlı
+            // (§6.3); gönderim işi hesabın bugünkü markasıyla karşılaştırır.
+            b.Property(c => c.SenderBrandCode).HasMaxLength(16);
             // F08: iki job aynı kampanyayı aynı anda üstlenemesin — claim
             // yazımı CAS olur, kaybeden DbUpdateConcurrencyException alır.
             b.Property(c => c.ClaimedAt).IsConcurrencyToken();
@@ -1367,7 +1370,7 @@ public class LicenseDbContext : DbContext
             b.Property(i => i.MersisNo).HasMaxLength(16);
             b.Property(i => i.FullName).HasMaxLength(Services.Sms.SmsSenderIdentityRules.FullNameMax);
             b.Property(i => i.Vkn).HasMaxLength(10);
-            b.Property(i => i.TcknProtected).HasMaxLength(4000);
+            b.Property(i => i.TcknProtected).HasMaxLength(Services.Privacy.TcknProtector.ProtectedMaxLength);
             // E.164: "+" ve en çok 15 hane.
             b.Property(i => i.ContactPhone).HasMaxLength(16).IsRequired();
             // NetgsmAccount.BrandCode ile aynı sınır: değer oradan kopyalanıyor.

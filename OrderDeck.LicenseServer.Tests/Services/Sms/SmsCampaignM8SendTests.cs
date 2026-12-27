@@ -13,8 +13,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Sms;
 /// kampanyanın açılışta yazılan kopyalarından kurar (spec
 /// 2026-12-25-sms-kampanya-m8-icerik §6.2, §9.6–9.7): <c>Kampanya: {gövde}</c>,
 /// kimlik satırı, ret satırı. Kopyası boş kampanya (bu işten önce açılmış)
-/// gönderilmez, duraklar. Test adresi <c>App:PublicBaseUrl = https://test.local</c>
-/// (ApiFactory).
+/// gönderilmez, duraklar. Kopya açılıştaki markaya bağlı (§6.3): hesabın bugünkü
+/// markası başkaysa ya da kopyanın markası boşsa kampanya yine duraklar. Test
+/// adresi <c>App:PublicBaseUrl = https://test.local</c> (ApiFactory).
 /// </summary>
 public sealed class SmsCampaignM8SendTests : IClassFixture<ApiFactory>
 {
@@ -104,6 +105,74 @@ public sealed class SmsCampaignM8SendTests : IClassFixture<ApiFactory>
         var text = _factory.TenantSms.Sent.Should().ContainSingle(m => m.Phone == phone).Which.Text;
         text.Should().Contain(copied, "kampanya önizlenen metinle biter; iş yalnız kopyayı okur");
         text.Should().NotContain(current!);
+    }
+
+    /// <summary>
+    /// Beyan markaya bağlı (spec §6.3): kampanya A markasında açıldı, hesap sonra B markasıyla yeniden kaydedildi.
+    /// Gönderilseydi SMS B'nin başlığı ve İYS markasıyla, A'nın MERSİS/VKN satırını taşıyarak çıkardı. Kişinin B'de de
+    /// onayı var: izin kapısı açık, kampanyayı durduracak tek şey marka bağı.
+    /// </summary>
+    [Fact]
+    public async Task Marka_degisince_acik_kampanya_duraklar()
+    {
+        _factory.TenantSms.Clear();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var accounts = scope.ServiceProvider.GetRequiredService<NetgsmAccountService>();
+        var job = scope.ServiceProvider.GetRequiredService<SmsCampaignSendJob>();
+
+        var license = await SmsOptOutSeed.LicenseAsync(db, accounts);
+        var brandB = license.BrandCode + "9";
+        var phone = TestPhone.NewE164();
+        await SmsOptOutSeed.ConsentAsync(db, license.BrandCode, phone);
+        await SmsOptOutSeed.ConsentAsync(db, brandB, phone);
+        var recipient = await SmsOptOutSeed.CampaignAsync(db, license, phone);
+
+        var account = await db.NetgsmAccounts.SingleAsync(a => a.LicenseId == license.LicenseId);
+        account.BrandCode = brandB;
+        await db.SaveChangesAsync();
+
+        await job.RunAsync(recipient.CampaignId);
+
+        using var verify = _factory.Services.CreateScope();
+        var vdb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await vdb.SmsCampaigns.AsNoTracking().SingleAsync(c => c.Id == recipient.CampaignId))
+            .Status.Should().Be("paused", "A markasının kimliği B markasında yok sayılır");
+        (await vdb.SmsCampaignRecipients.AsNoTracking().SingleAsync(r => r.Id == recipient.Id))
+            .Status.Should().Be("pending", "eksik kampanyanın, alıcının değil: kitle harcanmaz");
+        _factory.TenantSms.Sent.Should().BeEmpty();
+    }
+
+    /// <summary>Kopyalar dolu ama markası boş: kopyanın hangi markaya ait olduğu bilinmiyor, kampanya gönderilmez.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData(" ")]
+    public async Task Kopya_markasi_bossa_duraklar(string? senderBrandCode)
+    {
+        _factory.TenantSms.Clear();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var accounts = scope.ServiceProvider.GetRequiredService<NetgsmAccountService>();
+        var job = scope.ServiceProvider.GetRequiredService<SmsCampaignSendJob>();
+
+        var license = await SmsOptOutSeed.LicenseAsync(db, accounts);
+        var phone = TestPhone.NewE164();
+        await SmsOptOutSeed.ConsentAsync(db, license.BrandCode, phone);
+        var recipient = await SmsOptOutSeed.CampaignAsync(db, license, phone);
+        var campaign = await db.SmsCampaigns.SingleAsync(c => c.Id == recipient.CampaignId);
+        CampaignSmsText.PartsOf(campaign).Should().NotBeNull("ibare ve kimlik kopyası dolu; eksik olan yalnız marka");
+        campaign.SenderBrandCode = senderBrandCode;
+        await db.SaveChangesAsync();
+
+        await job.RunAsync(recipient.CampaignId);
+
+        using var verify = _factory.Services.CreateScope();
+        var vdb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await vdb.SmsCampaigns.AsNoTracking().SingleAsync(c => c.Id == recipient.CampaignId))
+            .Status.Should().Be("paused");
+        (await vdb.SmsCampaignRecipients.AsNoTracking().SingleAsync(r => r.Id == recipient.Id))
+            .Status.Should().Be("pending");
+        _factory.TenantSms.Sent.Should().BeEmpty();
     }
 
     /// <summary>

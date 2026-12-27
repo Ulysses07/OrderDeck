@@ -73,9 +73,11 @@ public class SmsCampaignRecoveryJobTests : IClassFixture<ApiFactory>
             Status = status,
             ClaimedAt = claimedAt,
             // Açılıştan geçmiş kampanya gibi: m.8 kopyaları dolu (kuyruğa
-            // alınan gönderim işi yalnız onları okur).
+            // alınan gönderim işi yalnız onları okur). Hesap tohumlanmıyor,
+            // kopyanın markası yalnız kopya eksiksiz olsun diye üretilir.
             NatureLabel = CampaignSmsText.NatureLabel,
             SenderIdentityLine = SmsSenderIdentitySeed.NewLine(),
+            SenderBrandCode = Random.Shared.Next(100_000, 999_999).ToString(),
             CreatedByCustomerId = customer.Id,
             CreatedAt = createdAt,
         };
@@ -123,9 +125,11 @@ public class SmsCampaignRecoveryJobTests : IClassFixture<ApiFactory>
             Status = "paused",
             // Duraklatma damgayı ilerletir; kurtarma onu GERİ almamalı.
             ClaimedAt = DateTimeOffset.UtcNow,
-            // Açılıştan geçmiş kampanya gibi: m.8 kopyaları dolu.
+            // Açılıştan geçmiş kampanya gibi: m.8 kopyaları dolu (hesap yok,
+            // marka üretilir).
             NatureLabel = CampaignSmsText.NatureLabel,
             SenderIdentityLine = SmsSenderIdentitySeed.NewLine(),
+            SenderBrandCode = Random.Shared.Next(100_000, 999_999).ToString(),
             CreatedByCustomerId = customer.Id,
             CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-30),
         };

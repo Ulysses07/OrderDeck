@@ -67,6 +67,16 @@ public sealed class SmsCampaign
     /// </summary>
     public string? SenderIdentityLine { get; set; }
 
+    /// <summary>
+    /// Kampanya açılırken doğrulanmış hesabın İYS marka kodu (<see cref="NetgsmAccount.BrandCode"/>);
+    /// <see cref="SenderIdentityLine"/> bu marka için çözüldü. Beyan markaya bağlı (spec 2026-12-25 §6.3): yeni marka
+    /// başka bir hizmet sağlayıcının olabilir. Hesap sonradan başka markayla yeniden kaydedilirse kopya o markada
+    /// geçersizdir; gönderim işi hesabın bugünkü markasıyla karşılaştırır ve kampanyayı duraklatır, yoksa SMS bugünkü
+    /// başlık ve İYS markasıyla eski markanın MERSİS/VKN satırını taşıyarak çıkardı. Null: bu sütundan önce açılmış
+    /// kampanya; gönderilmez.
+    /// </summary>
+    public string? SenderBrandCode { get; set; }
+
     public Guid CreatedByCustomerId { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }

@@ -35,8 +35,9 @@ namespace OrderDeck.LicenseServer.Services.Sms;
 /// m.8 içerik (spec 2026-12-25-sms-kampanya-m8-icerik §6.2): giden metni yalnız
 /// <see cref="CampaignSmsText"/> kurar — <c>Kampanya: {gövde}</c>, kimlik
 /// satırı, ret satırı. İbare ve kimlik satırı canlı beyandan değil, kampanyanın
-/// açılışta yazılan kopyalarından okunur. Kopyası boş kampanya gönderilmez,
-/// duraklatılır.
+/// açılışta yazılan kopyalarından okunur. Kopya açılıştaki İYS markasına bağlı
+/// (§6.3). Kopyası boş ya da markası hesabın bugünkü markası olmayan kampanya
+/// gönderilmez, duraklatılır.
 /// </summary>
 public sealed class SmsCampaignSendJob
 {
@@ -320,6 +321,27 @@ public sealed class SmsCampaignSendJob
             _log.LogWarning(
                 "SmsCampaignSendJob: campaign {Id} ibare/kimlik satırı kopyası boş (m.8) — duraklatılıyor",
                 campaignId);
+            await TryPauseCampaignAsync(campaign, ct);
+            return;
+        }
+
+        // Kopya markaya bağlı (spec §6.3): beyan bir İYS markası için yapıldı,
+        // başka markada yok sayılır — yeni marka başka bir hizmet sağlayıcının
+        // olabilir. Başlık, İYS kapısının markası ve kimlikler yukarıda CANLI
+        // hesaptan geldi; kampanya A markasında açılıp hesap sonra B markasıyla
+        // yeniden kaydedildiyse (duraklat → devam ettir dahil) SMS B'nin başlığı
+        // ve İYS markasıyla, A'nın MERSİS/VKN satırını taşıyarak çıkardı.
+        // Kopyanın markası açılışta yazılır (SenderBrandCode); bugünkü markayla
+        // ordinal karşılaştırılır, kimlik kaydındaki karşılaştırmanın aynısı.
+        // Markası boş kampanya da duraklar: kopyanın kime ait olduğu bilinmiyor.
+        // Yeri ve sonucu kopya kapısıyla aynı: alıcılardan önce, kitle pending.
+        // Hesap A markasına dönerse devam ettirilen kampanya gönderilir.
+        if (string.IsNullOrWhiteSpace(campaign.SenderBrandCode)
+            || !string.Equals(campaign.SenderBrandCode, brandCode, StringComparison.Ordinal))
+        {
+            _log.LogWarning(
+                "SmsCampaignSendJob: campaign {Id} kopyasının markası ({CampaignBrand}) hesabın bugünkü markası ({AccountBrand}) değil — duraklatılıyor",
+                campaignId, campaign.SenderBrandCode, brandCode);
             await TryPauseCampaignAsync(campaign, ct);
             return;
         }
