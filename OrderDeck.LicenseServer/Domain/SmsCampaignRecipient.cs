@@ -72,8 +72,10 @@ public sealed class SmsCampaignRecipient
     /// </summary>
     public string? OptOutCode { get; set; }
 
-    /// <summary>Kişinin bu bağlantıdan ilk ret verdiği an. Doluysa sayfa "zaten
-    /// geri çekilmiş" der ve ikinci olay yazılmaz; ispatın kendisi
-    /// <see cref="IysConsentEvent"/>'te (SourceTable=SmsCampaignRecipient).</summary>
+    /// <summary>Kişinin bu bağlantıdan son ret verdiği an. Doluysa ve o yayıncıda
+    /// şu an açık onay yoksa sayfa "zaten geri çekilmiş" der, ikinci olay
+    /// yazılmaz; kişi sonra yeniden onay verdiyse bağlantı yine ret verir.
+    /// İspatın kendisi <see cref="IysConsentEvent"/>'te
+    /// (SourceTable=SmsCampaignRecipient).</summary>
     public DateTimeOffset? OptedOutAt { get; set; }
 }

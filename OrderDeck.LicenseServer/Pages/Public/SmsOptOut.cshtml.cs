@@ -55,7 +55,10 @@ public sealed class SmsOptOutModel : PageModel
         if (recipient is null) return;
 
         Sender = SenderOf(recipient);
-        State = recipient.OptedOutAt is null ? PageState.Ready : PageState.AlreadyOptedOut;
+        var brandCode = await _accounts.GetBrandCodeAsync(recipient.Campaign.LicenseId, ct);
+        State = await AlreadyOptedOutAsync(recipient, brandCode, ct)
+            ? PageState.AlreadyOptedOut
+            : PageState.Ready;
     }
 
     public async Task<IActionResult> OnPostAsync(string? code, CancellationToken ct)
@@ -64,7 +67,12 @@ public sealed class SmsOptOutModel : PageModel
         if (recipient is null) return Page();
 
         Sender = SenderOf(recipient);
-        if (recipient.OptedOutAt is not null)
+        var licenseId = recipient.Campaign.LicenseId;
+        // Doğrulanmış hesap yoksa (null) collector "no-brand" olayı yazar ve ret
+        // İYS'ye itilemez — sayfa o zaman İYS sözü vermez, kişiyi reddi İYS'den
+        // de vermeye yönlendirir.
+        var brandCode = await _accounts.GetBrandCodeAsync(licenseId, ct);
+        if (await AlreadyOptedOutAsync(recipient, brandCode, ct))
         {
             // Yenileme ya da çift basış: ispat olayı çoğaltılmaz.
             State = PageState.AlreadyOptedOut;
@@ -72,11 +80,7 @@ public sealed class SmsOptOutModel : PageModel
         }
 
         var now = DateTimeOffset.UtcNow;
-        var licenseId = recipient.Campaign.LicenseId;
-        // Yalnız sonuç metni için: doğrulanmış hesap yoksa collector "no-brand"
-        // olayı yazar ve ret İYS'ye itilemez — sayfa o zaman İYS sözü vermez,
-        // kişiyi reddi İYS'den de vermeye yönlendirir.
-        var brandResolved = await _accounts.GetBrandCodeAsync(licenseId, ct) is not null;
+        var brandResolved = brandCode is not null;
 
         await _iys.RecordAsync(
             licenseId, recipient.Phone, consented: false, occurredAt: now,
@@ -89,6 +93,28 @@ public sealed class SmsOptOutModel : PageModel
 
         State = brandResolved ? PageState.OptedOut : PageState.OptedOutNoBrand;
         return Page();
+    }
+
+    /// <summary>
+    /// "Zaten geri çekilmiş" = bu bağlantıyla ret verilmiş <b>ve</b> o yayıncıda
+    /// şu an açık bir onay yok. Kişi sonra formdan yeniden onay verdiyse (daha
+    /// yeni ONAY olayı) eski SMS'teki bağlantı yine ret verir; yoksa sayfa "zaten"
+    /// der ama izin açık kalırdı. Marka çözülemiyorsa güncel onay okunamaz,
+    /// bağlantının kendi kaydı esas.
+    /// </summary>
+    private async Task<bool> AlreadyOptedOutAsync(
+        SmsCampaignRecipient recipient, string? brandCode, CancellationToken ct)
+    {
+        if (recipient.OptedOutAt is null) return false;
+        if (brandCode is null) return true;
+
+        var consentOpen = await _db.IysConsents.AnyAsync(c =>
+            c.BrandCode == brandCode
+            && c.ChannelType == "MESAJ"
+            && c.RecipientType == "BIREYSEL"
+            && c.Recipient == recipient.Phone
+            && c.Status == IysConsentStatus.Onay, ct);
+        return !consentOpen;
     }
 
     private async Task<SmsCampaignRecipient?> FindAsync(string? code, CancellationToken ct)

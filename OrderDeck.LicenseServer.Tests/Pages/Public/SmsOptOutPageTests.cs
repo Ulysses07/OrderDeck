@@ -175,6 +175,44 @@ public sealed class SmsOptOutPageTests : IClassFixture<ApiFactory>
         (await EventsAsync(s.RecipientId)).Should().ContainSingle("yenileme ya da çift basış ispatı çoğaltmaz");
     }
 
+    /// <summary>
+    /// Kişi bağlantıyla reddettikten sonra formdan yeniden onay verirse izin
+    /// yeniden açılır. Eski SMS'teki bağlantı o zaman "zaten geri çekilmiş"
+    /// dememeli: düğmeyi göstermeli ve basılınca yeni bir RET yazmalı. Karar
+    /// yalnız bağlantının kendi kaydına (OptedOutAt) değil, o yayıncıdaki
+    /// güncel onaya bakar.
+    /// </summary>
+    [Fact]
+    public async Task Yeniden_onaydan_sonra_eski_baglanti_yine_ret_verir()
+    {
+        var s = await SeedAsync();
+        var client = NewClient();
+        await PressAsync(client, $"/ret/{s.Code}");
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var iys = scope.ServiceProvider.GetRequiredService<OrderDeck.LicenseServer.Services.Iys.IysConsentCollector>();
+            await iys.RecordAsync(
+                // İlk RET'ten sonra, ikinci basıştan önce: collector yalnız daha yeni olayı uygular.
+                s.License.LicenseId, s.Phone, consented: true, occurredAt: DateTimeOffset.UtcNow,
+                sourceTable: "IntakeFormSubmission", sourceId: Guid.NewGuid(), ip: null, userAgent: null);
+            await db.SaveChangesAsync();
+        }
+        (await ConsentAsync(s.License.BrandCode, s.Phone)).Status.Should().Be(IysConsentStatus.Onay, "ön koşul: izin yeniden açık");
+
+        var page = await client.GetAsync($"/ret/{s.Code}");
+        var text = await TextAsync(page);
+        text.Should().Contain("SMS almak istemiyorum", "izin açıkken eski bağlantı da ret verebilmeli");
+        text.Should().NotContain("zaten geri çekilmiş");
+
+        await PressAsync(client, $"/ret/{s.Code}");
+
+        (await ConsentAsync(s.License.BrandCode, s.Phone)).Status.Should().Be(IysConsentStatus.Ret);
+        (await EventsAsync(s.RecipientId)).Should().HaveCount(2)
+            .And.OnlyContain(e => e.EventType == IysConsentEventType.LocalRevoke);
+    }
+
     [Fact]
     public async Task Bilinmeyen_kod_hicbir_sey_yazmaz()
     {

@@ -169,8 +169,9 @@ engellemez.
   "gönderici" der.
 - `POST /ret/{kod}` (antiforgery'li form) RET yazar ve sonuç sayfasını
   gösterir.
-- Ret zaten verilmişse (`OptedOutAt` dolu) "zaten geri çekilmiş" der, yeni
-  olay yazmaz.
+- Ret bu bağlantıyla verilmişse (`OptedOutAt` dolu) ve o yayıncıda şu an açık
+  onay yoksa "zaten geri çekilmiş" der, yeni olay yazmaz. Kişi sonra formdan
+  yeniden onay verdiyse eski bağlantı yine ret verir (Codex incelemesi, #618).
 - Kod bilinmiyor ya da satır silinmişse "bağlantı geçerli değil" der ve İYS
   yolunu gösterir (iys.org.tr, m.9/7). İki durum aynı yanıtı verir.
 - Sayfa dışarıdan kaynak yüklemez; `noindex` ve `no-referrer` taşır.
