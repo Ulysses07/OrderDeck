@@ -12,8 +12,8 @@ using OrderDeck.LicenseServer.Data;
 namespace OrderDeck.LicenseServer.Data.Migrations
 {
     [DbContext(typeof(LicenseDbContext))]
-    [Migration("20261223134002_IntakeCompanyInvoice")]
-    partial class IntakeCompanyInvoice
+    [Migration("20261225133408_SmsOptOutLink")]
+    partial class SmsOptOutLink
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -1243,145 +1243,6 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.ToTable("CustomerBalanceTransactions");
                 });
 
-            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.CustomerUsernameAlias", b =>
-                {
-                    b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<DateTimeOffset?>("ConflictSeenAt")
-                        .HasColumnType("datetimeoffset");
-
-                    b.Property<Guid?>("ConflictSubmissionId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<DateTimeOffset>("CreatedAt")
-                        .HasColumnType("datetimeoffset");
-
-                    b.Property<Guid>("CreatedByCustomerId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<Guid?>("CreatedByOperatorId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<string>("IdentityKey")
-                        .IsRequired()
-                        .HasMaxLength(128)
-                        .HasColumnType("nvarchar(128)")
-                        .UseCollation("Latin1_General_100_BIN2");
-
-                    b.Property<Guid>("LicenseId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<string>("Platform")
-                        .IsRequired()
-                        .HasMaxLength(32)
-                        .HasColumnType("nvarchar(32)");
-
-                    b.Property<DateTimeOffset?>("RemovedAt")
-                        .HasColumnType("datetimeoffset");
-
-                    b.Property<Guid?>("RemovedByOperatorId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<Guid>("SourceCustomerId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<Guid>("TargetCustomerId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<string>("Username")
-                        .IsRequired()
-                        .HasMaxLength(128)
-                        .HasColumnType("nvarchar(128)");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("LicenseId", "TargetCustomerId");
-
-                    b.HasIndex("LicenseId", "Platform", "IdentityKey")
-                        .IsUnique()
-                        .HasDatabaseName("UX_CustomerUsernameAliases_Identity")
-                        .HasFilter("[RemovedAt] IS NULL");
-
-                    b.ToTable("CustomerUsernameAliases");
-                });
-
-            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.CustomerUsernameFixRecord", b =>
-                {
-                    b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<Guid>("ActorCustomerId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<Guid?>("ActorOperatorId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<DateTimeOffset>("At")
-                        .HasColumnType("datetimeoffset");
-
-                    b.Property<int>("BalanceTransactions")
-                        .HasColumnType("int");
-
-                    b.Property<int>("Balances")
-                        .HasColumnType("int");
-
-                    b.Property<int>("IbanMemories")
-                        .HasColumnType("int");
-
-                    b.Property<Guid>("LicenseId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<int>("Links")
-                        .HasColumnType("int");
-
-                    b.Property<int>("Orders")
-                        .HasColumnType("int");
-
-                    b.Property<int>("PaymentMatches")
-                        .HasColumnType("int");
-
-                    b.Property<int>("Payments")
-                        .HasColumnType("int");
-
-                    b.Property<Guid>("RealCustomerId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<int>("Shipments")
-                        .HasColumnType("int");
-
-                    b.Property<int>("WaConversations")
-                        .HasColumnType("int");
-
-                    b.Property<Guid>("WrongCustomerId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("LicenseId", "RealCustomerId");
-
-                    b.HasIndex("LicenseId", "WrongCustomerId");
-
-                    b.ToTable("CustomerUsernameFixRecords");
-                });
-
-            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.CustomerUsernameFixSubmission", b =>
-                {
-                    b.Property<Guid>("FixRecordId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<Guid>("IntakeFormSubmissionId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.HasKey("FixRecordId", "IntakeFormSubmissionId");
-
-                    b.HasIndex("IntakeFormSubmissionId");
-
-                    b.ToTable("CustomerUsernameFixSubmissions");
-                });
-
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.DataControllerProfile", b =>
                 {
                     b.Property<Guid>("CustomerId")
@@ -1727,36 +1588,6 @@ namespace OrderDeck.LicenseServer.Data.Migrations
 
                     b.Property<Guid>("IntakeFormConfigId")
                         .HasColumnType("uniqueidentifier");
-
-                    b.Property<string>("InvoiceAddress")
-                        .HasMaxLength(500)
-                        .HasColumnType("nvarchar(500)");
-
-                    b.Property<bool?>("InvoiceAddressSameAsShipping")
-                        .HasColumnType("bit");
-
-                    b.Property<string>("InvoiceCity")
-                        .HasMaxLength(50)
-                        .HasColumnType("nvarchar(50)");
-
-                    b.Property<string>("InvoiceDistrict")
-                        .HasMaxLength(50)
-                        .HasColumnType("nvarchar(50)");
-
-                    b.Property<bool?>("InvoiceEInvoiceDeclared")
-                        .HasColumnType("bit");
-
-                    b.Property<string>("InvoiceTaxNumberProtected")
-                        .HasMaxLength(512)
-                        .HasColumnType("nvarchar(512)");
-
-                    b.Property<string>("InvoiceTaxOffice")
-                        .HasMaxLength(100)
-                        .HasColumnType("nvarchar(100)");
-
-                    b.Property<string>("InvoiceTitle")
-                        .HasMaxLength(200)
-                        .HasColumnType("nvarchar(200)");
 
                     b.Property<string>("IpAddress")
                         .HasMaxLength(64)
@@ -4139,6 +3970,10 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.Property<int>("SegmentsPerMessage")
                         .HasColumnType("int");
 
+                    b.Property<string>("SenderHeader")
+                        .HasMaxLength(11)
+                        .HasColumnType("nvarchar(11)");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -4172,6 +4007,14 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasMaxLength(500)
                         .HasColumnType("nvarchar(500)");
 
+                    b.Property<string>("OptOutCode")
+                        .HasMaxLength(8)
+                        .HasColumnType("nvarchar(8)")
+                        .UseCollation("Latin1_General_100_BIN2");
+
+                    b.Property<DateTimeOffset?>("OptedOutAt")
+                        .HasColumnType("datetimeoffset");
+
                     b.Property<string>("Phone")
                         .IsRequired()
                         .HasMaxLength(20)
@@ -4195,6 +4038,10 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("CampaignId");
+
+                    b.HasIndex("OptOutCode")
+                        .IsUnique()
+                        .HasFilter("[OptOutCode] IS NOT NULL");
 
                     b.ToTable("SmsCampaignRecipients");
                 });
@@ -4917,7 +4764,6 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasColumnType("uniqueidentifier");
 
                     b.Property<Guid?>("MergedIntoId")
-                        .IsConcurrencyToken()
                         .HasColumnType("uniqueidentifier");
 
                     b.Property<string>("Notes")
@@ -5280,33 +5126,6 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.Navigation("License");
 
                     b.Navigation("WpfCustomer");
-                });
-
-            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.CustomerUsernameAlias", b =>
-                {
-                    b.HasOne("OrderDeck.LicenseServer.Domain.License", null)
-                        .WithMany()
-                        .HasForeignKey("LicenseId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-                });
-
-            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.CustomerUsernameFixRecord", b =>
-                {
-                    b.HasOne("OrderDeck.LicenseServer.Domain.License", null)
-                        .WithMany()
-                        .HasForeignKey("LicenseId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-                });
-
-            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.CustomerUsernameFixSubmission", b =>
-                {
-                    b.HasOne("OrderDeck.LicenseServer.Domain.CustomerUsernameFixRecord", null)
-                        .WithMany()
-                        .HasForeignKey("FixRecordId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
                 });
 
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.DataControllerProfile", b =>

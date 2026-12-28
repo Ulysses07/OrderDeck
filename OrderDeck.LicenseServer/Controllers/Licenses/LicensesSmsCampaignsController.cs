@@ -28,11 +28,14 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
 
     private readonly LicenseDbContext _db;
     private readonly IBackgroundJobClient _jobs;
+    private readonly SmsOptOutLinks _links;
 
-    public LicensesSmsCampaignsController(LicenseDbContext db, IBackgroundJobClient jobs)
+    public LicensesSmsCampaignsController(
+        LicenseDbContext db, IBackgroundJobClient jobs, SmsOptOutLinks links)
     {
         _db = db;
         _jobs = jobs;
+        _links = links;
     }
 
     private async Task<bool> OwnsLicenseAsync(Guid licenseId, CancellationToken ct)
@@ -41,12 +44,16 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
         return await _db.Licenses.AnyAsync(l => l.Id == licenseId && l.CustomerId == callerId, ct);
     }
 
-    // Lisansın doğrulanmış Netgsm hesabının markası. Doğrulanmış hesap yoksa
-    // null: kampanya kapısı kapalı ve alıcı kitlesi de çözülemez.
-    private Task<string?> VerifiedBrandCodeAsync(Guid licenseId, CancellationToken ct) =>
+    // Lisansın doğrulanmış Netgsm hesabının markası ve gönderici başlığı.
+    // Doğrulanmış hesap yoksa null: kampanya kapısı kapalı ve alıcı kitlesi de
+    // çözülemez. Başlık kampanyaya kopyalanır (SmsCampaign.SenderHeader): ret
+    // sayfası kişiye SMS'te gördüğü adı oradan gösterir.
+    private sealed record VerifiedSender(string BrandCode, string Header);
+
+    private Task<VerifiedSender?> VerifiedSenderAsync(Guid licenseId, CancellationToken ct) =>
         _db.NetgsmAccounts
             .Where(a => a.LicenseId == licenseId && a.Status == NetgsmAccountStatus.Verified)
-            .Select(a => (string?)a.BrandCode)
+            .Select(a => new VerifiedSender(a.BrandCode, a.Header))
             .FirstOrDefaultAsync(ct);
 
     // Alıcılar = yayıncının markasında İYS'de gönderilebilir onayı olan herkes:
@@ -86,16 +93,17 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
         // Kitle markadan çözülür: doğrulanmış hesap yoksa alıcı da 0.
         // Bkz. SmsCampaignPreviewRelationalTests — sayım gerçek SQL Server'da
         // çevrilebilmeli (21.12.2026'da eski sorgu orada çöküp 500 dönüyordu).
-        var brandCode = await VerifiedBrandCodeAsync(licenseId, ct);
-        var recipientCount = brandCode is null
+        var sender = await VerifiedSenderAsync(licenseId, ct);
+        var recipientCount = sender is null
             ? 0
-            : await SendablePhones(brandCode).CountAsync(ct);
-        var segments = SmsSegmentCalculator.Segments(req.MessageBody);
+            : await SendablePhones(sender.BrandCode).CountAsync(ct);
+        // Gönderimde eklenecek ret satırı dahil: yayıncı gerçek maliyeti görür.
+        var segments = _links.SegmentsFor(req.MessageBody);
         var totalCredits = recipientCount * segments;
 
         return Ok(new PreviewResponse(
             recipientCount, segments, totalCredits,
-            CreditsRemaining: 0, Sufficient: brandCode is not null));
+            CreditsRemaining: 0, Sufficient: sender is not null));
     }
 
     public sealed record CreateRequest(string MessageBody, Guid? ClientRequestId = null);
@@ -128,20 +136,21 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
         // hiç açmamak — yayıncı hatayı anında görür. Job'daki kapı yine kalır
         // (yarış: create ile job arasında hesap kapatılabilir). Kitle markadan
         // çözüldüğü için kapı artık alıcı listesinden ÖNCE.
-        var brandCode = await VerifiedBrandCodeAsync(licenseId, ct);
-        if (brandCode is null)
+        var sender = await VerifiedSenderAsync(licenseId, ct);
+        if (sender is null)
             return Problem(title: "netgsm-account-missing", statusCode: 409,
                 detail: "Netgsm kurulumu doğrulanmamış; kampanya açılamaz. Panelden Netgsm bilgilerini girin.");
 
         // Unique index telefon tekrarını zaten önler; Distinct defansif.
-        var recipients = (await SendablePhones(brandCode).ToListAsync(ct))
+        var recipients = (await SendablePhones(sender.BrandCode).ToListAsync(ct))
             .Distinct()
             .ToList();
         if (recipients.Count == 0)
             return Problem(title: "no-recipients", statusCode: 409,
                 detail: "Markanızda İYS'de onaylı alıcı yok.");
 
-        var segments = SmsSegmentCalculator.Segments(req.MessageBody);
+        // Ret satırı dahil (gönderim işi her mesaja ekliyor).
+        var segments = _links.SegmentsFor(req.MessageBody);
         var totalCredits = recipients.Count * segments;
 
         var customerId = User.GetTenantCustomerId();
@@ -156,6 +165,7 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
             SegmentsPerMessage = segments,
             RecipientCount = recipients.Count,
             Status = "pending",
+            SenderHeader = sender.Header,
             ClientRequestId = req.ClientRequestId,
             CreatedByCustomerId = customerId,
             CreatedAt = now,

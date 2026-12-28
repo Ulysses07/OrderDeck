@@ -339,6 +339,7 @@ public sealed class PanelBankScopeRelationalTests(SqlServerContainerFixture sql)
         ("sayaç", () => SendAsync(client, HttpMethod.Get, $"{Route}/count", header: header)),
         ("liste", () => SendAsync(client, HttpMethod.Get, $"{Route}?state=awaiting", header: header)),
         ("seçici", () => SendAsync(client, HttpMethod.Post, $"{Route}/customers", new { q = "alici" }, header)),
+        ("arama", () => SendAsync(client, HttpMethod.Post, $"{Route}/search", new { q = "alici" }, header)),
         ("istekler", () => SendAsync(client, HttpMethod.Get, $"{Route}/{tx}/requests?wpfCustomerId={customer:N}", header: header)),
         ("kargo listesi", () => SendAsync(client, HttpMethod.Get, $"{StepsRoute}?state=pending", header: header)),
         ("onay", () => SendAsync(client, HttpMethod.Post, $"{Route}/{tx}/confirm",

@@ -4640,7 +4640,7 @@ Add a "Backup setup" subsection:
 After initial deploy, bootstrap the AES master key:
 
 ```bash
-ssh root@72.62.53.86
+ssh root@<VPS_ADRESI>
 /opt/orderdeck/setup-backup-key.sh
 ```
 
@@ -4658,10 +4658,10 @@ unreadable (no re-encryption flow in v1).
 git add deploy/setup-backup-key.sh deploy/docker-compose.yml deploy/README.md
 git commit -m "deploy: Phase 5a — backup master key bootstrap script + compose env/volume"
 
-# Local: deploy
-scp -i ~/.ssh/id_ed25519 deploy/setup-backup-key.sh root@72.62.53.86:/opt/orderdeck/setup-backup-key.sh
-scp -i ~/.ssh/id_ed25519 deploy/docker-compose.yml root@72.62.53.86:/opt/orderdeck/docker-compose.yml
-ssh -i ~/.ssh/id_ed25519 root@72.62.53.86 'sed -i "s/\r$//" /opt/orderdeck/setup-backup-key.sh && chmod +x /opt/orderdeck/setup-backup-key.sh && mkdir -p /opt/orderdeck/backups && chmod 700 /opt/orderdeck/backups'
+# Local: deploy (<VPS_ADRESI>: real address is in the owner's local notes, not in the repo)
+scp -i ~/.ssh/id_ed25519 deploy/setup-backup-key.sh root@<VPS_ADRESI>:/opt/orderdeck/setup-backup-key.sh
+scp -i ~/.ssh/id_ed25519 deploy/docker-compose.yml root@<VPS_ADRESI>:/opt/orderdeck/docker-compose.yml
+ssh -i ~/.ssh/id_ed25519 root@<VPS_ADRESI> 'sed -i "s/\r$//" /opt/orderdeck/setup-backup-key.sh && chmod +x /opt/orderdeck/setup-backup-key.sh && mkdir -p /opt/orderdeck/backups && chmod 700 /opt/orderdeck/backups'
 ```
 
 - [ ] **Step 5: Build + scp updated app source, rebuild license-server image**
@@ -4674,9 +4674,9 @@ tar --exclude='obj' --exclude='bin' --exclude='*.user' \
   -czf /tmp/orderdeck-app.tar.gz \
   OrderDeck.LicenseServer/
 
-scp -i ~/.ssh/id_ed25519 /tmp/orderdeck-app.tar.gz root@72.62.53.86:/opt/orderdeck/app.tar.gz
+scp -i ~/.ssh/id_ed25519 /tmp/orderdeck-app.tar.gz root@<VPS_ADRESI>:/opt/orderdeck/app.tar.gz
 
-ssh -i ~/.ssh/id_ed25519 root@72.62.53.86 '
+ssh -i ~/.ssh/id_ed25519 root@<VPS_ADRESI> '
 cd /opt/orderdeck
 rm -rf app/OrderDeck.LicenseServer
 tar -xzf app.tar.gz -C app/
@@ -4688,7 +4688,7 @@ docker compose build license-server 2>&1 | tail -10
 - [ ] **Step 6: Generate master key + EF migration apply**
 
 ```bash
-ssh -i ~/.ssh/id_ed25519 root@72.62.53.86
+ssh -i ~/.ssh/id_ed25519 root@<VPS_ADRESI>
 /opt/orderdeck/setup-backup-key.sh
 # (interactive — confirm if prompted, container auto-restarts)
 ```
@@ -4696,7 +4696,7 @@ ssh -i ~/.ssh/id_ed25519 root@72.62.53.86
 EF migration `AddCustomerBackups` auto-applies on container start (if Program.cs has `db.Database.Migrate()`). Verify:
 
 ```bash
-ssh -i ~/.ssh/id_ed25519 root@72.62.53.86 '
+ssh -i ~/.ssh/id_ed25519 root@<VPS_ADRESI> '
 SQL_PWD=$(grep ^SQL_PASSWORD= /opt/orderdeck/.env | cut -d= -f2-)
 docker exec orderdeck-sqlserver /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$SQL_PWD" -C -No -Q "
 USE OrderDeckLicense;
@@ -4709,20 +4709,20 @@ Expected: `CustomerBackups` row returned (1 row affected).
 - [ ] **Step 7: E2E smoke**
 
 ```bash
-ssh -i ~/.ssh/id_ed25519 root@72.62.53.86 'docker logs orderdeck-license --tail 20 2>&1'
+ssh -i ~/.ssh/id_ed25519 root@<VPS_ADRESI> 'docker logs orderdeck-license --tail 20 2>&1'
 ```
 
 Expected: no startup errors. `Backup:MasterKeyHex must be exactly 64 hex chars` should NOT appear (means key is set correctly).
 
 Then locally: launch desktop app, end a stream session (or trigger a manual session-end if app has dev hook), watch:
 ```bash
-ssh -i ~/.ssh/id_ed25519 root@72.62.53.86 'docker logs orderdeck-license --tail 30 -f 2>&1'
+ssh -i ~/.ssh/id_ed25519 root@<VPS_ADRESI> 'docker logs orderdeck-license --tail 30 -f 2>&1'
 ```
 
 Expected log line: `INFO ... Background backup OK (stream-end): NNNN bytes`. Then verify:
 
 ```bash
-ssh -i ~/.ssh/id_ed25519 root@72.62.53.86 '
+ssh -i ~/.ssh/id_ed25519 root@<VPS_ADRESI> '
 ls -la /opt/orderdeck/backups/  # should have customer guid subdirectory
 SQL_PWD=$(grep ^SQL_PASSWORD= /opt/orderdeck/.env | cut -d= -f2-)
 docker exec orderdeck-sqlserver /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$SQL_PWD" -C -No -Q "

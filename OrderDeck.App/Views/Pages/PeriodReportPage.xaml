@@ -48,41 +48,62 @@
                       VerticalAlignment="Center"/>
         </StackPanel>
 
-        <StackPanel Grid.Row="2" Margin="{StaticResource OD.Pad.Top5}">
+        <StackPanel Grid.Row="2" Margin="{StaticResource OD.Pad.Top3}">
             <!-- e-Fatura şablon alanları: her satırda aynı olan sabitler +
                  numara sayacı. Değerler ayarlarda saklanır, dışa aktarımdan
-                 sonra sayaç otomatik ilerler. -->
-            <StackPanel Orientation="Horizontal">
-                <TextBlock Text="FATURA NO ÖNEKİ" Style="{StaticResource OD.Text.Micro}"
-                           VerticalAlignment="Center"/>
-                <TextBox Text="{Binding NumberPrefix, UpdateSourceTrigger=PropertyChanged}"
-                         Style="{StaticResource OD.TextBox}"
-                         Width="80" Margin="{StaticResource OD.Pad.X2}"
-                         ToolTip="Örn. RMK. Boş bırakılırsa fatura numarası sütunu boş gider."/>
+                 sonra sayaç otomatik ilerler.
 
-                <TextBlock Text="BAŞLANGIÇ NO" Style="{StaticResource OD.Text.Micro}"
-                           VerticalAlignment="Center"
-                           Margin="{StaticResource OD.Pad.X5}"/>
-                <TextBox Text="{Binding NextNumberText, UpdateSourceTrigger=PropertyChanged}"
-                         Style="{StaticResource OD.TextBox}"
-                         FontFamily="{StaticResource OD.Font.Mono}"
-                         Width="160" Margin="{StaticResource OD.Pad.X2}"
-                         ToolTip="Örn. 2026000000602. Her satırda 1 artar, 12 haneye sıfırla tamamlanır."/>
+                 WrapPanel, StackPanel değil: dört alan 1920'lik ekranda tek
+                 sıraya sığıyor, yarım ekranda (960'lık pencere) sığmıyor;
+                 StackPanel'de KDV kutusu sağ kenarın dışında kalıp hiç
+                 görünmüyordu. Etiket ve kutusu tek grup, alta inerken
+                 ayrılmasın. Grup boşluğu (OD.Pad.WrapGroup) sağda ve üstte;
+                 ilk sıranın üst boşluğu da oradan geldiği için bu panelin üst
+                 boşluğu Top5 değil Top3 (toplam yine 16). Kutu genişlikleri
+                 ve ölçümleri Metrics.xaml'de. -->
+            <WrapPanel>
+                <StackPanel Orientation="Horizontal" Margin="{StaticResource OD.Pad.WrapGroup}">
+                    <TextBlock Text="FATURA NO ÖNEKİ" Style="{StaticResource OD.Text.Micro}"
+                               VerticalAlignment="Center"/>
+                    <TextBox Text="{Binding NumberPrefix, UpdateSourceTrigger=PropertyChanged}"
+                             Style="{StaticResource OD.TextBox}"
+                             Width="{StaticResource OD.Layout.EInvoicePrefixWidth}"
+                             Margin="{StaticResource OD.Pad.X2}"
+                             ToolTip="Örn. RMK. Boş bırakılırsa fatura numarası sütunu boş gider."/>
+                </StackPanel>
 
-                <TextBlock Text="MAL/HİZMET" Style="{StaticResource OD.Text.Micro}"
-                           VerticalAlignment="Center"
-                           Margin="{StaticResource OD.Pad.X5}"/>
-                <TextBox Text="{Binding ItemName, UpdateSourceTrigger=PropertyChanged}"
-                         Style="{StaticResource OD.TextBox}"
-                         Width="220" Margin="{StaticResource OD.Pad.X2}"/>
+                <StackPanel Orientation="Horizontal" Margin="{StaticResource OD.Pad.WrapGroup}">
+                    <TextBlock Text="BAŞLANGIÇ NO" Style="{StaticResource OD.Text.Micro}"
+                               VerticalAlignment="Center"
+                               Margin="{StaticResource OD.Pad.Right5}"/>
+                    <TextBox Text="{Binding NextNumberText, UpdateSourceTrigger=PropertyChanged}"
+                             Style="{StaticResource OD.TextBox}"
+                             FontFamily="{StaticResource OD.Font.Mono}"
+                             Width="{StaticResource OD.Layout.EInvoiceNumberWidth}"
+                             Margin="{StaticResource OD.Pad.X2}"
+                             ToolTip="Örn. 2026000000602. Her satırda 1 artar, 12 haneye sıfırla tamamlanır."/>
+                </StackPanel>
 
-                <TextBlock Text="KDV %" Style="{StaticResource OD.Text.Micro}"
-                           VerticalAlignment="Center"
-                           Margin="{StaticResource OD.Pad.X5}"/>
-                <TextBox Text="{Binding VatRate, UpdateSourceTrigger=PropertyChanged}"
-                         Style="{StaticResource OD.TextBox}"
-                         Width="60" Margin="{StaticResource OD.Pad.X2}"/>
-            </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="{StaticResource OD.Pad.WrapGroup}">
+                    <TextBlock Text="MAL/HİZMET" Style="{StaticResource OD.Text.Micro}"
+                               VerticalAlignment="Center"
+                               Margin="{StaticResource OD.Pad.Right5}"/>
+                    <TextBox Text="{Binding ItemName, UpdateSourceTrigger=PropertyChanged}"
+                             Style="{StaticResource OD.TextBox}"
+                             Width="{StaticResource OD.Layout.EInvoiceItemWidth}"
+                             Margin="{StaticResource OD.Pad.X2}"/>
+                </StackPanel>
+
+                <StackPanel Orientation="Horizontal" Margin="{StaticResource OD.Pad.WrapGroup}">
+                    <TextBlock Text="KDV %" Style="{StaticResource OD.Text.Micro}"
+                               VerticalAlignment="Center"
+                               Margin="{StaticResource OD.Pad.Right5}"/>
+                    <TextBox Text="{Binding VatRate, UpdateSourceTrigger=PropertyChanged}"
+                             Style="{StaticResource OD.TextBox}"
+                             Width="{StaticResource OD.Layout.EInvoiceVatWidth}"
+                             Margin="{StaticResource OD.Pad.X2}"/>
+                </StackPanel>
+            </WrapPanel>
 
             <TextBlock TextWrapping="Wrap"
                        Margin="{StaticResource OD.Pad.Top3}"
