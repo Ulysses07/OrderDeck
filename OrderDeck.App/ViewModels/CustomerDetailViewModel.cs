@@ -271,6 +271,10 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
             drawer => Views.Drawers.MessageDrawer.ForConfirm(drawer, SmsRevocationConfirmText, "Ret bildir"));
         if (!confirmed || phone != Phone) return;
 
+        // Ret geri alınamaz, kart ise açıkken telefonu yeniden hesaplamaz (2 sn'lik yenileme yalnız hesapları okur).
+        // Numarayı veren hesap kişiden ayrıldıysa (başka bilgisayardaki Ayır, KVKK silmesi) o numaraya ret yazılmaz.
+        if (!IsSmsPhoneStillOnCard(phone)) return;
+
         // Sürüm, kuyruğa yazımdan ÖNCE ilerler: araya düşen eski bir okuma "ret yok" diye eylemi yeniden açmasın.
         Interlocked.Increment(ref _smsRevocationVersion);
         var item = _smsRevocations.Enqueue(phone);
@@ -291,6 +295,39 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
             _log?.LogWarning("SMS reddi hemen gönderilemedi ({ErrorType}); kuyrukta bekliyor", ex.GetType().Name);
         }
         await ReloadSmsRevocationAsync();
+    }
+
+    /// <summary>SMS reddinden hemen önce kişiyi yeniden okur, telefonu Load'un kuralıyla (<see cref="ContactField"/>)
+    /// yeniden hesaplar: numara aynıysa true. Numara değiştiyse, açılan hesap kartta yoksa ya da okuma düşerse false
+    /// (ret yazılmaz); okunan kart Load'daki gibi gösterilir, SMS satırı yeniden okunur. Günlüğe numara yazılmaz.</summary>
+    private bool IsSmsPhoneStillOnCard(string phone)
+    {
+        if (_customerId is not { } customerId) return false;
+
+        (PaymentPerson Person, IReadOnlyList<Customer> Members)? card = null;
+        try { card = _customers.GetPaymentPersonForCard(customerId); }
+        catch (Exception ex)
+        {
+            _log?.LogWarning("SMS reddi yazılmadı: kişi yeniden okunamadı ({ErrorType})", ex.GetType().Name);
+        }
+
+        if (card is { } read)
+        {
+            var opened = read.Members.FirstOrDefault(member => member.Id == read.Person.LeasedId);
+            if (opened is not null
+                && string.Equals(ContactField(read, m => m.Phone).Value, phone, StringComparison.Ordinal))
+                return true;
+
+            _log?.LogWarning("SMS reddi yazılmadı: {Reason}; kart yenilendi",
+                opened is null ? "açılan hesap artık kartta yok" : "kartın numarası kişide değişti");
+            ShowContactFields(read, opened);
+        }
+
+        // Load'daki gibi: SMS satırı kartın güncel numarasının durumunu yeniden okur, hesaplar yenilenir.
+        SmsRevocation = null;
+        if (IsSmsRevocationAvailable) _ = ReloadSmsRevocationAsync();
+        if (card is { } shown) ShowPerson(shown);
+        return false;
     }
 
     public CustomerDetailViewModel(
@@ -376,12 +413,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         // Form / iletişim alanları kişi kapsamında (spec 2026-12-21 §6, PersonFieldRule): açılan satırda boşsa kişinin
         // canlı bir hesabından gelir, kaynağı yazılır; silinmiş üyeden hiçbir alan alınmaz. FullName = kayıt formundaki
         // gerçek Ad Soyad (ayrı kolon); kişide hiç yoksa açılan satırın platform takma adına (DisplayName) düşer.
-        _cardMembers = card.Members;
-        (FullName, FullNameSource) = ContactField(card, m => m.FullName);
-        if (FullName is null) FullName = c.DisplayName;
-        (Phone, PhoneSource) = ContactField(card, m => m.Phone);
-        (Email, EmailSource) = ContactField(card, m => m.Email);
-        (Address, AddressSource) = ContactField(card, m => m.Address);
+        ShowContactFields(card, c);
         Tckn = c.Tckn;   // KVKK hassas alan: başka hesaptan taşınmaz
 
         // SMS reddi satırı: önceki kartın durumu görünmesin; yeni durum arka planda okunur.
@@ -423,6 +455,18 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
         Identities.Clear();
         foreach (var identity in identities) Identities.Add(identity);
+    }
+
+    /// <summary>Kişi kapsamındaki iletişim alanları ve kaynakları (TCKN hariç). Load ve SMS reddinden önceki doğrulama
+    /// kartı bununla doldurur: kural tek yerde kalır. <paramref name="opened"/> açılan satır (Ad Soyad yedeği).</summary>
+    private void ShowContactFields((PaymentPerson Person, IReadOnlyList<Customer> Members) card, Customer? opened)
+    {
+        _cardMembers = card.Members;
+        (FullName, FullNameSource) = ContactField(card, m => m.FullName);
+        if (FullName is null) FullName = opened?.DisplayName;
+        (Phone, PhoneSource) = ContactField(card, m => m.Phone);
+        (Email, EmailSource) = ContactField(card, m => m.Email);
+        (Address, AddressSource) = ContactField(card, m => m.Address);
     }
 
     /// <summary>İletişim alanı ve kaynağı (<see cref="PersonFieldRule"/>): başka hesaptan geldiyse "(@hesap kaydından)".</summary>
