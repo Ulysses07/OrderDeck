@@ -85,7 +85,7 @@ public class PanelMediaAccessTests
             var sig = PresignedUrl.Parse(u.Url);
             sig.Algorithm.Should().Be("AWS4-HMAC-SHA256", u.Name);
             sig.Signature.Should().NotBeNullOrEmpty(u.Name);
-            sig.Lifetime.Should().Be(u.Lifetime, $"{u.Name} gerçek imzalama süresi");
+            ExpectLifetime(sig, u.Lifetime, $"{u.Name} gerçek imzalama süresi");
             sig.SignedAt.Should().BeOnOrAfter(signedFrom.AddSeconds(-1)).And.BeOnOrBefore(signedTo, u.Name);
             media.Find(u.Url)!.Method.Should().Be(u.Method, u.Name);
         }
@@ -127,7 +127,7 @@ public class PanelMediaAccessTests
         var cover = media.Signed.Skip(signedBefore).Should().ContainSingle("yalnız stok kapağı imzalanır").Which;
         cover.Method.Should().Be(HttpMethod.Get);
         cover.Key.Should().Be(photoKey);
-        PresignedUrl.Parse(cover.Url).Lifetime.Should().Be(GetLifetime);
+        ExpectLifetime(PresignedUrl.Parse(cover.Url), GetLifetime, "stok kapağı");
         signedBefore = media.Signed.Count;
 
         // 3) Eski imzaların İLK kullanımı iptalden sonra: R2 süre dolana dek kabul eder (bölüm sormaz).
@@ -167,7 +167,8 @@ public class PanelMediaAccessTests
 
     /// <summary>
     /// Sahte saatli kova çiftinin kendisi: süreyi imzalı adresten okur, kaydetmediği adresi ve yanlış fiili reddeder.
-    /// Süreyi yok sayan bir çift, yukarıdaki testte süre sonrasını kabul ederdi.
+    /// Süreyi yok sayan bir çift, yukarıdaki testte süre sonrasını kabul ederdi. Sınır adresin kendi süresinden
+    /// hesaplanır (bkz. <see cref="ExpectLifetime"/>).
     /// </summary>
     [Fact]
     public async Task SahteKova_SureyiImzadanOkur()
@@ -175,13 +176,15 @@ public class PanelMediaAccessTests
         using var media = new SignedMediaStore();
         var key = BroadcastMediaKeys.PostKey(Guid.NewGuid(), Guid.NewGuid());
         var put = await media.CreateUploadUrlAsync(key, Photo, PhotoSize);
-        var at = PresignedUrl.Parse(put).SignedAt;
+        var sig = PresignedUrl.Parse(put);
+        ExpectLifetime(sig, PutLifetime, "duyuru PUT");
+        var at = sig.SignedAt;
 
         media.Deliver(put, HttpMethod.Get, at).Should().Be(Delivery.Rejected, "PUT imzası okuma açmaz");
         media.Deliver(put + "0", HttpMethod.Put, at).Should().Be(Delivery.Rejected, "bozuk imza");
-        media.Deliver(put, HttpMethod.Put, at + PutLifetime + TimeSpan.FromSeconds(1)).Should().Be(Delivery.Expired);
+        media.Deliver(put, HttpMethod.Put, at + sig.Lifetime + TimeSpan.FromSeconds(1)).Should().Be(Delivery.Expired);
         media.Contains(key).Should().BeFalse("süresi dolmuş PUT nesne yazmaz");
-        media.Deliver(put, HttpMethod.Put, at + PutLifetime).Should().Be(Delivery.Ok);
+        media.Deliver(put, HttpMethod.Put, at + sig.Lifetime).Should().Be(Delivery.Ok);
         (await media.HeadAsync(key)).Should().Be(new MediaObjectInfo(PhotoSize, Photo));
 
         var wa = await ((IWhatsAppMediaStore)media).CreateDownloadUrlAsync(
@@ -362,6 +365,17 @@ public class PanelMediaAccessTests
                 .Should().Be(PanelAccessFilter.SectionForbiddenTitle, what);
         }
     }
+
+    /// <summary>
+    /// İmzalı adresin süresi istenenden en çok bir saniye kısa olabilir. Depo bitişi kendi saatiyle verir
+    /// (<c>Expires = UtcNow + süre</c>); SDK <c>X-Amz-Expires</c>'ı bu bitişten imzalarken okuduğu saati çıkarıp
+    /// yuvarlayarak yazar. İki okuma arasındaki duraklama yarım saniyeyi aşarsa (yük altında) süre bir saniye kısalır;
+    /// üretimde zararsız. Bu yüzden teslim sınırları adresin kendi süresinden hesaplanır, istenen süre yalnız bu aralıkla
+    /// denetlenir. Bir buçuk saniyeyi aşan duraklama süreyi iki saniye kısaltır ve bu denetimi düşürür.
+    /// </summary>
+    private static void ExpectLifetime(PresignedUrl sig, TimeSpan requested, string because)
+        => sig.Lifetime.Should().BeGreaterThanOrEqualTo(requested - TimeSpan.FromSeconds(1), because)
+            .And.BeLessThanOrEqualTo(requested, because);
 
     /// <summary>SigV4 sorgu imzalı adresin R2'nin baktığı alanları.</summary>
     internal sealed record PresignedUrl(string Algorithm, string Signature, DateTimeOffset SignedAt, TimeSpan Lifetime)

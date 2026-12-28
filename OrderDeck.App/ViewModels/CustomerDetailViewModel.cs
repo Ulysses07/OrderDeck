@@ -140,7 +140,9 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
     // Kayıt formu / iletişim bilgileri (form doldurulduysa dolu; chat-only müşteride boş).
     [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))][NotifyPropertyChangedFor(nameof(HeaderName))][NotifyPropertyChangedFor(nameof(Display))] private string? _fullName;
-    [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))] private string? _phone;
+    [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))][NotifyPropertyChangedFor(nameof(IsSmsRevocationAvailable))]
+    [NotifyPropertyChangedFor(nameof(IsSmsRevokeActionVisible))][NotifyCanExecuteChangedFor(nameof(RevokeSmsCommand))]
+    private string? _phone;
     [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))] private string? _email;
     [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))] private string? _address;
     [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))] private string? _tckn;
@@ -187,6 +189,149 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     [ObservableProperty] private bool _balanceLoaded;
     [ObservableProperty] private string? _balanceError;
 
+    // ─── SMS reddi (müşteri yayıncıya "SMS istemiyorum" dedi) ─────────────────
+    // Kart yalnız geri çekme yönünde çalışır: izni açan eylem yok ve olmayacak — onay yalnız kişinin kendi
+    // eylemiyle (kayıt formu, uygulamaya kayıt) verilir (spec §5.2b). Ret kuyruğa yazılır, hemen gönderilir;
+    // durum sunucudan okunur (başka bilgisayarın ya da uygulamanın yazdığı ret de görünsün).
+
+    private const string SmsRevocationConfirmText =
+        "Müşteri SMS almak istemediğini sana bildirdiyse onayla.\n\n"
+        + "Ret, markanın İYS kaydına yazılır ve numara toplu SMS listesinden hemen çıkar. "
+        + "Bu ekrandan geri alınamaz: müşteri yeniden SMS isterse kayıt formunu kendisi doldurmalı.";
+
+    /// <summary>DI verir; verilmezse (testlerin çoğu) SMS satırı görünmez.</summary>
+    private readonly Services.Sms.SmsRevocationService? _smsRevocations;
+
+    /// <summary>Durum okuması sürümü: kart başka müşteriye geçtiyse ya da eylem sürerken gelen eski cevap yeni
+    /// durumu ezmesin.</summary>
+    private int _smsRevocationVersion;
+
+    /// <summary>SMS reddi satırının durumu; okunana kadar null.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SmsRevocationText))]
+    [NotifyPropertyChangedFor(nameof(IsSmsRevokeActionVisible))]
+    [NotifyCanExecuteChangedFor(nameof(RevokeSmsCommand))]
+    private Services.Sms.SmsRevocationCardState? _smsRevocation;
+
+    /// <summary>Kartta SMS satırı gösterilir mi: telefon var ve servis kurulu.</summary>
+    public bool IsSmsRevocationAvailable => _smsRevocations is not null && !string.IsNullOrWhiteSpace(Phone);
+
+    /// <summary>"SMS istemiyor" düğmesi görünür mü: durum okundu, ne ret var ne bekleyen ret (sunucuya
+    /// ulaşılamıyorsa da görünür — kuyruk bekletir). Ret kayıtlıyken ya da numara cep değilken gizli;
+    /// açıklama satırı nedenini söyler.</summary>
+    public bool IsSmsRevokeActionVisible => IsSmsRevocationAvailable
+        && SmsRevocation?.Status is Services.Sms.SmsRevocationCardStatus.NotRevoked
+            or Services.Sms.SmsRevocationCardStatus.Unknown;
+
+    /// <summary>SMS satırının açıklaması (durum yokken boş).</summary>
+    public string? SmsRevocationText => SmsRevocation switch
+    {
+        { Status: Services.Sms.SmsRevocationCardStatus.Revoked, At: { } at } =>
+            $"SMS reddi kayıtlı ({TrFormats.DateTime(at.ToUnixTimeSeconds())}). Toplu SMS listesine alınmaz.",
+        { Status: Services.Sms.SmsRevocationCardStatus.Revoked } => "SMS reddi kayıtlı. Toplu SMS listesine alınmaz.",
+        { Status: Services.Sms.SmsRevocationCardStatus.Pending } =>
+            "Ret kaydedildi; bağlantı gelince İYS'ye bildirilecek. Toplu SMS listesine alınmaz.",
+        { Status: Services.Sms.SmsRevocationCardStatus.InvalidPhone } =>
+            "Numara cep telefonu değil; İYS'ye ret yazılamaz.",
+        { Status: Services.Sms.SmsRevocationCardStatus.Unknown } =>
+            "Ret durumu alınamadı (sunucuya ulaşılamıyor). Ret yine girilebilir; bağlantı gelince gönderilir.",
+        _ => null,
+    };
+
+    /// <summary>Durumu (yeniden) okur. Load ateşle-unut çağırır; hata Task'ta yutulmasın diye içeride yakalanır.</summary>
+    public async Task ReloadSmsRevocationAsync()
+    {
+        var version = Interlocked.Increment(ref _smsRevocationVersion);
+        var phone = Phone;
+        if (_smsRevocations is null || string.IsNullOrWhiteSpace(phone))
+        {
+            SmsRevocation = null;
+            return;
+        }
+
+        Services.Sms.SmsRevocationCardState state;
+        try { state = await _smsRevocations.GetStateAsync(phone, CancellationToken.None); }
+        catch (Exception ex)
+        {
+            _log?.LogWarning("SMS reddi durumu okunamadı ({ErrorType})", ex.GetType().Name);
+            state = new Services.Sms.SmsRevocationCardState(Services.Sms.SmsRevocationCardStatus.Unknown);
+        }
+        if (version == Volatile.Read(ref _smsRevocationVersion) && phone == Phone) SmsRevocation = state;
+    }
+
+    /// <summary>Ret girilebilir mi: düğme görünüyor ve onay sorulabiliyor (çekmece yoksa — yalnız testte —
+    /// onaysız ret yazılmaz).</summary>
+    private bool CanRevokeSms() => IsSmsRevokeActionVisible && _drawers is not null;
+
+    [RelayCommand(CanExecute = nameof(CanRevokeSms))]
+    private async Task RevokeSmsAsync()
+    {
+        var phone = Phone;
+        if (_smsRevocations is null || _drawers is null || string.IsNullOrWhiteSpace(phone)) return;
+
+        var confirmed = await ShowDrawerAsync("SMS reddi",
+            drawer => Views.Drawers.MessageDrawer.ForConfirm(drawer, SmsRevocationConfirmText, "Ret bildir"));
+        if (!confirmed || phone != Phone) return;
+
+        // Ret geri alınamaz, kart ise açıkken telefonu yeniden hesaplamaz (2 sn'lik yenileme yalnız hesapları okur).
+        // Numarayı veren hesap kişiden ayrıldıysa (başka bilgisayardaki Ayır, KVKK silmesi) o numaraya ret yazılmaz.
+        if (!IsSmsPhoneStillOnCard(phone)) return;
+
+        // Sürüm, kuyruğa yazımdan ÖNCE ilerler: araya düşen eski bir okuma "ret yok" diye eylemi yeniden açmasın.
+        Interlocked.Increment(ref _smsRevocationVersion);
+        var item = _smsRevocations.Enqueue(phone);
+        if (item is null)
+        {
+            // Numara cep değil ya da seçili lisans yok (retin sahibi marka bilinmez): kart nedeni uydurmaz, gerçek
+            // durumu yeniden okur.
+            await ReloadSmsRevocationAsync();
+            return;
+        }
+        SmsRevocation = new Services.Sms.SmsRevocationCardState(
+            Services.Sms.SmsRevocationCardStatus.Pending, DateTimeOffset.FromUnixTimeSeconds(item.RecordedAt));
+
+        try { await _smsRevocations.PushDueAsync(CancellationToken.None); }
+        catch (Exception ex)
+        {
+            // Ret kuyrukta: arka plan servisi yeniden dener.
+            _log?.LogWarning("SMS reddi hemen gönderilemedi ({ErrorType}); kuyrukta bekliyor", ex.GetType().Name);
+        }
+        await ReloadSmsRevocationAsync();
+    }
+
+    /// <summary>SMS reddinden hemen önce kişiyi yeniden okur, telefonu Load'un kuralıyla (<see cref="ContactField"/>)
+    /// yeniden hesaplar: numara aynıysa true. Numara değiştiyse, açılan hesap kartta yoksa ya da okuma düşerse false
+    /// (ret yazılmaz); okunan kart Load'daki gibi gösterilir, SMS satırı yeniden okunur. Günlüğe numara yazılmaz.</summary>
+    private bool IsSmsPhoneStillOnCard(string phone)
+    {
+        if (_customerId is not { } customerId) return false;
+
+        (PaymentPerson Person, IReadOnlyList<Customer> Members)? card = null;
+        try { card = _customers.GetPaymentPersonForCard(customerId); }
+        catch (Exception ex)
+        {
+            _log?.LogWarning("SMS reddi yazılmadı: kişi yeniden okunamadı ({ErrorType})", ex.GetType().Name);
+        }
+
+        if (card is { } read)
+        {
+            var opened = read.Members.FirstOrDefault(member => member.Id == read.Person.LeasedId);
+            if (opened is not null
+                && string.Equals(ContactField(read, m => m.Phone).Value, phone, StringComparison.Ordinal))
+                return true;
+
+            _log?.LogWarning("SMS reddi yazılmadı: {Reason}; kart yenilendi",
+                opened is null ? "açılan hesap artık kartta yok" : "kartın numarası kişide değişti");
+            ShowContactFields(read, opened);
+        }
+
+        // Load'daki gibi: SMS satırı kartın güncel numarasının durumunu yeniden okur, hesaplar yenilenir.
+        SmsRevocation = null;
+        if (IsSmsRevocationAvailable) _ = ReloadSmsRevocationAsync();
+        if (card is { } shown) ShowPerson(shown);
+        return false;
+    }
+
     public CustomerDetailViewModel(
         CustomerRepository customers,
         LabelRepository labels,
@@ -200,8 +345,10 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         ILogger<CustomerDetailViewModel>? log = null,
         CatalogReplicaRepository? catalog = null,
         SalesChangesPullService? salesPull = null,
-        ShipmentService? shipmentService = null)
+        ShipmentService? shipmentService = null,
+        Services.Sms.SmsRevocationService? smsRevocations = null)
     {
+        _smsRevocations = smsRevocations;
         _salesPull = salesPull;
         _customers = customers;
         _labels = labels;
@@ -268,13 +415,12 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         // Form / iletişim alanları kişi kapsamında (spec 2026-12-21 §6, PersonFieldRule): açılan satırda boşsa kişinin
         // canlı bir hesabından gelir, kaynağı yazılır; silinmiş üyeden hiçbir alan alınmaz. FullName = kayıt formundaki
         // gerçek Ad Soyad (ayrı kolon); kişide hiç yoksa açılan satırın platform takma adına (DisplayName) düşer.
-        _cardMembers = card.Members;
-        (FullName, FullNameSource) = ContactField(card, m => m.FullName);
-        if (FullName is null) FullName = c.DisplayName;
-        (Phone, PhoneSource) = ContactField(card, m => m.Phone);
-        (Email, EmailSource) = ContactField(card, m => m.Email);
-        (Address, AddressSource) = ContactField(card, m => m.Address);
+        ShowContactFields(card, c);
         Tckn = c.Tckn;   // KVKK hassas alan: başka hesaptan taşınmaz
+
+        // SMS reddi satırı: önceki kartın durumu görünmesin; yeni durum arka planda okunur.
+        SmsRevocation = null;
+        if (IsSmsRevocationAvailable) _ = ReloadSmsRevocationAsync();
 
         RecipientPaysMessage = null;
         ShowPerson(card);
@@ -311,6 +457,18 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
         Identities.Clear();
         foreach (var identity in identities) Identities.Add(identity);
+    }
+
+    /// <summary>Kişi kapsamındaki iletişim alanları ve kaynakları (TCKN hariç). Load ve SMS reddinden önceki doğrulama
+    /// kartı bununla doldurur: kural tek yerde kalır. <paramref name="opened"/> açılan satır (Ad Soyad yedeği).</summary>
+    private void ShowContactFields((PaymentPerson Person, IReadOnlyList<Customer> Members) card, Customer? opened)
+    {
+        _cardMembers = card.Members;
+        (FullName, FullNameSource) = ContactField(card, m => m.FullName);
+        if (FullName is null) FullName = opened?.DisplayName;
+        (Phone, PhoneSource) = ContactField(card, m => m.Phone);
+        (Email, EmailSource) = ContactField(card, m => m.Email);
+        (Address, AddressSource) = ContactField(card, m => m.Address);
     }
 
     /// <summary>İletişim alanı ve kaynağı (<see cref="PersonFieldRule"/>): başka hesaptan geldiyse "(@hesap kaydından)".</summary>

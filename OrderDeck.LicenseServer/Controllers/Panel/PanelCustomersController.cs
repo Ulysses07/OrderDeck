@@ -89,8 +89,9 @@ public sealed class PanelCustomersController : ControllerBase
         decimal TotalRevenue,
         // Y13: yalnız orders da açıksa sayılır; kapalıysa null (sahte sıfır değil).
         int? ActiveShipmentCount,
-        DateTimeOffset FirstOrderAt,
-        DateTimeOffset LastOrderAt,
+        // Hiç siparişi olmayan kayıtlı müşteride null (sahte tarih değil).
+        DateTimeOffset? FirstOrderAt,
+        DateTimeOffset? LastOrderAt,
         List<CustomerRecentOrderDto> RecentOrders,
         List<CustomerShipmentDto> ActiveShipments,
         // WpfCustomerProjection.Id — çözülmüş asıl kaydın Id'si (Guid olmayan
@@ -183,7 +184,7 @@ public sealed class PanelCustomersController : ControllerBase
     /// düzeltmenin adayı olmaz).</summary>
     private sealed record MemberNames(
         Guid Id, string Platform, string Username, string? DisplayName, string? FullName, bool Purged,
-        DateTimeOffset UpdatedAt, bool CreatedByShopper);
+        bool CreatedByShopper);
 
     [HttpGet]
     [PanelAccess(PanelSection.Customers)]
@@ -611,6 +612,8 @@ public sealed class PanelCustomersController : ControllerBase
             // Siparişsiz kayıtlı shopper — Orders'ta yok ama projeksiyonu olabilir
             // (shopper app register). Projeksiyondan zero-order özet kur ki listede
             // görünen müşteriye tıklayınca 404 olmasın. Kişinin temsil satırıyla.
+            // Sipariş tarihi yok: ikisi de null (projeksiyonun UpdatedAt'i kaydın
+            // yazıldığı an, sipariş değil).
             if (representative is null) return NotFound();
 
             return Ok(new CustomerSummaryDto(
@@ -621,8 +624,8 @@ public sealed class PanelCustomersController : ControllerBase
                 OrderCount: 0,
                 TotalRevenue: 0m,
                 ActiveShipmentCount: showOrders ? 0 : null,
-                FirstOrderAt: representative.UpdatedAt,
-                LastOrderAt: representative.UpdatedAt,
+                FirstOrderAt: null,
+                LastOrderAt: null,
                 RecentOrders: new List<CustomerRecentOrderDto>(),
                 ActiveShipments: new List<CustomerShipmentDto>(),
                 WpfCustomerProjectionId: representative.Id,
@@ -822,7 +825,7 @@ public sealed class PanelCustomersController : ControllerBase
             rows.AddRange(await _db.WpfCustomerProjections.AsNoTracking()
                 .Where(p => p.LicenseId == licenseId && chunk.Contains(p.Id))
                 .Select(p => new MemberNames(p.Id, p.Platform, p.Username, p.DisplayName, p.FullName,
-                    p.PurgedAt != null, p.UpdatedAt, p.CreatedByShopper))
+                    p.PurgedAt != null, p.CreatedByShopper))
                 .ToListAsync(ct));
         var position = person.Members.Select((m, i) => (m.Id, i)).ToDictionary(x => x.Id, x => x.i);
         return rows.OrderBy(r => position[r.Id]).ToList();

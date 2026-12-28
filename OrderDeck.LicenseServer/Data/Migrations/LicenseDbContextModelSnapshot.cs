@@ -1930,6 +1930,11 @@ namespace OrderDeck.LicenseServer.Data.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("LicenseId", "SourceId")
+                        .IsUnique()
+                        .HasDatabaseName("IX_IysConsentEvents_DesktopSmsRevocation")
+                        .HasFilter("[SourceTable] = N'DesktopSmsRevocation'");
+
                     b.HasIndex("Recipient", "OccurredAt");
 
                     b.HasIndex("LicenseId", "Recipient", "OccurredAt");
@@ -4106,6 +4111,10 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.Property<int>("SegmentsPerMessage")
                         .HasColumnType("int");
 
+                    b.Property<string>("SenderHeader")
+                        .HasMaxLength(11)
+                        .HasColumnType("nvarchar(11)");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -4139,6 +4148,14 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasMaxLength(500)
                         .HasColumnType("nvarchar(500)");
 
+                    b.Property<string>("OptOutCode")
+                        .HasMaxLength(8)
+                        .HasColumnType("nvarchar(8)")
+                        .UseCollation("Latin1_General_100_BIN2");
+
+                    b.Property<DateTimeOffset?>("OptedOutAt")
+                        .HasColumnType("datetimeoffset");
+
                     b.Property<string>("Phone")
                         .IsRequired()
                         .HasMaxLength(20)
@@ -4162,6 +4179,10 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("CampaignId");
+
+                    b.HasIndex("OptOutCode")
+                        .IsUnique()
+                        .HasFilter("[OptOutCode] IS NOT NULL");
 
                     b.ToTable("SmsCampaignRecipients");
                 });
