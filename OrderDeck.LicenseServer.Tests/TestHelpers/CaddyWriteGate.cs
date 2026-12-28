@@ -102,6 +102,8 @@ public sealed class CaddyWriteGate : IAsyncDisposable
         var text = caddyfile.Replace("\r\n", "\n");
         var config = new StringBuilder("{\n\tauto_https off\n}\n\n");
         var snippets = Regex.Matches(text, @"^\([\w-]+\) \{\n.*?^\}\n", RegexOptions.Multiline | RegexOptions.Singleline);
+        // DİKKAT (Y33): geçici snippet Caddyfile'dan silinirken bu şart gevşetilmeli; sınıf SİLİNMEZ, çünkü kalıcı
+        // EmailLinkRoutingTests de izlenen Caddyfile'ı bu ön yüzle çalıştırıyor.
         if (!snippets.Any(m => m.Value.StartsWith($"({Snippet}) {{", StringComparison.Ordinal)))
             throw new InvalidOperationException($"Caddyfile'da ({Snippet}) snippet'i yok.");
         foreach (Match snippet in snippets) config.Append(snippet.Value).Append('\n');
@@ -168,6 +170,9 @@ public sealed class CaddyWriteGate : IAsyncDisposable
         var result = await _caddy.ExecAsync(["sh", "-c", command]);
         if (result.ExitCode != 0) throw new InvalidOperationException($"İşaret komutu başarısız: {result.Stderr}");
     }
+
+    /// <summary>Konteynerdeki bir dosya (ör. <c>/var/log/caddy/web-access.log</c>); yoksa Testcontainers hata atar.</summary>
+    public async Task<string> ReadFileAsync(string path) => Encoding.UTF8.GetString(await _caddy.ReadFileAsync(path));
 
     /// <summary>Caddy üzerinden giden, <c>Host</c> başlığı lisans sunucusu olan istemci.</summary>
     public HttpClient CreateClient(string host = LicenseHost)

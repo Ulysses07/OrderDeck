@@ -14,23 +14,33 @@ using OrderDeck.LicenseServer.Services.Privacy;
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
 /// <summary>
-/// Banka havalesi soruları: liste, sayaç, "Başka müşteri" seçicisi, seçilen kişinin istekleri, karar uçları ("Hayır", "Müşteri
-/// ödemesi değil", "Geri aç", "Evet") ve geri alma (banka havalesi spec'i 2026-10-10 §3, §6, §2.7, §4.2, §4.4, §11.2, §11.3, §12; S3a
-/// planı Görev 15-17, Karar 5, 6, 16-19; S3b planı Görev 7, 12, 13, 15, Karar 4-7, 13-16, 18, 19, 23). Panel ve WPF aynı uçları
-/// Bearer-Customer jetonuyla çağırır. Okumayı <see cref="BankTransferReader"/>, müşteri aramasını <see cref="BankCustomerSearch"/>,
-/// kararları ve geri almayı <see cref="BankPaymentDecisionService"/> yapar.
+/// Banka havalesi soruları: liste, havale araması, sayaç, "Başka müşteri" seçicisi, seçilen kişinin istekleri, karar uçları
+/// ("Hayır", "Müşteri ödemesi değil", "Geri aç", "Evet") ve geri alma (banka havalesi spec'i 2026-10-10 §3, §6, §2.7, §4.2, §4.4,
+/// §11.2, §11.3, §12; S3a planı Görev 15-17, Karar 5, 6, 16-19; S3b planı Görev 7, 12, 13, 15, Karar 4-7, 13-16, 18, 19, 23). Panel ve
+/// WPF aynı uçları Bearer-Customer jetonuyla çağırır (havale aramasını yalnız panel çağırır). Okumayı ve havale aramasını
+/// <see cref="BankTransferReader"/>, müşteri aramasını <see cref="BankCustomerSearch"/>, kararları ve geri almayı
+/// <see cref="BankPaymentDecisionService"/> yapar.
 /// <list type="bullet">
-///   <item><c>GET ?state=awaiting|unmatched|approved|dismissed&amp;cursor=&amp;take=50</c> — <c>awaiting</c> ve <c>unmatched</c>
-///   en eskiden (<c>OccurredAt</c>), <c>dismissed</c> en yeniden, <c>approved</c> onay anı en yeniden (banka ödemesinde
-///   <c>ApprovedAt</c>, <c>ClosedByReceipt</c>'te <c>DecidedAt</c>; S3b Karar 18); eşitlikte hareket Id'si, <c>TickCursor</c> imleci
-///   (Karar 19; S3a'nın biçimi). <c>take</c> 1-50'ye kırpılır: §6 yalnız varsayılan 50'yi verir, sayfanın her
-///   satırı önerinin istekleri, izleri ve adayları için ayrı okumalar ister; daha büyük sayfa yalnız yanıtı uzatırdı. Geçersiz ya da
-///   eksik <c>state</c> 400 <c>invalid-state</c>.</item>
+///   <item><c>GET ?state=awaiting|unmatched|approved|dismissed&amp;cursor=&amp;take=50</c> — dört liste de en yeniden:
+///   <c>awaiting</c>, <c>unmatched</c> ve <c>dismissed</c> <c>OccurredAt</c>'e göre (sahibin kararı 25.12), <c>approved</c> onay
+///   anına göre (banka ödemesinde <c>ApprovedAt</c>, <c>ClosedByReceipt</c>'te <c>DecidedAt</c>; S3b Karar 18); eşitlikte hareket
+///   Id'si azalan, <c>TickCursor</c> imleci (Karar 19; S3a'nın biçimi). <c>take</c> 1-50'ye kırpılır: §6 yalnız varsayılan 50'yi
+///   verir, sayfanın her satırı önerinin istekleri, izleri ve adayları için ayrı okumalar ister; daha büyük sayfa yalnız yanıtı
+///   uzatırdı. Geçersiz ya da eksik <c>state</c> 400 <c>invalid-state</c>.</item>
 ///   <item><c>GET count</c> — sayaç (§6): her hâlde döner, okuma denetimi yazmaz.</item>
 ///   <item><c>POST customers {q}</c> — "Başka müşteri" seçicisi (§6): banka lisansının asıl, silinmemiş kayıtlarında kullanıcı
 ///   adı, ad soyad ve görünen ad araması, yöneticinin elle eşle kutusuyla aynı gövde; en çok <see cref="CustomerSearchMaxResults"/>
 ///   sonuç, normalleşmiş sorgu 2 karakterden kısaysa boş. POST'tur: ad parçası URL'ye ve erişim günlüğüne girmez; sorgu da sonuç da
 ///   günlüğe yazılmaz. Id projeksiyon Id'sinin hex'idir (<see cref="BankCustomerRef"/> ile aynı biçim).</item>
+///   <item><c>POST search {q, cursor?, take?}</c> — havale araması (sahibin isteği 25.12): bütün listelerde, listede görünen
+///   (maskeli, silinmemiş) açıklamada ve havaleye bağlı müşterinin kullanıcı adında, ad soyadında ve görünen adında; gönderen adı
+///   saklanmadığı için onda aranmaz. Sonuçlar en yeniden, her biri hâliyle ve o listenin öğesinin aynısıyla; imleçli, <c>take</c>
+///   listedeki gibi (varsayılan 50, 1-50'ye kırpılır); en yeni <see cref="BankTransferReader.SearchWindow"/> havalenin dışı
+///   aranmaz (<c>olderNotSearched</c>). Sorgunun ilk <see cref="BankTransferReader.SearchQueryMaxLength"/> karakteri ve ilk
+///   <see cref="BankTransferReader.SearchQueryMaxTokens"/> parçası okunur, fazlası kırpılır (400 yok: seçici de kısa sorguda boş
+///   döner). Kapsam listeninkidir (Ödemeler yetkisi, banka lisansı, rol penceresi; hâl kapısı yok:
+///   sorular kapalıyken yalnız Onaylananlar, ödeme alanlarıyla). POST'tur: sorgu URL'ye ve erişim günlüğüne girmez; sorgu da
+///   sonuç da günlüğe yazılmaz. Kurallar <see cref="BankTransferReader"/>'dadır.</item>
 ///   <item><c>GET {id}/requests?wpfCustomerId=</c> — seçilen kişinin istekleri ve bu havaleye göre varsayılan seçim, listedekiyle
 ///   aynı alanlar; dekont adayları seçilen kişinin ya da müşterisi bilinmeyenler ve ilk değerlendirmenin dekontu (§4.4). <c>{id}</c>
 ///   = <c>BankTransactionId</c>, hareket banka lisansında olmalı; <c>wpfCustomerId</c> kiracının banka lisansındaki kaydı
@@ -115,8 +125,9 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// lisansı dışlardı, Onaylananlar her hâlde açık). Tanım dekont onayının banka lisansıyla tektir
 /// (<see cref="BankTransferReader.BankLicenses"/>). Böyle lisans yoksa sayaç <c>false</c>/0/boş, listeler ve seçici boş,
 /// <c>requests</c> 404.</para>
-/// <para><b>Okuma denetimi (Karar 18; §6, §12).</b> Liste en az bir satır döndürünce sayfa başına bir <c>ListViewed</c> olayı
-/// yazılır (aktör, personel Id'si, yüzey, durum, listelenen hareket Id'leri; <see cref="BankActor.From"/>); boş sayfa, sayaç,
+/// <para><b>Okuma denetimi (Karar 18; §6, §12).</b> Liste ve arama en az bir satır döndürünce sayfa başına bir <c>ListViewed</c> olayı
+/// yazılır (aktör, personel Id'si, yüzey, durum ya da aramada <c>search</c>, listelenen hareket Id'leri; sorgu yazılmaz;
+/// <see cref="BankActor.From"/>); boş sayfa, sayaç,
 /// seçici ve <c>requests</c> yazmaz (hareket metni ve IBAN döndürmezler). Kod ve metinler, maskeleme ve alan kuralları
 /// <see cref="BankTransferReader"/>'dadır.</para>
 /// <para>Uçlar <c>payments</c> ister (§6, Y08): bölümü olmayan eleman 403 <c>section-forbidden</c> alır (<see cref="PanelAccessFilter"/>). Hash, RawJson,
@@ -193,6 +204,17 @@ public sealed class PanelBankTransfersController(
     {
         var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
         return Ok(await reader.CountAsync(license, staff: User.IsOperator(), DateTimeOffset.UtcNow, ct));
+    }
+
+    /// <summary>Havale araması (sınıf özeti): banka lisansı yoksa 200 ve boş; hâl kapısı yok, kapsam listeninki.</summary>
+    [HttpPost("search")]
+    [PanelAccess(PanelSection.Payments)]
+    public async Task<IActionResult> Search([FromBody] BankTransferSearchRequest request, CancellationToken ct)
+    {
+        var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
+        if (license is not { } licenseId) return Ok(BankTransferSearchResult.Empty);
+        return Ok(await reader.SearchAsync(licenseId, request.Q, request.Cursor, Math.Clamp(request.Take ?? MaxTake, 1, MaxTake),
+            BankActor.From(User, Request.Headers.UserAgent.ToString()), ct));
     }
 
     /// <summary>"Başka müşteri" seçicisi (sınıf özeti): banka lisansı yoksa boş, <c>enabled</c> değilse 409.</summary>
