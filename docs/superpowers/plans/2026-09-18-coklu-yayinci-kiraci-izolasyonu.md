@@ -3317,10 +3317,11 @@ EOF
 > **Yayın penceresi:** 20:00–01:00 (TR) arası merge YOK — master'a merge
 > otomatik prod deploy'u tetikliyor ve o saatler canlı yayın saatleri.
 
-Merge sonrası VPS `.env` dosyasında artık bağlanacak yeri olmayan satırı temizle:
+Merge sonrası VPS `.env` dosyasında artık bağlanacak yeri olmayan satırı temizle
+(`<VPS_ADRESI>`: gerçek adres depo sahibinin yerel notlarında, depoya yazılmaz):
 
 ```bash
-ssh root@72.62.53.86 "grep -n 'Netgsm__BrandCode' /srv/orderdeck/.env"
+ssh root@<VPS_ADRESI> "grep -n 'Netgsm__BrandCode' /srv/orderdeck/.env"
 ```
 
 Satır varsa **elle sil** ve konteyneri yeniden başlat. Zararsızdır — özellik
@@ -3331,7 +3332,7 @@ tablosunda, `.env`'de değil.
 Sonra prod'da doğrula:
 
 ```bash
-ssh root@72.62.53.86 "docker logs orderdeck-license --tail 100 | grep -i 'iys\|netgsm'"
+ssh root@<VPS_ADRESI> "docker logs orderdeck-license --tail 100 | grep -i 'iys\|netgsm'"
 ```
 
 Beklenen: `doğrulanmış Netgsm hesabı yok, boru hattı kapalı` benzeri satırlar;
@@ -3356,7 +3357,7 @@ ait olduğu bilgisi hiç kaydedilmemişti.
 klasörünün gecelik yedek zincirinde olduğunu doğrula:
 
 ```bash
-ssh root@72.62.53.86 "ls -la /srv/orderdeck/keys && crontab -l | grep -i keys"
+ssh root@<VPS_ADRESI> "ls -la /srv/orderdeck/keys && crontab -l | grep -i keys"
 ```
 
 Beklenen: `keys` klasörü dolu ve gecelik `keys` yedeği cron'da mevcut.

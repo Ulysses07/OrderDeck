@@ -273,6 +273,25 @@
                                  Style="{StaticResource ReadField}"
                                  Visibility="{Binding Phone, Converter={StaticResource NullToCollapsedConverter}}"/>
 
+                        <!-- SMS reddi: müşteri SMS istemediğini söylediyse yayıncı markanın İYS kaydına ret
+                             bildirir. Yalnız geri çekme yönü — izni açan düğme yok: onay yalnız kişinin kendi
+                             eylemiyle (kayıt formu, uygulamaya kayıt) verilir (spec §5.2b). -->
+                        <StackPanel Visibility="{Binding IsSmsRevocationAvailable, Converter={StaticResource BoolToVisibleConverter}}">
+                            <TextBlock Text="SMS İZNİ" Style="{StaticResource FieldLabel}"/>
+                            <TextBlock Text="{Binding SmsRevocationText}"
+                                       Style="{StaticResource OD.Text.Hint}"
+                                       TextWrapping="Wrap"
+                                       AutomationProperties.LiveSetting="Polite"
+                                       Visibility="{Binding SmsRevocationText, Converter={StaticResource NullToCollapsedConverter}}"/>
+                            <Button Content="SMS istemiyor — ret bildir"
+                                    Command="{Binding RevokeSmsCommand}"
+                                    Style="{StaticResource OD.Button.Secondary}"
+                                    HorizontalAlignment="Left"
+                                    Margin="{StaticResource OD.Pad.Top3}"
+                                    ToolTip="Müşteri SMS almak istemediğini söylediyse markanın İYS kaydına ret yazar; numara toplu SMS listesinden çıkar."
+                                    Visibility="{Binding IsSmsRevokeActionVisible, Converter={StaticResource BoolToVisibleConverter}}"/>
+                        </StackPanel>
+
                         <TextBlock Text="E-POSTA" Style="{StaticResource FieldLabel}"
                                    Visibility="{Binding Email, Converter={StaticResource NullToCollapsedConverter}}"/>
                         <TextBox Text="{Binding Email, Mode=OneWay}"

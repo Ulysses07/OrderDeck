@@ -28,12 +28,13 @@ client config — secret değil, repo'ya commit edilebilir.
 3. Bu JSON **secret** — repo'ya KOYMA. VPS'e güvenli aktar:
 
 ```bash
-# Lokal → VPS
+# Lokal → VPS (<VPS_ADRESI>: gerçek adres depo sahibinin yerel notlarında,
+# depoya yazılmaz)
 scp -i ~/.ssh/orderdeck.pem firebase-service-account.json \
-    deploy@72.62.53.86:/tmp/
+    deploy@<VPS_ADRESI>:/tmp/
 
 # VPS içinde
-ssh -i ~/.ssh/orderdeck.pem deploy@72.62.53.86
+ssh -i ~/.ssh/orderdeck.pem deploy@<VPS_ADRESI>
 sudo mkdir -p /etc/orderdeck
 sudo mv /tmp/firebase-service-account.json /etc/orderdeck/
 sudo chmod 600 /etc/orderdeck/firebase-service-account.json
