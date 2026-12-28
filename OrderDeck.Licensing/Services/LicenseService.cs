@@ -5,6 +5,7 @@ using OrderDeck.Licensing.Storage;
 using OrderDeck.Licensing.Trial;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Polly;
 
 namespace OrderDeck.Licensing.Services;
 
@@ -45,6 +46,9 @@ public sealed class LicenseService : ITrialModeProbe
     }
 
     public LicenseStatus CurrentStatus { get; private set; } = LicenseStatus.Initializing;
+
+    /// <summary>Sunucuya ulaşılamazken son başarılı doğrulamadan sonra yazmanın açık kaldığı gün sayısı.</summary>
+    public int OfflineGraceDays => _opt.OfflineGraceDays;
 
     // ── Heartbeat health (set by HeartbeatHostedService) ──────────────
     // Surfaces "license server unreachable" to the WPF UI so the operator
@@ -169,9 +173,11 @@ public sealed class LicenseService : ITrialModeProbe
     /// <summary>
     /// Cold-start refresh used by <see cref="InitializeAsync"/> when the cached
     /// access token has expired. Returns the refreshed record on success.
-    /// On failure returns (null, keepAuth): <c>keepAuth=true</c> means transient
-    /// (offline) — keep auth on disk and retry next launch; <c>keepAuth=false</c>
-    /// means the refresh is impossible/rejected — caller should clear + re-login.
+    /// On failure returns (null, keepAuth): <c>keepAuth=true</c> means the server
+    /// gave no verdict (<see cref="IsServerUnavailable"/>) — the session is kept and
+    /// the caller decides from the cached license, like the running app does on a
+    /// network failure; <c>keepAuth=false</c> means the refresh is impossible/rejected
+    /// — caller should clear + re-login.
     /// </summary>
     private async Task<(AuthRecord? refreshed, bool keepAuth)> TryColdRefreshAsync(
         AuthRecord auth, CancellationToken ct)
@@ -199,13 +205,23 @@ public sealed class LicenseService : ITrialModeProbe
             _log.LogInformation("Refresh token rejected at startup.");
             return (null, false);
         }
-        catch (LicenseApiNetworkException ex)
+        catch (Exception ex) when (IsServerUnavailable(ex))
         {
-            // Offline at launch — don't discard auth; retry on the next launch.
-            _log.LogWarning(ex, "Cold-start refresh failed (network); auth kept.");
+            // Sunucuya ulaşılamadı ya da karar vermedi: oturum silinmez.
+            _log.LogWarning(ex, "Cold-start refresh failed ({ErrorType}); auth kept.", ex.GetType().Name);
             return (null, true);
         }
     }
+
+    /// <summary>
+    /// Sunucunun oturum ya da lisans hakkında karar vermediği hatalar: bağlantı ve zaman aşımı, 5xx (ör. Caddy
+    /// ayakta, lisans kapsayıcısı kapalı: 502) ve dayanıklılık katmanının reddi. 401/403, iptal ve süre dolumu
+    /// sunucunun kararıdır; buraya girmez.
+    /// </summary>
+    private static bool IsServerUnavailable(Exception ex) =>
+        ex is LicenseApiNetworkException
+            or LicenseApiUnknownException { StatusCode: >= 500 }
+            or ExecutionRejectedException;
 
     private sealed record LicenseSelection(LicenseRecord? Record, long Generation);
     private volatile LicenseSelection _licenseSelection = new(null, 0);
@@ -239,7 +255,8 @@ public sealed class LicenseService : ITrialModeProbe
 
     /// <summary>
     /// Called once at app startup. Loads cached auth, attempts online validate, falls back to offline grace.
-    /// If no auth is present, falls through to trial path.
+    /// If no auth is present, falls through to trial path. A stored session never goes down the trial
+    /// path because the server is unreachable: only a server verdict (rejected refresh) clears it.
     /// </summary>
     public async Task InitializeAsync(CancellationToken ct = default)
     {
@@ -261,32 +278,29 @@ public sealed class LicenseService : ITrialModeProbe
             // instead of every launch. (TokenRefresher only covers 401s while
             // the app is already running.)
             var (refreshed, keepAuth) = await TryColdRefreshAsync(auth, ct);
-            if (refreshed is null)
+            if (refreshed is not null)
             {
-                if (keepAuth)
-                {
-                    if (_auth.Generation != generation)
-                        return;
-                    // Transient (offline) — keep auth on disk so the next launch
-                    // can retry; just fall through to trial/offline this session.
-                    _log.LogWarning("Cold-start token refresh unavailable (offline); keeping auth for retry.");
-                }
-                else
-                {
-                    if (!TryPublishRefresh(generation, stored, null))
-                        return;
-                    _log.LogInformation("Saved auth token expired and not refreshable; clearing.");
-                }
+                auth = refreshed;
+            }
+            else if (!keepAuth)
+            {
+                if (!TryPublishRefresh(generation, stored, null))
+                    return;
+                _log.LogInformation("Saved auth token expired and not refreshable; clearing.");
                 await InitializeTrialPathAsync();
                 return;
             }
-            auth = refreshed;
+            // keepAuth: sunucu oturum hakkında karar vermedi. Oturum korunur, deneme yoluna girilmez;
+            // aşağıdaki doğrulama da sunucuya ulaşamazsa çalışan uygulamanın kuralı uygulanır.
         }
 
+        // Süresi geçmiş erişim belirteci de yayınlanır: çalışan uygulamada olduğu gibi sunucuya yeniden
+        // ulaşılınca ilk 401'de TokenRefresher yeniler. Yayınlanmasa sonraki heartbeat oturumu yok sayardı.
         if (!TryPublishRefresh(generation, stored, auth, persist: auth != stored))
             return;
         if (auth != stored)
             _log.LogInformation("Cold-start refresh succeeded; session restored without re-login.");
+        var sessionGeneration = _auth.Generation;
 
         var license = _licenseStore.Load();
         CurrentLicense = license;
@@ -321,7 +335,18 @@ public sealed class LicenseService : ITrialModeProbe
             return;
         }
 
-        await RefreshAsync(ct);
+        var selection = _licenseSelection;
+        try
+        {
+            await RefreshAsync(ct);
+        }
+        catch (Exception ex) when (IsServerUnavailable(ex))
+        {
+            // Ağ hatasını RefreshAsync kendisi karşılar. 5xx ve dayanıklılık reddinde çalışan uygulama mevcut
+            // durumu korur; açılışta korunacak durum yok (Initializing yazmayı kapatır), aynı önbellek kuralı uygulanır.
+            _log.LogWarning(ex, "License validation unavailable at startup; status from cached license.");
+            ApplyOfflineStatus(license, sessionGeneration, selection);
+        }
     }
 
     /// <summary>
@@ -433,24 +458,34 @@ public sealed class LicenseService : ITrialModeProbe
         }
         catch (LicenseApiNetworkException)
         {
-            // İptal ve süre dolumu da son başarılı doğrulamanın tarihini taşır.
-            var status = MapServerStatus(license.LastKnownStatus);
-            if (status == LicenseStatus.Active)
-            {
-                var elapsed = DateTimeOffset.UtcNow - license.LastSuccessfulOnlineAt;
-                status = elapsed <= TimeSpan.FromDays(_opt.OfflineGraceDays)
-                    ? LicenseStatus.OfflineGrace : LicenseStatus.OfflineExpired;
-            }
-
-            lock (_authLock)
-            {
-                // Aynı lisans için bile daha yeni bir karar geldiyse eski hata onu değiştiremez.
-                if (_auth.Generation != generation || !ReferenceEquals(_licenseSelection, selection)
-                    || CurrentStatus == status) return;
-                CurrentStatus = status;
-            }
-            StatusChanged?.Invoke(this, status);
+            ApplyOfflineStatus(license, generation, selection);
         }
+    }
+
+    /// <summary>
+    /// Sunucu karar vermediğinde önbellekteki lisansın son sunucu durumu geçerlidir; "active" ise son başarılı
+    /// doğrulamadan bu yana <see cref="LicensingOptions.OfflineGraceDays"/> gün <see cref="LicenseStatus.OfflineGrace"/>,
+    /// sonra <see cref="LicenseStatus.OfflineExpired"/>. Çalışan uygulama da açılış da bu kuralı kullanır.
+    /// </summary>
+    private void ApplyOfflineStatus(LicenseRecord license, long generation, LicenseSelection selection)
+    {
+        // İptal ve süre dolumu da son başarılı doğrulamanın tarihini taşır.
+        var status = MapServerStatus(license.LastKnownStatus);
+        if (status == LicenseStatus.Active)
+        {
+            var elapsed = DateTimeOffset.UtcNow - license.LastSuccessfulOnlineAt;
+            status = elapsed <= TimeSpan.FromDays(_opt.OfflineGraceDays)
+                ? LicenseStatus.OfflineGrace : LicenseStatus.OfflineExpired;
+        }
+
+        lock (_authLock)
+        {
+            // Aynı lisans için bile daha yeni bir karar geldiyse eski hata onu değiştiremez.
+            if (_auth.Generation != generation || !ReferenceEquals(_licenseSelection, selection)
+                || CurrentStatus == status) return;
+            CurrentStatus = status;
+        }
+        StatusChanged?.Invoke(this, status);
     }
 
     private void ClearRejectedValidation(long generation, string rejectedToken)
