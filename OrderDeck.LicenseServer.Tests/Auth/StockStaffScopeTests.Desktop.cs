@@ -175,6 +175,8 @@ public partial class StockStaffScopeTests
             new("GET", "sms-campaigns/{campaignId:guid}", HttpStatusCode.NotFound),
             new("POST", "sms-campaigns", HttpStatusCode.BadRequest),
             new("POST", "sms-campaigns/preview", HttpStatusCode.BadRequest),
+            new("POST", "sms-revocations", HttpStatusCode.BadRequest),
+            new("POST", "sms-revocations/status", HttpStatusCode.BadRequest),
             new("GET", "stock/balances/since", HttpStatusCode.OK),
             new("GET", "whatsapp/approved-templates", HttpStatusCode.ServiceUnavailable),
             new("POST", "whatsapp/send", HttpStatusCode.BadRequest),

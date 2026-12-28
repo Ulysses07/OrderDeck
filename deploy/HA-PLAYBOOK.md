@@ -7,7 +7,8 @@
 
 ## What "single VPS" actually risks
 
-Today's prod (`72.62.53.86`) runs three containers (SQL Server Express, the
+Today's prod (`<VPS_ADRESI>`; the real address is in the owner's local notes,
+not in the repo) runs three containers (SQL Server Express, the
 ASP.NET Core license server, Caddy) on one box. A single host failure takes
 down:
 

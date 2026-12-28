@@ -17,9 +17,10 @@ namespace OrderDeck.LicenseServer.Tests.TestHelpers;
 /// </summary>
 public static class PanelOperatorHelper
 {
-    public static async Task<HttpClient> StaffClientAsync(ApiFactory factory, HttpClient ownerClient)
+    /// <param name="email">Elemanın e-postası; verilmezse üretilir. Davet küçük harfe çevirir, jetona o yazılır.</param>
+    public static async Task<HttpClient> StaffClientAsync(ApiFactory factory, HttpClient ownerClient, string? email = null)
     {
-        var email = $"staff-{Guid.NewGuid():N}@example.com";
+        email ??= $"staff-{Guid.NewGuid():N}@example.com";
         var password = $"Pw-{Guid.NewGuid():N}";
 
         var create = await ownerClient.PostAsJsonAsync(

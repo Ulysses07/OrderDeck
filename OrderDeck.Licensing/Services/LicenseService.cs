@@ -348,7 +348,7 @@ public sealed class LicenseService : ITrialModeProbe
 
             _log.LogInformation(
                 "Auto-binding server-side license {Key} (sku={Sku}, expires={Expires})",
-                candidate.LicenseKey, candidate.SkuCode, candidate.ExpiresAt);
+                MaskKey(candidate.LicenseKey), candidate.SkuCode, candidate.ExpiresAt);
 
             await ActivateAsync(candidate.LicenseKey, machineName: Environment.MachineName, ct);
             return CurrentStatus == LicenseStatus.Active;
@@ -367,6 +367,10 @@ public sealed class LicenseService : ITrialModeProbe
             return false;
         }
     }
+
+    // Günlük dosyası destek için paylaşılıyor: anahtarın yalnız son 4 karakteri yazılır,
+    // hangi lisansın bağlandığını ayırt etmeye yeter. Kısa değerde de fırlatmaz.
+    private static string MaskKey(string key) => "…" + key[^Math.Min(4, key.Length)..];
 
     private Task InitializeTrialPathAsync()
     {
