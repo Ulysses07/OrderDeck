@@ -59,6 +59,22 @@ public sealed record CatalogBroadcastCode(
     long CreatedAt,
     int SortOrder);
 
+/// <summary>
+/// Ürün etiketinin numarası (tasarım 2026-12-28-urun-barkodu §5.8). Satır bir
+/// hedefi gösterir: ürün + satıcı ekseni değeri. Sunucu yalnız canlı hedefleri
+/// gönderir; her senkron turu tabloyu silip yeniden yazar.
+/// </summary>
+/// <param name="SellerAxisValue">
+/// Satıcı ekseni değerinin sunucudaki <b>ham yazımı</b> ("Kırmızı"); yerelde
+/// normalize edilmez. Ürünün satıcı ekseni yoksa null — numara o zaman ürünün
+/// tamamını gösterir. Null ile boş metin aynı hedeftir.
+/// </param>
+/// <param name="Barcode">Opak numara; yalnız kırpılarak, birebir aranır.</param>
+public sealed record CatalogProductBarcode(
+    string ProductId,
+    string? SellerAxisValue,
+    string Barcode);
+
 /// <param name="Path">Id tabanlı yol; sıralaması ağacı ata-önce dizer.</param>
 public sealed record CatalogCategory(
     string Id,

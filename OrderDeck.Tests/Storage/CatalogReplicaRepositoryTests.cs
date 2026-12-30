@@ -358,4 +358,58 @@ public class CatalogReplicaRepositoryTests
         repo.SearchForSale("k").Should().BeEmpty("iki karakterden kısa iğne aramaz");
         repo.SearchForSale("yok yok").Should().BeEmpty();
     }
+
+    // ── ürün barkodu (tasarım 2026-12-28-urun-barkodu §5.8) ─────────────
+
+    private static string Numara(int n) => n.ToString("D10");
+    private static CatalogProductBarcode Pb(string productId, string? seller, int n) => new(productId, seller, Numara(n));
+
+    [Fact]
+    public void UrunBarkodu_kirpilarak_birebir_bulunur_tekrarda_hep_ayni_satir()
+    {
+        var repo = Make(out _);
+        repo.Replace([Product("p1", "SK00001", "Örnek Elbise"), Product("p2", "SK00002", "Örnek Etek")], [], [], [],
+            [Pb("p2", null, 7301), Pb("p1", "Mavi", 7302), Pb("p1", "Kırmızı", 7303), Pb("p2", null, 7304), Pb("p1", null, 7304)]);
+
+        repo.FindProductBarcode($"  {Numara(7301)} ").Should().Be(Pb("p2", null, 7301));
+        repo.FindProductBarcode(Numara(7301)[1..]).Should().BeNull("parça eşleşmez");
+        repo.FindProductBarcode("   ").Should().BeNull();
+        repo.FindProductBarcode(Numara(7304))!.ProductId.Should().Be("p1", "çift satırda her seferinde aynı satır");
+        repo.GetProductBarcodes("p1").Select(b => b.Barcode).Should().Equal(Numara(7304), Numara(7303), Numara(7302));
+    }
+
+    [Fact]
+    public void UrunBarkodlari_ayni_islemde_silinip_yeniden_yazilir()
+    {
+        var repo = Make(out _);
+        var urun = Product("p1", "SK00001", "Örnek Elbise");
+        repo.Replace([urun], [], [], [], [Pb("p1", null, 7305)]);
+
+        repo.TryReplace([urun], [], [], [], () => false, [Pb("p1", null, 7306)]).Should().BeFalse();
+        repo.FindProductBarcode(Numara(7305)).Should().NotBeNull("geri alınan tur eski satırı silmez");
+        repo.FindProductBarcode(Numara(7306)).Should().BeNull();
+
+        repo.Replace([urun], [], [], []);
+        repo.FindProductBarcode(Numara(7305)).Should().BeNull("parametresiz tur tabloyu boşaltır: hayalet numara kalmaz");
+    }
+
+    [Fact]
+    public void UrunBarkodu_satiri_gidip_gelince_satis_nesli_ilerler()
+    {
+        var repo = Make(out _);
+        var urun = Product("p1", "SK00001", "Örnek Elbise");
+        IReadOnlyList<CatalogProductBarcode> satir = [Pb("p1", null, 7307)];
+        repo.Replace([urun], [], [], [], satir);
+        var resolver = new BroadcastCodeResolver(repo);
+        var once = resolver.Capture(Numara(7307));
+
+        repo.Replace([urun], [], [], [], satir);
+        once.Matches(resolver.Capture(Numara(7307)), [], allOptions: false)
+            .Should().BeTrue("aynı satır yeniden yazılınca nesil ilerlemez");
+
+        repo.Replace([urun], [], [], []);
+        repo.Replace([urun], [], [], [], satir);
+        once.Matches(resolver.Capture(Numara(7307)), [], allOptions: false)
+            .Should().BeFalse("ürün barkodu satırı değişti: eski onay geçmez");
+    }
 }

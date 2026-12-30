@@ -35,6 +35,8 @@ public sealed class CatalogReplicaRepository
 
     // Çözümleyici satıcı eksenine göre süzer. Başka renge eklenen satırlar
     // bu rengin seçenek sırasını veya barkodun seçtiği ilk kodu değiştirmez.
+    // Ürün barkodu da beden barkodu gibi 'barcode:' + ham numaraya bağlanır:
+    // kart kod dışı girdide o anahtarı zaten bağlıyor (CatalogSaleTarget).
     private const string SaleFacts = """
         WITH Options AS (
             SELECT v.*, sale_scope(v.ProductId, CASE WHEN p.Axis1Role = 1 THEN v.Axis1Value
@@ -58,6 +60,8 @@ public sealed class CatalogReplicaRepository
         UNION ALL SELECT 'options:' || Scope, json_array(Id, Axis1Value, Axis2Value,
             row_number() OVER (PARTITION BY Scope ORDER BY SortOrder))
         FROM Options
+        UNION ALL SELECT 'barcode:' || Barcode, json_array(ProductId, SellerAxisValue)
+        FROM CatalogProductBarcode
         """;
 
     /// <summary>
@@ -70,17 +74,23 @@ public sealed class CatalogReplicaRepository
         IReadOnlyList<CatalogProduct> products,
         IReadOnlyList<CatalogVariant> variants,
         IReadOnlyList<CatalogCategory> categories,
-        IReadOnlyList<CatalogBroadcastCode> broadcastCodes)
-        => TryReplace(products, variants, categories, broadcastCodes, () => true);
+        IReadOnlyList<CatalogBroadcastCode> broadcastCodes,
+        IReadOnlyList<CatalogProductBarcode>? productBarcodes = null)
+        => TryReplace(products, variants, categories, broadcastCodes, () => true, productBarcodes);
 
     /// <summary>Son denetim yalnız bellekteki lisans seçimini okur. Değişmişse
-    /// eski turun verisi ve satış nesilleri birlikte geri alınır.</summary>
+    /// eski turun verisi ve satış nesilleri birlikte geri alınır.
+    ///
+    /// <para><paramref name="productBarcodes"/> verilmezse ürün barkodu tablosu
+    /// <b>boş kalır</b> (eski sunucu, kapalı bayrak): silme koşulsuz, yoksa
+    /// silinen ve arşivlenen ürünlerin numaraları hayalet kalırdı.</para></summary>
     public bool TryReplace(
         IReadOnlyList<CatalogProduct> products,
         IReadOnlyList<CatalogVariant> variants,
         IReadOnlyList<CatalogCategory> categories,
         IReadOnlyList<CatalogBroadcastCode> broadcastCodes,
-        Func<bool> canCommit)
+        Func<bool> canCommit,
+        IReadOnlyList<CatalogProductBarcode>? productBarcodes = null)
     {
         using var conn = _factory.Open();
         ((SqliteConnection)conn).CreateFunction<string, string?, string>("sale_scope", SaleScope, isDeterministic: true);
@@ -90,6 +100,7 @@ public sealed class CatalogReplicaRepository
         // Silme sırası önemsiz (FK yok — replikada bütünlüğü sunucu garanti
         // ediyor, yerel cascade kurmak yanlış güven verirdi), ama hepsi AYNI
         // transaction'da: yarı silinmiş bir replika hiç yoktan kötüdür.
+        conn.Execute("DELETE FROM CatalogProductBarcode", transaction: tx);
         conn.Execute("DELETE FROM CatalogBroadcastCode", transaction: tx);
         conn.Execute("DELETE FROM CatalogVariant", transaction: tx);
         conn.Execute("DELETE FROM CatalogProduct", transaction: tx);
@@ -152,6 +163,14 @@ public sealed class CatalogReplicaRepository
                     (@ProductId, @SellerAxisValue, @Code, @CodeNormalized, @CreatedAt, @SortOrder)
                 """,
                 broadcastCodes, tx);
+
+        if (productBarcodes is { Count: > 0 })
+            conn.Execute(
+                """
+                INSERT INTO CatalogProductBarcode (ProductId, SellerAxisValue, Barcode)
+                VALUES (@ProductId, @SellerAxisValue, @Barcode)
+                """,
+                productBarcodes, tx);
 
         // DELETE + INSERT her turda çalışır. Yalnız gerçekten eklenen, silinen veya
         // değişen hedefler ilerler. Geri alındığında nesil de replikayla geri alınır.
@@ -298,6 +317,35 @@ public sealed class CatalogReplicaRepository
     }
 
     /// <summary>
+    /// Numarası birebir eşleşen ürün barkodu satırı, yoksa <c>null</c>.
+    ///
+    /// <para>Beden barkodu gibi <b>normalize edilmez</b>, yalnız baştaki/sondaki
+    /// boşluk kırpılır (gerekçe <see cref="FindVariantByBarcode"/>'da). Baştaki
+    /// sıfırları düşmüş numara eşleşmez.</para>
+    ///
+    /// <para><c>ORDER BY ProductId, SellerAxisValue LIMIT 1</c>: replikada UNIQUE
+    /// yok (göç 057), çift satır mümkün; aynı etiket her okumada aynı hedefi
+    /// açmalı.</para>
+    /// </summary>
+    public CatalogProductBarcode? FindProductBarcode(string? barcode, IDbTransaction? tx = null)
+    {
+        var needle = (barcode ?? string.Empty).Trim();
+        if (needle.Length == 0) return null;
+
+        using var conn = tx is null ? _factory.Open() : null;
+        // Üç kolon da TEXT: Dapper kaydı doğrudan kurar, ara satır sınıfı gerekmez.
+        return (tx?.Connection ?? conn!).Query<CatalogProductBarcode>(
+            """
+            SELECT ProductId, SellerAxisValue, Barcode
+            FROM CatalogProductBarcode
+            WHERE Barcode = @needle
+            ORDER BY ProductId, SellerAxisValue LIMIT 1
+            """,
+            new { needle }, tx)
+            .FirstOrDefault();
+    }
+
+    /// <summary>
     /// Ürünün yayın kodları, sunucunun verdiği sırayla.
     ///
     /// <para>Barkod okutma yolu için: barkod varyanta, varyant ürüne çözülüyor
@@ -334,6 +382,24 @@ public sealed class CatalogReplicaRepository
             .Select(r => new CatalogBroadcastCode(
                 r.ProductId, r.SellerAxisValue, r.Code, r.CodeNormalized,
                 r.CreatedAt, r.SortOrder))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Ürünün ürün barkodu satırları. Sıra <c>SellerAxisValue, Barcode</c>
+    /// (NULL önce): çözümleyicinin seçimi her okumada aynı satırı versin.
+    /// </summary>
+    public IReadOnlyList<CatalogProductBarcode> GetProductBarcodes(string productId, IDbTransaction? tx = null)
+    {
+        using var conn = tx is null ? _factory.Open() : null;
+        return (tx?.Connection ?? conn!).Query<CatalogProductBarcode>(
+            """
+            SELECT ProductId, SellerAxisValue, Barcode
+            FROM CatalogProductBarcode
+            WHERE ProductId = @productId
+            ORDER BY SellerAxisValue, Barcode
+            """,
+            new { productId }, tx)
             .ToList();
     }
 
