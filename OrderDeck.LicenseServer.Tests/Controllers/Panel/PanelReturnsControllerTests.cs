@@ -854,15 +854,25 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         var maviM = With(NewVariant(etek, "Mavi", "M"), v => v.Barcode = $"v-{Guid.NewGuid():N}");
         var kazak = With(NewProduct(licenseId, "Beden", AxisRole.Viewer), p => p.Name = "Örnek Kazak");
         var kazakM = With(NewVariant(kazak, "M"), v => v.Barcode = $"v-{Guid.NewGuid():N}");
+        // Hedefleri ayırt etmek için: Mavi canlı listede Kırmızı'dan sonra gelir (ilk satır değil). Gömlekte satıcı
+        // ekseni 2. eksen ve sipariş yine ilk olmayan hedefte (SARI < YESIL): numara 1. eksenden ya da ilk satırdan okunamaz.
+        var blue = Sale(licenseId, buyer, scene.Shipped, scene.At, maviM);
+        var gomlek = With(NewProduct(licenseId, "Beden", AxisRole.Viewer, "Renk", AxisRole.Seller), p => p.Name = "Örnek Gömlek");
+        var sariL = With(NewVariant(gomlek, "L", "Sarı"), v => v.Barcode = $"v-{Guid.NewGuid():N}");
+        var yesilL = With(NewVariant(gomlek, "L", "Yeşil"), v => v.Barcode = $"v-{Guid.NewGuid():N}");
+        var green = Sale(licenseId, buyer, scene.Shipped, scene.At, yesilL);
         var other = Projection(licenseId, $"ornekhesap{Guid.NewGuid():N}"[..20]);
         var parent = Parent(licenseId, other, scene.Session, kirmiziM, scene.At);
         var red = Sale(licenseId, buyer, scene.Shipped, scene.At, kirmiziM);
         var sweater = Sale(licenseId, buyer, scene.Shipped, scene.At, kazakM);
         var unlinked = Sale(licenseId, buyer, scene.Shipped, scene.At, product: etek);
         var backup = Backup(licenseId, buyer, scene.Shipped, scene.Session, parent.Id, scene.At);
-        await SeedAsync(on, scene, [etek, kazak], [kirmiziM, maviM, kazakM],
-            [TargetRow(etek, "Kırmızı", 11), TargetRow(etek, "Mavi", 12), TargetRow(kazak, null, 13)],
-            [red, sweater, unlinked, backup, parent], other);
+        await SeedAsync(on, scene, [etek, kazak, gomlek], [kirmiziM, maviM, kazakM, sariL, yesilL],
+            [
+                TargetRow(etek, "Kırmızı", 11), TargetRow(etek, "Mavi", 12), TargetRow(kazak, null, 13),
+                TargetRow(gomlek, "Sarı", 14), TargetRow(gomlek, "Yeşil", 15),
+            ],
+            [red, sweater, unlinked, backup, parent, blue, green], other);
 
         var orders = (await (await owner.GetAsync(OrdersPath(buyer.Id.ToString()))).Content.ReadFromJsonAsync<JsonElement>(Web))
             .GetProperty("orders").EnumerateArray().ToDictionary(o => o.GetProperty("orderId").GetGuid());
@@ -871,6 +881,8 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         orders[backup.Id].GetProperty("productBarcode").GetString().Should().Be(BarcodeAllocator.Format(11), "bağ asıl satıştan gelir");
         orders[unlinked.Id].TryGetProperty("productBarcode", out _).Should().BeFalse("satıcı eksenli üründe varyant bağı yok");
         orders[red.Id].EnumerateObject().Last().Name.Should().Be("productBarcode");
+        orders[blue.Id].GetProperty("productBarcode").GetString().Should().Be(BarcodeAllocator.Format(12), "siparişin kendi hedefi");
+        orders[green.Id].GetProperty("productBarcode").GetString().Should().Be(BarcodeAllocator.Format(15), "satıcı ekseni 2. eksen");
     }
 
     /// <summary>
