@@ -202,6 +202,20 @@ public class BarcodeAllocatorTests
         await sut.AllocateAsync(licenseId, 1, default);
         await sut.TouchAsync(licenseId, default);                       // yeni lisansta ikinci Add atmaz
         db.ChangeTracker.Entries<BarcodeCounter>().Should().ContainSingle().Which.Entity.Next.Should().Be(2);
+        db.ChangeTracker.Entries<BarcodeCounter>().Single().State.Should().Be(EntityState.Added);   // INSERT, UPDATE'e dönmez
+    }
+
+    [Fact]
+    public async Task Dokunus_ayirmadan_once_de_cagrilabilir()
+    {
+        var licenseId = Guid.NewGuid();
+        await using var db = NewDb();
+        var sut = new BarcodeAllocator(db);
+        await sut.TouchAsync(licenseId, default);                       // yeni lisansta sayacı açar
+        (await sut.AllocateAsync(licenseId, 2, default)).Should().Equal(BarcodeAllocator.Format(1), BarcodeAllocator.Format(2));
+        var entry = db.ChangeTracker.Entries<BarcodeCounter>().Should().ContainSingle().Subject;   // ayırma ikinci Add atmaz
+        entry.State.Should().Be(EntityState.Added);
+        entry.Entity.Next.Should().Be(3);
     }
 
     [Fact]

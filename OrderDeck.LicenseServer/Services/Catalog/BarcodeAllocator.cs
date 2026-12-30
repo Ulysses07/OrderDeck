@@ -29,8 +29,17 @@ namespace OrderDeck.LicenseServer.Services.Catalog;
 /// Aynı istek içinde iki ayrı ayırma yapılıp arada kaydedilmezse ikincisi
 /// birincinin numaralarını görmez. Her istek tek ayırma yapar, beden ve hedef
 /// numaraları toplanıp tek çağrıda alınır; bu kalıp bozulursa burası da
-/// bozulur. Sayaç dokunuşu (<see cref="TouchAsync"/>) ayırmadan sonra
-/// çağrılır.</para>
+/// bozulur.</para>
+///
+/// <para><b>Sayaç, yineleme denetiminden önce okunur:</b> istekte elle yazılan
+/// barkodun alınmış olup olmadığına bakan sorgudan ÖNCE sayaç satırı bu iş
+/// birimine yüklenmiş olmalı: <see cref="TouchAsync"/> ya da ayırma ile,
+/// hangisi önce gelirse. Sonra yüklenirse (RCSI), denetimle yükleme arasında
+/// kaydedilen bir ayırmayı denetim görmemiş, satır ise onun
+/// <c>RowVersion</c>'ını almış olur: kayıt çakışmadan geçer ve aynı numara iki
+/// tabloda kalır. Dokunuşun ayırmaya göre sırası serbesttir: ikisi de satırı
+/// <c>FindAsync</c> ile alır, izleyicideki eklenmiş satırı görür; yeni
+/// lisansta ikinci sayaç eklenmez.</para>
 /// </summary>
 public sealed class BarcodeAllocator
 {
@@ -84,8 +93,9 @@ public sealed class BarcodeAllocator
 
         var reservedSet = new HashSet<string>(reserved, StringComparer.Ordinal);
 
-        var counter = await _db.BarcodeCounters
-            .FirstOrDefaultAsync(c => c.LicenseId == licenseId, ct);
+        // İzleyiciye önce bakar (eklenmiş satır dahil): bu istekte TouchAsync
+        // önce çağrıldıysa onun açtığı ya da yüklediği satır kullanılır.
+        var counter = await _db.BarcodeCounters.FindAsync([licenseId], ct);
 
         if (counter is null)
         {
@@ -137,10 +147,13 @@ public sealed class BarcodeAllocator
     /// Elle yazılan beden barkodu <see cref="IsCounterFormat"/> biçimindeyse
     /// kayıt bu dokunuşu da taşır: aynı anda koşan bir ayırmayla
     /// <c>RowVersion</c> ya da <c>PK_BarcodeCounters</c> üzerinden çakışır,
-    /// kaybeden bugünkü sayaç 409'unu alır; iki tabloda aynı numara kalamaz.
-    /// <b>Ayırmadan sonra çağrılır:</b> <c>FindAsync</c> izleyicideki
-    /// eklenmiş satırı görür, ayırmanın sorgusu görmez; önce dokunulsaydı yeni
-    /// lisansta ayırma ikinci bir sayaç eklemeye çalışırdı.
+    /// kaybeden bugünkü sayaç 409'unu alır. Bu güvence yalnız sayaç satırı o
+    /// elle değerin yineleme denetiminden <b>önce</b> okunduysa geçerlidir (bu
+    /// çağrıyla ya da aynı istekteki ayırmayla): sonra okunan satır, arada
+    /// kaydedilen ayırmanın <c>RowVersion</c>'ını taşır, kayıt çakışmadan geçer
+    /// ve aynı numara iki tabloda kalır. Ayırmaya göre sırası serbesttir:
+    /// ikisi de <c>FindAsync</c> ile izleyiciye önce bakar (eklenmiş satır
+    /// dahil), yeni lisansta ikinci sayaç eklenmez.
     /// </remarks>
     public async Task TouchAsync(Guid licenseId, CancellationToken ct)
     {
