@@ -327,6 +327,14 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
         return doc.RootElement.TryGetProperty("detail", out var d) ? d.GetString() : null;
     }
 
+    /// <summary>Durum, <c>title</c> ve <c>detail</c> birebir.</summary>
+    private static async Task ExpectAsync(HttpResponseMessage resp, int status, string title, string detail)
+    {
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        var actualTitle = doc.RootElement.TryGetProperty("title", out var t) ? t.GetString() : null;
+        ((int)resp.StatusCode, actualTitle, await DetailAsync(resp)).Should().Be((status, title, detail));
+    }
+
     private static async Task<int> BalanceOfAsync(HttpClient client, Guid productId, Guid? variantId)
     {
         var resp = await client.GetAsync($"/api/panel/stock/balances?productId={productId}");
@@ -668,6 +676,25 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
         entry.RequestId.Should().Be(request.requestId);
         entry.ProductVariantId.Should().Be(s.VariantId);
         entry.Quantity.Should().Be(12);
+    }
+
+    [Fact]
+    public async Task Giris_SatirVeYanitDegismez()
+    {
+        var s = await SeedAsync();
+        var requestId = Guid.NewGuid();
+        var resp = await s.Client.PostAsJsonAsync("/api/panel/stock/entries",
+            new { productId = s.ProductId, productVariantId = s.VariantId, quantity = 3, note = "irsaliye", requestId });
+        resp.StatusCode.Should().Be(HttpStatusCode.Created);
+        (await resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("quantity").GetInt32().Should().Be(3);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var row = scope.ServiceProvider.GetRequiredService<LicenseDbContext>().StockMovements.Single(m => m.RequestId == requestId);
+            (row.Reason, row.Note, row.ProductVariantId, row.CreatedByOperatorId, row.OccurredAt)
+                .Should().Be((StockMovementReason.Entry, "irsaliye", (Guid?)s.VariantId, (Guid?)null, row.CreatedAt));
+        }
+        var empty = await s.Client.PostAsJsonAsync("/api/panel/stock/entries", new { productId = s.ProductId, quantity = 1, requestId = Guid.Empty });
+        await ExpectAsync(empty, 400, "invalid-request-id", "İstek kimliği boş olamaz.");
     }
 
     [Fact]

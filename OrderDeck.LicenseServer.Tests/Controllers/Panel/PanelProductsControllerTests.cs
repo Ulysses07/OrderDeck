@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Catalog;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using OrderDeck.Shared.Text;
 using Xunit;
@@ -52,6 +53,18 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         using var doc = System.Text.Json.JsonDocument.Parse(json);
         return doc.RootElement.TryGetProperty("title", out var t) ? t.GetString() : null;
     }
+
+    private static async Task<string?> DetailAsync(HttpResponseMessage resp)
+    {
+        var json = await resp.Content.ReadAsStringAsync();
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        return doc.RootElement.TryGetProperty("detail", out var d) ? d.GetString() : null;
+    }
+
+    /// <summary>Durum, <c>title</c> ve <c>detail</c> birebir.</summary>
+    private static async Task ExpectAsync(HttpResponseMessage resp, int status, string title, string detail)
+        => ((int)resp.StatusCode, await TitleAsync(resp), await DetailAsync(resp)).Should().Be((status, title, detail));
 
     /// <summary>
     /// <c>[MaxLength]</c> ihlalini [ApiController] standart
@@ -436,6 +449,16 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
 
         resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         (await TitleAsync(resp)).Should().Be("category-not-found");
+    }
+
+    [Fact]
+    public async Task EskiOlusturma_BaslikVeMetinlerHarfiHarfine()
+    {
+        var (client, _) = await SeedAsync();
+        await ExpectAsync(await PostProductAsync(client, "  "), 400, "missing-name", "Ürün adı boş olamaz.");
+        await ExpectAsync(await PostProductAsync(client, "Örnek Elbise", price: -1m), 400, "invalid-price", "Fiyat ve maliyet negatif olamaz.");
+        await ExpectAsync(await PostProductAsync(client, "Örnek Elbise", categoryId: Guid.NewGuid()), 400, "category-not-found", "Kategori bulunamadı.");
+        (await CreateProductAsync(client, "Örnek Şal")).Variants.Single().Barcode.Should().Be(BarcodeAllocator.Format(1));
     }
 
     [Fact]

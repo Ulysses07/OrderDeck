@@ -304,13 +304,9 @@ public sealed class PanelStockController : ControllerBase
                         statusCode: StatusCodes.Status409Conflict);
 
                 var now = DateTimeOffset.UtcNow;
-                var entry = _db.StockMovements.Add(new StockMovement
-                {
-                    Id = Guid.NewGuid(), LicenseId = licenseId.Value, RequestId = req.RequestId,
-                    ProductId = key.ProductId, ProductVariantId = key.ProductVariantId,
-                    Quantity = req.Quantity, Reason = StockMovementReason.Entry, Note = req.Note,
-                    OccurredAt = now, CreatedAt = now, CreatedByOperatorId = User.GetOperatorId()
-                });
+                var entry = _db.StockMovements.Add(StockEntryRow.Create(
+                    licenseId.Value, key.ProductId, key.ProductVariantId, req.Quantity, req.Note,
+                    req.RequestId, User.GetOperatorId(), now));
                 try
                 {
                     await _db.SaveChangesAsync(ct);
