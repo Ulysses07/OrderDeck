@@ -171,6 +171,36 @@ public sealed class PanelProductBarcodesTests(ProductBarcodesApiFactory factory)
         (await NextAsync(shop.LicenseId)).Should().Be(7);
     }
 
+    // Aynı güncellemede satıcı değeri değişir (eski değer başka bedende sürer: yeni numara ayrılır) ve bedene sayaç
+    // biçiminde, sayaçta sıradaki elle değer yazılır. Ayırma o değeri atlar; iki tabloda aynı numara doğmaz. Elle değer
+    // ayırmaya verilmeseydi yeni rengin numarası bedeninkine eşit çıkardı; InMemory'de iki tablolu indeks yok, kayıt
+    // yine geçerdi. Satıcı ekseni ikinci eksendeyken aynısı.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AdDegisimiVeElleOnHaneliBarkod_AyniIstekte_HedefNumarasiOnuAtlar(bool sellerOnAxis2)
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        var card = sellerOnAxis2
+            ? await CreateAsync(shop.Owner, "Örnek Elbise", "Beden", 2, "Renk", 1)
+            : await CreateAsync(shop.Owner, "Örnek Elbise", "Renk", 1, "Beden", 2);
+        (string, string?, string?) Item(string color, string size) => sellerOnAxis2 ? (size, color, null) : (color, size, null);
+        var bulk = await BulkAsync(shop.Owner, Id(card), Item("Siyah", "S"), Item("Siyah", "M"));
+        bulk.StatusCode.Should().Be(HttpStatusCode.OK);
+        var small = (await bulk.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("variants")[0];   // bedenler 1–2; Siyah 3
+        (await NextAsync(shop.LicenseId)).Should().Be(4);
+        var manual = BarcodeAllocator.Format(4);
+        var (axis1, axis2) = sellerOnAxis2 ? ("S", "Beyaz") : ("Beyaz", "S");
+        var resp = await PutVariantAsync(shop.Owner, Id(card), Id(small), axis1, axis2, true, manual);
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        JsonSerializer.Deserialize<JsonElement>(raw).GetProperty("barcode").GetString().Should().Be(manual);
+        (await GetAsync(shop.Owner, Id(card))).GetProperty("variants").EnumerateArray().Select(v => v.GetProperty("barcode").GetString())
+            .Should().BeEquivalentTo(BarcodeAllocator.Format(2), manual);
+        (await RowsAsync(Id(card))).Should().Equal(("Renk", "Siyah", BarcodeAllocator.Format(3)), ("Renk", "Beyaz", BarcodeAllocator.Format(5)));
+        (await NextAsync(shop.LicenseId)).Should().Be(6);
+    }
+
     [Fact]
     public async Task Guncelleme_ElleBarkodUrunBarkodunaEsitse409()
     {
