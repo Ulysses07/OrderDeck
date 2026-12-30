@@ -463,6 +463,23 @@ public class BroadcastCodeResolverTests
     }
 
     [Fact]
+    public void Elle_yazilan_emekli_kodda_urun_etiketi_guncel_kodu_tasir()
+    {
+        // Kod değişikliği yeni satırdır: emekli ATEŞ replikada kalır ve kutuya elle yazılınca yine eşleşir
+        // (Urun_barkodu_kod_degisince_guncel_kodla_acilir kalıbı). p2'nin de kodu değişti ama numarası yok.
+        var sut = Build([BedenliElbise(), Eksensiz("p2", "Örnek Kolye")], [Beden("v1", "M")],
+            [Kod("p1", null, "ATEŞ", sortOrder: 1), Kod("p1", null, "KOR", sortOrder: 0),
+             Kod("p2", null, "BUZ", sortOrder: 1), Kod("p2", null, "KAR", sortOrder: 0)],
+            [Pb("p1", null, 7117)]);
+
+        var elle = sut.Resolve("ateş")!;
+        elle.Code.Should().Be("ATEŞ", "kart yazılan kodu gösterir, satış da onu kaydeder");
+        elle.CurrentCode.Should().Be("KOR", "ürün etiketi hedefin güncel kodunu basar (§5.9)");
+        sut.Resolve(Numara(7117))!.CurrentCode.Should().Be("KOR");
+        sut.Resolve("buz")!.CurrentCode.Should().BeNull("numarası olmayan hedefte ürün etiketi yok");
+    }
+
+    [Fact]
     public void Urun_barkodu_bastaki_sifirlari_dusmus_numarayla_eslesmez()
     {
         var sut = Build(BedenliElbise(), [], [Kod("p1", null, "ATEŞ")], [Pb("p1", null, 57)]);

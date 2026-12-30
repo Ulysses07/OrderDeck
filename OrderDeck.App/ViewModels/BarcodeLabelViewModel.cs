@@ -65,15 +65,14 @@ public sealed partial class BarcodeLabelViewModel : ObservableObject
         if (hasProductRow)
         {
             // Değer çözümün satıcı değeri: kartın " · Kırmızı" ekiyle aynı
-            // kaynak. Kod çözümün kartı açtığı kod, panelde yazıldığı gibi,
-            // yalnız büyük harfle. Okutmada bu hedefin güncel kodudur; kutuya
-            // emekli bir kod elle yazıldıysa o koddur (rezerve kalır, aynı
-            // ürünü açar).
+            // kaynak. Etiket hedefin GÜNCEL kodunu basar, panelde yazıldığı
+            // gibi, yalnız büyük harfle; kutuya emekli bir kod elle yazıldıysa
+            // da (§5.9). Kart yazılan kodu göstermeye devam eder.
             var display = string.IsNullOrWhiteSpace(resolution.SellerAxisValue)
                 ? "Ürün etiketi"
                 : $"Ürün etiketi · {resolution.SellerAxisValue.Trim()}";
             AddRow(new BarcodeLabelRow(resolution.ProductBarcode!, display, isSelected: true,
-                broadcastCode: resolution.Code.Trim().ToUpper(Tr)));
+                broadcastCode: (resolution.CurrentCode ?? resolution.Code).Trim().ToUpper(Tr)));
         }
 
         // Ürün satırı varken eksensiz üründe otomatik varyant satırı yok:

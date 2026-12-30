@@ -107,6 +107,13 @@ public sealed class BroadcastCodeResolver
             : _repo.GetProductBarcodes(product.Id, tx)
                 .FirstOrDefault(b => SearchNormalizer.Normalize(b.SellerAxisValue) == key)?.Barcode;
 
+        // Ürün etiketinin kodu hedefin güncel kodu (§5.9), ortak kuyruktan aynı
+        // okuma anında: kutuya emekli kod elle yazıldıysa kart ve satış o kodu
+        // kullanır, etiket emekli kodu basmaz.
+        var currentCode = productBarcode is null
+            ? null
+            : CodeForTarget(product, hit.SellerAxisValue, tx).Code?.Code ?? hit.Code;
+
         return new BroadcastCodeResolution(
             product,
             hit.Code,
@@ -115,7 +122,8 @@ public sealed class BroadcastCodeResolver
             viewerAxis,
             variants,
             viewerValues,
-            productBarcode);
+            productBarcode,
+            currentCode);
     }
 
     /// <summary>
@@ -237,6 +245,12 @@ public sealed record UncodedTarget(string? SellerAxisValue);
 /// Hedefin (ürün + satıcı ekseni değeri) ürün barkodu numarası, çözümle aynı
 /// okuma anında; yoksa <c>null</c>. Çekmece depoya gitmeden bunu okur.
 /// </param>
+/// <param name="CurrentCode">
+/// Hedefin güncel yayın kodu, panelde yazıldığı gibi; ürün etiketi bunu basar.
+/// Kutuya emekli bir kod elle yazıldıysa <c>Code</c>'dan ayrılır (kart ve satış
+/// yazılan kodu kullanır). Çözümle aynı okuma anında; <c>ProductBarcode</c>
+/// <c>null</c> ise <c>null</c>.
+/// </param>
 public sealed record BroadcastCodeResolution(
     CatalogProduct Product,
     string Code,
@@ -245,7 +259,8 @@ public sealed record BroadcastCodeResolution(
     int ViewerAxisIndex,
     IReadOnlyList<CatalogVariant> Variants,
     IReadOnlyList<string> ViewerAxisValues,
-    string? ProductBarcode = null)
+    string? ProductBarcode = null,
+    string? CurrentCode = null)
 {
     public bool HasViewerAxis => ViewerAxisIndex != 0;
 

@@ -224,4 +224,16 @@ public class BarcodeLabelViewModelTests
         sut.Load(Cozum("Ateş"));
         sut.BuildLabels().Single().BroadcastCode.Should().Be("ATEŞ", "katlanmış CodeNormalized değil");
     }
+
+    [Fact]
+    public void Urun_etiketi_kartin_kodu_yerine_hedefin_guncel_kodunu_basar()
+    {
+        // Kutuya emekli kod elle yazıldı: kart "Ateş"le açık, hedefin güncel kodu "Kor" (§5.9).
+        var sut = new BarcodeLabelViewModel();
+        sut.Load(new BroadcastCodeResolution(OrnekElbise(), "Ateş", "Kırmızı", "Beden", 2,
+            Array.Empty<CatalogVariant>(), Array.Empty<string>(), Numara(7907), CurrentCode: "Kor"));
+
+        sut.Rows[0].BroadcastCode.Should().Be("KOR");
+        sut.BuildLabels().Should().Equal(new BarcodeLabelDocument.Label(Numara(7907), "Örnek Elbise", "", "KOR"));
+    }
 }
