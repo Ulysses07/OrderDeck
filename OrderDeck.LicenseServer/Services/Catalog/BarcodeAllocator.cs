@@ -21,10 +21,16 @@ namespace OrderDeck.LicenseServer.Services.Catalog;
 /// aralık olarak sorulur; çakışanlar atlanır. Döngü sonlanır çünkü her
 /// turda <c>Next</c> en az 1 ilerler.</para>
 ///
-/// <para><b>DİKKAT — görülmeyen satırlar:</b> "alınmış" sorgusu yalnız
-/// KAYDEDİLMİŞ varyantları görür. Aynı istek içinde iki ayrı ayırma yapılıp
-/// arada kaydedilmezse ikincisi birincinin numaralarını görmez. Bugün her
-/// istek tek ayırma yapıyor; bu kalıp bozulursa burası da bozulur.</para>
+/// <para><b>DİKKAT — görülmeyen satırlar:</b> "alınmış" sorgusu iki tabloya
+/// bakar, beden barkodlarına (<see cref="ProductVariant"/>) ve ürün
+/// barkodlarına (<see cref="ProductTargetBarcode"/>), ama yalnız KAYDEDİLMİŞ
+/// satırları görür. Aynı istekte elle yazılan, henüz kaydedilmemiş beden
+/// barkodlarını çağıran <c>reserved</c> ile verir; ayırıcı onları aday saymaz.
+/// Aynı istek içinde iki ayrı ayırma yapılıp arada kaydedilmezse ikincisi
+/// birincinin numaralarını görmez. Her istek tek ayırma yapar, beden ve hedef
+/// numaraları toplanıp tek çağrıda alınır; bu kalıp bozulursa burası da
+/// bozulur. Sayaç dokunuşu (<see cref="TouchAsync"/>) ayırmadan sonra
+/// çağrılır.</para>
 /// </summary>
 public sealed class BarcodeAllocator
 {
@@ -51,18 +57,32 @@ public sealed class BarcodeAllocator
     /// <summary>
     /// <paramref name="count"/> adet benzersiz barkod ayırır ve geri döner;
     /// sayacı günceller ama <c>SaveChanges</c> çağırmaz — bu çağıranın işi.
+    /// İstekte elle yazılan değer yoksa bu biçim; varsa <c>reserved</c> alan aşırı yükleme.
+    /// </summary>
+    public Task<IReadOnlyList<string>> AllocateAsync(
+        Guid licenseId, int count, CancellationToken ct) =>
+        AllocateAsync(licenseId, count, Array.Empty<string>(), ct);
+
+    /// <summary>
+    /// <paramref name="count"/> adet benzersiz barkod ayırır ve geri döner;
+    /// sayacı günceller ama <c>SaveChanges</c> çağırmaz — bu çağıranın işi.
+    /// <paramref name="reserved"/>: aynı istekte elle yazılan, henüz kaydedilmemiş
+    /// beden barkodları; ordinal eşit aday atlanır.
     /// </summary>
     /// <remarks>
     /// <b>Görünmez satır uyarısı:</b> "alınmış numara" sorgusu yalnızca
-    /// <i>kaydedilmiş</i> (<c>SaveChanges</c> çağrılmış) varyantları görür.
-    /// Aynı istek içinde iki kez çağrılıp arada kayıt yapılmazsa ikinci çağrı
-    /// birincinin ayırdığı numaraları çakışmış saymaz — çift tahsis riski oluşur.
-    /// Ayrıntı için sınıf düzeyindeki "DİKKAT — görülmeyen satırlar" paragrafına bakın.
+    /// <i>kaydedilmiş</i> (<c>SaveChanges</c> çağrılmış) varyantları ve ürün
+    /// barkodlarını görür. Aynı istek içinde iki kez çağrılıp arada kayıt
+    /// yapılmazsa ikinci çağrı birincinin ayırdığı numaraları çakışmış saymaz —
+    /// çift tahsis riski oluşur. Ayrıntı için sınıf düzeyindeki "DİKKAT —
+    /// görülmeyen satırlar" paragrafına bakın.
     /// </remarks>
     public async Task<IReadOnlyList<string>> AllocateAsync(
-        Guid licenseId, int count, CancellationToken ct)
+        Guid licenseId, int count, IReadOnlyCollection<string> reserved, CancellationToken ct)
     {
         if (count <= 0) return Array.Empty<string>();
+
+        var reservedSet = new HashSet<string>(reserved, StringComparer.Ordinal);
 
         var counter = await _db.BarcodeCounters
             .FirstOrDefaultAsync(c => c.LicenseId == licenseId, ct);
@@ -81,21 +101,64 @@ public sealed class BarcodeAllocator
             for (var i = 0; i < need; i++)
                 candidates.Add(Format(counter.Next + i));
 
+            // İki tablo tek gidiş-dönüşte (SQL'de UNION ALL): beden barkodları
+            // ve ürün barkodları aynı numara uzayını paylaşıyor.
             var taken = await _db.ProductVariants
                 .AsNoTracking()
                 .Where(v => v.LicenseId == licenseId
                             && candidates.Contains(v.Barcode))
                 .Select(v => v.Barcode)
+                .Concat(_db.ProductTargetBarcodes
+                    .AsNoTracking()
+                    .Where(t => t.LicenseId == licenseId
+                                && candidates.Contains(t.Barcode))
+                    .Select(t => t.Barcode))
                 .ToListAsync(ct);
 
             var takenSet = new HashSet<string>(taken, StringComparer.Ordinal);
             foreach (var candidate in candidates)
             {
                 counter.Next++;
-                if (!takenSet.Contains(candidate)) result.Add(candidate);
+                if (!takenSet.Contains(candidate) && !reservedSet.Contains(candidate))
+                    result.Add(candidate);
             }
         }
 
         return result;
     }
+
+    /// <summary>
+    /// Lisansın sayaç satırını <c>Next</c>'i değiştirmeden bu iş birimine
+    /// yazdırır: satır yoksa <c>Next = 1</c> ile açar, kayıtlıysa değişmiş
+    /// işaretler (SQL'de <c>RowVersion</c> ilerler); bu istekte zaten eklenmiş
+    /// ya da değişmişse dokunmaz. <c>SaveChanges</c> çağırmaz.
+    /// </summary>
+    /// <remarks>
+    /// Elle yazılan beden barkodu <see cref="IsCounterFormat"/> biçimindeyse
+    /// kayıt bu dokunuşu da taşır: aynı anda koşan bir ayırmayla
+    /// <c>RowVersion</c> ya da <c>PK_BarcodeCounters</c> üzerinden çakışır,
+    /// kaybeden bugünkü sayaç 409'unu alır; iki tabloda aynı numara kalamaz.
+    /// <b>Ayırmadan sonra çağrılır:</b> <c>FindAsync</c> izleyicideki
+    /// eklenmiş satırı görür, ayırmanın sorgusu görmez; önce dokunulsaydı yeni
+    /// lisansta ayırma ikinci bir sayaç eklemeye çalışırdı.
+    /// </remarks>
+    public async Task TouchAsync(Guid licenseId, CancellationToken ct)
+    {
+        var counter = await _db.BarcodeCounters.FindAsync([licenseId], ct);
+        if (counter is null)
+        {
+            _db.BarcodeCounters.Add(new BarcodeCounter { LicenseId = licenseId, Next = 1 });
+            return;
+        }
+
+        var entry = _db.Entry(counter);
+        if (entry.State == EntityState.Unchanged) entry.State = EntityState.Modified;
+    }
+
+    /// <summary>
+    /// Sayacın biçimi: tam <see cref="Digits"/> hane, yalnız ASCII rakam.
+    /// <c>PanelBroadcastCodesController</c>'ın yayın kodu bekçisiyle aynı kural.
+    /// </summary>
+    public static bool IsCounterFormat(string value) =>
+        value.Length == Digits && value.All(char.IsAsciiDigit);
 }
