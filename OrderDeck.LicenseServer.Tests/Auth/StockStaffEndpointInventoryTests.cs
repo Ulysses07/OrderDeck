@@ -25,7 +25,8 @@ public class StockStaffEndpointInventoryTests
     /// Spec (2026-08-07 stok sistemi): stok elemanı "ürün kartı açar, stok girer,
     /// etiket basar; müşteri, sipariş, ödeme ve ciro bilgilerini göremez".
     /// Göçteki stok elemanı yalnız <c>catalog</c> + <c>stock</c> ile bu 31 eyleme girer; liste sabittir. Sonradan
-    /// <c>catalog</c> kuralıyla eklenen eylem listeye bilerek girer: tek ekran ürün girişinin fotoğraf adresi (29.12).
+    /// <c>catalog</c> kuralıyla eklenen eylemler listeye bilerek girer: tek ekran ürün girişinin kayıt ucu ve fotoğraf
+    /// adresi (29.12).
     /// </summary>
     private static readonly string[] ExpectedOpenEndpoints =
     [
@@ -49,6 +50,10 @@ public class StockStaffEndpointInventoryTests
         // göstermiyor.
         "PanelProductsController.Archive",
         "PanelProductsController.Unarchive",
+        // Tek ekran ürün girişi (29.12): yeni kartın kayıt ucu. Kural Katalog; adet ve yayın kodu eylemin içinde Stok,
+        // maliyet Raporlar ister (alanın varlığına göre), yani stok elemanı bugün kartı açıp stok girebildiği kadarını
+        // tek istekte yapar. Müşteri, sipariş, ödeme ya da ciro bilgisi göstermiyor.
+        "PanelProductsController.CreateComplete",
         // Tek ekran ürün girişi (29.12): kart doğmadan fotoğraf yükleme adresi. Ürün sayfasındaki yükleme adresiyle
         // (PanelProductPhotoController.CreateUploadUrl) aynı kural ve aynı kapsam; veritabanına yazmaz.
         "PanelProductsController.CreateCompletePhotoUploadUrl",
@@ -109,18 +114,18 @@ public class StockStaffEndpointInventoryTests
             .OrderBy(n => n, StringComparer.Ordinal)
             .ToArray();
 
-        ExpectedOpenEndpoints.Should().HaveCount(32,
-            "özgün stok kapsamı 31 eylem ve tek ekran ürün girişinin fotoğraf adresi (29.12)");
+        ExpectedOpenEndpoints.Should().HaveCount(33,
+            "özgün stok kapsamı 31 eylem ve tek ekran ürün girişinin kayıt ucu ve fotoğraf adresi (29.12)");
         Reached(PanelSection.Catalog | PanelSection.Stock).Should().BeEquivalentTo(ExpectedOpenEndpoints,
             "göçteki stok elemanı listedeki eylemlere girer, fazlasına girmez");
-        actions.Where(a => a.Rule.AnyOf == PanelSection.Catalog).Should().HaveCount(22);
+        actions.Where(a => a.Rule.AnyOf == PanelSection.Catalog).Should().HaveCount(23);
         actions.Where(a => a.Rule.AnyOf == PanelSection.Stock).Should().HaveCount(7);
         actions.Where(a => a.Rule.AnyOf == (PanelSection.Catalog | PanelSection.Stock)).Select(a => a.Name)
             .Should().BeEquivalentTo(
             [
                 "PanelProductsController.List", "PanelProductsController.Get", "PanelBroadcastCodesController.Get",
             ]);
-        Reached(PanelSection.Catalog).Should().HaveCount(25, "22 katalog ve 3 ortak okuma");
+        Reached(PanelSection.Catalog).Should().HaveCount(26, "23 katalog ve 3 ortak okuma");
         Reached(PanelSection.Stock).Should().HaveCount(10, "7 stok ve 3 ortak okuma");
         Reached(PanelSection.All & ~(PanelSection.Catalog | PanelSection.Stock))
             .Should().NotIntersectWith(ExpectedOpenEndpoints, "katalog ve stok kapalıyken listedekilerin hiçbiri açılmaz");

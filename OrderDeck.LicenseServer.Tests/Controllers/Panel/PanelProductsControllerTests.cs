@@ -415,6 +415,17 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         (await TitleAsync(resp)).Should().Be("barcode-counter-busy");
     }
 
+    [Fact]
+    public async Task UrunBarkodu_BayrakKapaliyken_YanittaYok_SatirYineYazilir()
+    {
+        var (client, _) = await SeedAsync();
+        var product = await CreateProductAsync(client, "Örnek Şal");
+        (await client.GetStringAsync($"/api/panel/products/{product.Id}")).Should().NotContain("productBarcodes");
+        using var scope = _factory.Services.CreateScope();
+        (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().ProductTargetBarcodes.SingleAsync(t => t.ProductId == product.Id))
+            .Barcode.Should().Be(BarcodeAllocator.Format(2));
+    }
+
     private sealed class CounterFaultFactory : ApiFactory
     {
         public CounterFault Fault { get; } = new();

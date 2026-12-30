@@ -826,8 +826,23 @@ internal static class CatalogWriteConflict
 
     public static bool Barcode(DbUpdateException ex) => Violates(ex, "IX_ProductVariants_LicenseId_Barcode");
 
-    public static bool Variant(DbUpdateException ex) =>
-        Barcode(ex) || Violates(ex, "IX_ProductVariants_ProductId_Axis1ValueNorm_Axis2ValueNorm");
+    public static bool Variant(DbUpdateException ex) => Barcode(ex) || VariantAxisKey(ex);
+
+    /// <summary>Kartta iki beden aynı sayıldı: eksen değerlerinin normalize benzersiz indeksi.</summary>
+    public static bool VariantAxisKey(DbUpdateException ex) =>
+        Violates(ex, "IX_ProductVariants_ProductId_Axis1ValueNorm_Axis2ValueNorm");
+
+    /// <summary>Yayın kodu lisansta alınmış: normalize kodun benzersiz indeksi (tek ekran kaydı).</summary>
+    public static bool BroadcastCode(DbUpdateException ex) => Violates(ex, "IX_ProductBroadcastCodes_LicenseId_CodeNormalized");
+
+    /// <summary>Fotoğraf anahtarı başka bir satırda: anahtarın benzersiz indeksi (tek ekran kaydı).</summary>
+    public static bool PhotoKey(DbUpdateException ex) => Violates(ex, "IX_ProductPhotos_ObjectKey");
+
+    /// <summary>Kart kimliği alınmış: aynı kimlikle eşzamanlı ya da başka lisansta yazılmış bir kart (tek ekran kaydı).</summary>
+    public static bool ProductKey(DbUpdateException ex) => Violates(ex, "PK_Products");
+
+    /// <summary>İstek günlüğünde aynı <c>CommandId</c> alınmış (tek ekran kaydının kimliği).</summary>
+    public static bool CommandLogKey(DbUpdateException ex) => Violates(ex, "PK_SalesCommandLogs");
 
     /// <summary>
     /// Ürün barkodu tablosunun iki tekil indeksinden biri ihlal edildi. İkisi de ancak eşzamanlı

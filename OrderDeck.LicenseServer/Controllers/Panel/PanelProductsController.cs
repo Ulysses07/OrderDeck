@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
@@ -32,13 +33,18 @@ public sealed partial class PanelProductsController : ControllerBase
     private readonly LicenseDbContext _db;
     private readonly IBroadcastMediaStorage _storage;
     private readonly BarcodeAllocator _barcodes;
+    private readonly ILogger<PanelProductsController> _log;
+    private readonly bool _productBarcodes;
 
     public PanelProductsController(
-        LicenseDbContext db, IBroadcastMediaStorage storage, BarcodeAllocator barcodes)
+        LicenseDbContext db, IBroadcastMediaStorage storage, BarcodeAllocator barcodes,
+        ILogger<PanelProductsController> log, IOptions<ProductBarcodeOptions> productBarcodes)
     {
         _db = db;
         _storage = storage;
         _barcodes = barcodes;
+        _log = log;
+        _productBarcodes = productBarcodes.Value.Enabled;
     }
 
     // DİKKAT — positional record'da doğrulama attribute'u PARAMETREYE yazılır,
@@ -82,6 +88,19 @@ public sealed partial class PanelProductsController : ControllerBase
     public sealed record VariantDto(
         Guid Id, string? Axis1Value, string? Axis2Value, string? Barcode, bool IsActive);
 
+    /// <summary>
+    /// Bir hedefin ürün barkodu (tasarım §5.1): satıcı ekseni değeri satırın ham yazımıyla, satıcı ekseni yoksa
+    /// <c>null</c>; numara 10 haneli, sayaçtan. Panelin kendi kaydı (<see cref="VariantDto"/> ile masaüstünün
+    /// <c>CatalogVariantDto</c>'su gibi ayrı); JSON biçimi masaüstü çekmesinin <c>CatalogProductBarcodeDto</c>'suyla
+    /// aynıdır ve testlerle sabittir.
+    /// </summary>
+    public sealed record ProductBarcodeDto(string? SellerAxisValue, string Barcode);
+
+    /// <param name="ProductBarcodes">
+    /// Ürünün canlı hedeflerinin ürün barkodları (<see cref="ProductBarcodeRules"/>), normalize değere göre ordinal,
+    /// <c>""</c> önce. Bayrak (<c>ProductBarcodes:Enabled</c>) kapalıyken <c>null</c> ve telde yok; açıkken her zaman
+    /// dizi (boş olabilir). Yalnız katalog görünümünde: stok kartı (<see cref="StockProductDto"/>) taşımaz.
+    /// </param>
     public sealed record ProductDto(
         Guid Id,
         Guid? CategoryId,
@@ -98,7 +117,8 @@ public sealed partial class PanelProductsController : ControllerBase
         bool IsArchived,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt,
-        IReadOnlyList<VariantDto> Variants);
+        IReadOnlyList<VariantDto> Variants,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<ProductBarcodeDto>? ProductBarcodes = null);
 
     public sealed record ProductRowDto(
         Guid Id,
@@ -857,6 +877,13 @@ public sealed partial class PanelProductsController : ControllerBase
     /// eklenen dördüncü çağrıda unutulurdu — kural atlanamayacağı tek noktada.
     /// Metot bu yüzden static değil: erişim istekten (<see cref="HidesCost"/>) okunuyor.
     /// Get, Create, Update ve arşiv/geri açma (erken dönüşler dahil) hep buradan geçer.
+    ///
+    /// <para><see cref="ProductDto.ProductBarcodes"/> da YALNIZ burada kurulur (tasarım §5.6): Get, Create, Update,
+    /// Archive, Unarchive ve tek ekran ucunun 201/200'ü buradan geçer; bayrağın ve canlı satır kuralının
+    /// atlanabileceği ikinci bir yer yok. Bayrak kapalıyken alan <c>null</c>, telde hiç yok. Açıkken ürünün satırları
+    /// izlemesiz okunur ve canlı süzgeç bellekte uygulanır (<see cref="ProductBarcodeRules.Live(Product, IEnumerable{ProductTargetBarcode})"/>):
+    /// hedef anahtarının iki sütunu BIN2 ve SQL'de hiçbir sütunla karşılaştırılmıyor. Uyuyan ve yetim satırlar düşer;
+    /// liste boş olabilir. Stok kartı (<see cref="ToStockDto"/>) numara taşımaz.</para>
     /// </summary>
     private async Task<ProductDto> ToDtoAsync(Product p, CancellationToken ct)
     {
@@ -871,6 +898,17 @@ public sealed partial class PanelProductsController : ControllerBase
                 photo.Id, photo.ObjectKey, photo.ContentType, photo.SizeBytes,
                 photo.Width, photo.Height, photo.SortOrder,
                 await _storage.CreateDownloadUrlAsync(photo.ObjectKey, ct)));
+
+        List<ProductBarcodeDto>? barcodes = null;
+        if (_productBarcodes)
+        {
+            var rows = await _db.ProductTargetBarcodes.AsNoTracking()
+                .Where(t => t.ProductId == p.Id)
+                .ToListAsync(ct);
+            barcodes = ProductBarcodeRules.Live(p, rows)
+                .Select(t => new ProductBarcodeDto(t.SellerAxisValue, t.Barcode))
+                .ToList();
+        }
 
         return new ProductDto(
             p.Id, p.CategoryId, p.Code, p.Name, p.DefaultPrice,
@@ -894,7 +932,8 @@ public sealed partial class PanelProductsController : ControllerBase
             OrderedVariants(p)
                 .Select(v => new VariantDto(
                     v.Id, v.Axis1Value, v.Axis2Value, v.Barcode, v.IsActive))
-                .ToList());
+                .ToList(),
+            ProductBarcodes: barcodes);
     }
 
     /// <summary>
