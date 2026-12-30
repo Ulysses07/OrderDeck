@@ -289,6 +289,23 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         (await TitleAsync(resp)).Should().Be("barcode-counter-busy");
     }
 
+    // İzleyici eksenli kart otomatik satır almaz, yalnız '' hedefinin numarasını alır:
+    // kayıttaki sayaç yakalaması otomatik satır olmadan da 409 dönmeli (tasarım §5.3 Yarışlar).
+    [Theory]
+    [InlineData("PK_BarcodeCounters")]
+    [InlineData(ProductTargetBarcode.BarcodeIndex)]
+    [InlineData(ProductTargetBarcode.TargetIndex)]
+    public async Task IzleyiciEksenliKart_YalnizHedefNumarasiAlirken_SayacMesgul(string index)
+    {
+        await using var factory = new CounterFaultFactory();
+        var (client, _) = await SeedAsync(factory);
+        factory.Fault.Index = index;
+        factory.Fault.BeforeFailure = () => Task.CompletedTask;
+        var resp = await PostProductAsync(client, "Örnek Elbise", axis1Name: "Beden", axis1Role: 2);
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await TitleAsync(resp)).Should().Be("barcode-counter-busy");
+    }
+
     private sealed class CounterFaultFactory : ApiFactory
     {
         public CounterFault Fault { get; } = new();
