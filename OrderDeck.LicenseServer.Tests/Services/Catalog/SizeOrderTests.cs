@@ -44,6 +44,22 @@ public class SizeOrderTests
             .Should().Equal(g[0], g[3], g[1], g[2]);
     }
 
+    [Fact] public void IkinciEksen_DeBedenKuraliyla()
+    {
+        // Eski Renk × Beden kartında bedenler 2. eksende: düz ordinal (ya da kültürlü) sıra 10, 4, S, XL verirdi.
+        Satir[] rows = [new("Mavi", "XL", Guid.NewGuid()), new("Mavi", "S", Guid.NewGuid()), new("Mavi", "10", Guid.NewGuid()), new("Mavi", "4", Guid.NewGuid())];
+        SizeOrder.Sort(rows, r => r.Bir, r => r.Iki, r => r.Id).Select(r => r.Iki).Should().Equal("S", "XL", "4", "10");
+    }
+
+    [Fact] public void BosDegerler_DigerSinifinBasinda_BosluklarYokSayilir()
+    {
+        // null, boş ve yalnız boşluk normalize hâlde aynı (""): "diğer" sınıfının başında, kendi aralarında giriş sırasıyla.
+        Sirala("S", null!, "", "  ", "Kırmızı", "10").Should().Equal("S", "10", null!, "", "  ", "Kırmızı");
+        // Harf anahtarı boşluksuz: "3 XL" 3XL basamağında; aralık ayırıcısının çevresinde boşluk olabilir.
+        Sirala("4XL", "3 XL", "XXL").Should().Equal("XXL", "3 XL", "4XL");
+        Sirala("40", "36 - 38", "38", "36").Should().Equal("36", "36 - 38", "38", "40");
+    }
+
     [Fact] public void Kultur_TrTrSirayiDegistirmez()
     {
         var onceki = CultureInfo.CurrentCulture;

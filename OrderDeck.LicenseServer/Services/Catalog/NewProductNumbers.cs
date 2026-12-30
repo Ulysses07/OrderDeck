@@ -4,6 +4,10 @@ namespace OrderDeck.LicenseServer.Services.Catalog;
 /// Kartın numaraları, istek başına tek ayırmadan (§6.1.8): beden numaraları ve istenmişse
 /// satıcı ekseni olmayan ürünün <c>''</c> hedefinin ürün barkodu (<see cref="ProductBarcode"/>;
 /// istenmediyse <c>null</c>).
+/// Eski kayıt ve düzenleme yolu da (<c>PanelProductsController.SaveProductAsync</c>, eksensiz kartın otomatik
+/// satırı ve eksik <c>''</c> hedefi) bunu çağırır, o çağrıda da tek ayırmayla: otomatik satır numarasını önce alır,
+/// ürün barkodu ayırmanın sonunda. Böylece eski uçta bir istekteki varyant numarası ürün barkodu yokkenkiyle aynı
+/// kalır; sayaç eksik <c>''</c> hedefi için bir numara daha ilerler (barkod tasarımı §5.3).
 /// </summary>
 public sealed record NewProductNumbers(IReadOnlyList<string> VariantBarcodes, string? ProductBarcode = null)
 {

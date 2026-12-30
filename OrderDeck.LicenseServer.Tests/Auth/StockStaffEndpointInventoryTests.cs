@@ -24,9 +24,9 @@ public class StockStaffEndpointInventoryTests
     /// <summary>
     /// Spec (2026-08-07 stok sistemi): stok elemanı "ürün kartı açar, stok girer,
     /// etiket basar; müşteri, sipariş, ödeme ve ciro bilgilerini göremez".
-    /// Göçteki stok elemanı yalnız <c>catalog</c> + <c>stock</c> ile bu 31 eyleme girer; liste sabittir. Sonradan
-    /// <c>catalog</c> kuralıyla eklenen eylemler listeye bilerek girer: tek ekran ürün girişinin kayıt ucu ve fotoğraf
-    /// adresi (29.12).
+    /// Özgün kapsam 31 eylemdi: göçteki stok elemanı yalnız <c>catalog</c> + <c>stock</c> ile bunlara giriyordu.
+    /// Sonradan <c>catalog</c> kuralıyla eklenen eylemler listeye bilerek girer: tek ekran ürün girişinin kayıt ucu ve
+    /// fotoğraf adresi (29.12).
     /// </summary>
     private static readonly string[] ExpectedOpenEndpoints =
     [
@@ -94,9 +94,9 @@ public class StockStaffEndpointInventoryTests
     ];
 
     /// <summary>
-    /// Y08: stok kapısı ve işareti kalktı, 31 eylem bölüm kurallarına taşındı (21 <c>catalog</c>, 7 <c>stock</c>, 3 ortak
-    /// okuma). Göçteki stok elemanı (<c>catalog</c> + <c>stock</c>) bölüm kurallı eylemlerden tam olarak bu 31'ine girer;
-    /// karar gerçek metadata ve gerçek filtreyle verilir. Ortak oturum kuralları (erişim, ekip, cihaz) bölüm kuralı değildir.
+    /// Y08: stok kapısı ve işareti kalktı, o günün 31 eylemi bölüm kurallarına taşındı (21 <c>catalog</c>, 7
+    /// <c>stock</c>, 3 ortak okuma). Göçteki stok elemanı (<c>catalog</c> + <c>stock</c>) bölüm kurallı eylemlerden
+    /// listedekilere girer, fazlasına girmez; karar gerçek metadata ve gerçek filtreyle verilir. Ortak oturum kuralları (erişim, ekip, cihaz) bölüm kuralı değildir.
     /// Sonradan eklenen <c>catalog</c> eylemleri listeye ve sayılara bilerek girer; test adı bu yüzden sayı taşımaz.
     /// </summary>
     [Fact]

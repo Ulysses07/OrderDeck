@@ -72,8 +72,9 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         var other = await OpenShopAsync(factory);
         var mine = await SeedProductAsync(factory, shop.LicenseId, "Örnek Elbise");
         var theirs = await SeedProductAsync(factory, other.LicenseId, "Örnek Şal");
-        await ExpectAsync(await shop.Owner.PostAsJsonAsync(UploadUrl, new { productId = mine, contentType = "image/jpeg", sizeBytes = 1024 }),
-            new(HttpStatusCode.Conflict, "product-exists", null, "Bu ürün zaten kaydedilmiş. Fotoğrafı ürün sayfasından ekle."));
+        var exists = new Expected(HttpStatusCode.Conflict, "product-exists", null, "Bu ürün zaten kaydedilmiş. Fotoğrafı ürün sayfasından ekle.");
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(UploadUrl, new { productId = mine, contentType = "image/jpeg", sizeBytes = 1024 }), exists);
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(UploadUrl, new { productId = mine, contentType = "image/gif", sizeBytes = 1024 }), exists);   // kart türden önce
         var foreign = await shop.Owner.PostAsJsonAsync(UploadUrl, new { productId = theirs, contentType = "image/png", sizeBytes = 1024 });
         foreign.StatusCode.Should().Be(HttpStatusCode.OK);
         (await foreign.Content.ReadFromJsonAsync<JsonElement>(Web)).GetProperty("objectKey").GetString()
@@ -87,14 +88,17 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         var kimlik = new Expected(HttpStatusCode.BadRequest, "invalid-product-id", "productId", "Kayıt kimliği eksik; ürün kaydedilmedi. Sayfayı yenileyip yeniden dene.");
         await ExpectAsync(await shop.Owner.PostAsJsonAsync(UploadUrl, new { contentType = "image/jpeg", sizeBytes = 1024 }), kimlik);
         await ExpectAsync(await shop.Owner.PostAsJsonAsync(UploadUrl, new { productId = Guid.Empty, contentType = "image/jpeg", sizeBytes = 1024 }), kimlik);
-        await ExpectAsync(await shop.Owner.PostAsJsonAsync(UploadUrl, new { productId = Guid.NewGuid(), contentType = "image/gif", sizeBytes = 1024 }),
-            new(HttpStatusCode.BadRequest, "unsupported-media-type", null, "Yalnız JPEG, PNG ve WebP kabul ediliyor."));
+        var tur = new Expected(HttpStatusCode.BadRequest, "unsupported-media-type", null, "Yalnız JPEG, PNG ve WebP kabul ediliyor.");
+        var boyut = new Expected(HttpStatusCode.BadRequest, "file-too-large", null, "Fotoğraf en çok 5 MB olabilir.");
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(UploadUrl, new { productId = Guid.NewGuid(), contentType = "image/gif", sizeBytes = 1024 }), tur);
         foreach (var size in new[] { 0L, ProductPhotoRules.MaxSizeBytes + 1 })
-            await ExpectAsync(await shop.Owner.PostAsJsonAsync(UploadUrl, new { productId = Guid.NewGuid(), contentType = "image/webp", sizeBytes = size }),
-                new(HttpStatusCode.BadRequest, "file-too-large", null, "Fotoğraf en çok 5 MB olabilir."));
+            await ExpectAsync(await shop.Owner.PostAsJsonAsync(UploadUrl, new { productId = Guid.NewGuid(), contentType = "image/webp", sizeBytes = size }), boyut);
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(UploadUrl, new { productId = Guid.NewGuid(), sizeBytes = 1024 }), tur);   // tür yok
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(UploadUrl, new { productId = Guid.NewGuid(), contentType = "image/jpeg" }), boyut);   // boyut yok
         var (unlicensed, _, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
-        await ExpectAsync(await unlicensed.PostAsJsonAsync(UploadUrl, new { productId = Guid.NewGuid(), contentType = "image/jpeg", sizeBytes = 1024 }),
-            new(HttpStatusCode.BadRequest, "no-active-license", null, "Etkin lisans bulunamadı; ürün kaydedilmedi."));
+        var lisans = new Expected(HttpStatusCode.BadRequest, "no-active-license", null, "Etkin lisans bulunamadı; ürün kaydedilmedi.");
+        await ExpectAsync(await unlicensed.PostAsJsonAsync(UploadUrl, new { productId = Guid.NewGuid(), contentType = "image/jpeg", sizeBytes = 1024 }), lisans);
+        await ExpectAsync(await unlicensed.PostAsJsonAsync(UploadUrl, new { productId = Guid.Empty, contentType = "image/jpeg", sizeBytes = 1024 }), lisans);   // lisans kimlikten önce
     }
 
     [Fact]
@@ -266,6 +270,41 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(alinmis, ("S", null)), "broadcastCode", "NAR")),
             new(HttpStatusCode.Conflict, "broadcast-code-taken", "broadcastCode", $"“NAR” kodu daha önce “{lilaCode} Örnek Elbise Lila” ürününe verilmiş. Başka bir kod yaz."));
         foreach (var id in new[] { kategori, golge, alinmis }) await NothingWrittenAsync(factory, id);
+
+        // Kategorinin tek kiracı bekçisi lisans süzgeci (Product.CategoryId'nin yabancı anahtarında lisans yok): başka
+        // dükkânın var olan kategorisi bu lisansta yok sayılır. Süzgeç eski kayıt ucuyla ortak.
+        var other = await OpenShopAsync(factory);
+        var foreignCategory = await CreateCategoryAsync(other.Owner, "Örnek Kategori");
+        var yabanci = Guid.NewGuid();
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(yabanci, ("S", null)), "categoryId", foreignCategory)),
+            new(HttpStatusCode.BadRequest, "category-not-found", "categoryId", "Seçtiğin kategori silinmiş. Başka bir kategori seç."));
+        await NothingWrittenAsync(factory, yabanci);
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync("/api/panel/products", new { name = "Örnek Etek Yabancı", defaultPrice = 100m, categoryId = foreignCategory }),
+            new(HttpStatusCode.BadRequest, "category-not-found", null, "Kategori bulunamadı."));
+        using var scope = factory.Services.CreateScope();
+        (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().Products.AsNoTracking()
+            .CountAsync(p => p.CategoryId == foreignCategory)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Kayit_DenetimSirasi_DogrulamaSonraKategoriSonraKodSonraFotograf()
+    {
+        var shop = await OpenShopAsync(factory);
+        var lila = await shop.Owner.PostAsJsonAsync(Complete, With(With(Bedenli(Guid.NewGuid(), ("S", null)), "name", "Örnek Elbise Lila"), "broadcastCode", "NAR"));
+        lila.StatusCode.Should().Be(HttpStatusCode.Created);
+        var lilaCode = (await lila.Content.ReadFromJsonAsync<JsonElement>(Web)).GetProperty("code").GetString();
+        var kategori = new Expected(HttpStatusCode.BadRequest, "category-not-found", "categoryId", "Seçtiğin kategori silinmiş. Başka bir kategori seç.");
+        var (adsiz, kategorisiz, fotografli) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        // Saf denetim veritabanı ön denetiminden önce: ad boş ve kategori yok → ad.
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(With(Bedenli(adsiz, ("S", null)), "name", " "), "categoryId", Guid.NewGuid())),
+            new(HttpStatusCode.BadRequest, "missing-name", "name", "Ürün adını yaz."));
+        // Kategori koddan önce: kategori yok ve kod verilmiş → kategori.
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(With(Bedenli(kategorisiz, ("S", null)), "categoryId", Guid.NewGuid()), "broadcastCode", "NAR")), kategori);
+        // Fotoğraf yoklaması ön denetimlerden sonra: kod verilmiş ve fotoğraf depoda yok → kod (yoklama yapılsaydı photo-missing).
+        var key = $"{BroadcastMediaKeys.ProductPhotoPrefix(shop.LicenseId, fotografli)}{Guid.NewGuid():N}.img";
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(With(Bedenli(fotografli, ("S", null)), "broadcastCode", "NAR"), "photos", new JsonArray(Foto(key, null, null)))),
+            new(HttpStatusCode.Conflict, "broadcast-code-taken", "broadcastCode", $"“NAR” kodu daha önce “{lilaCode} Örnek Elbise Lila” ürününe verilmiş. Başka bir kod yaz."));
+        foreach (var id in new[] { adsiz, kategorisiz, fotografli }) await NothingWrittenAsync(factory, id);
     }
 
     [Fact]
@@ -523,8 +562,42 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         faulty.Fault.Arm(_ => Ihlal("IX_ProductPhotos_ObjectKey", 2601), 1, before: () => SeedPhotoAsync(faulty, shop.LicenseId, rival, key));
         await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(photoProduct, ("S", null)), "photos", new JsonArray(Foto(key, null, null)))),
             new(HttpStatusCode.BadRequest, "invalid-photo-key", "photos[0]", "1. fotoğraf bu ürüne ait değil. Çıkarıp yeniden ekle."));
+        faulty.Fault.Attempts.Should().Be(1);
+        foreach (var anahtar in new[] { "PK_Products", "PK_SalesCommandLogs" })                // günlükte satır yok: kimlik başkasında
+        {
+            var id = Guid.NewGuid();
+            faulty.Fault.Arm(_ => Ihlal(anahtar), 1);
+            var resp = await shop.Owner.PostAsJsonAsync(Complete, Bedenli(id, ("S", null)));
+            await ExpectAsync(resp, new(HttpStatusCode.Conflict, "product-id-conflict", null, "Bu kayıt yapılamadı. Kaydet'e yeniden bas."));
+            (await resp.Content.ReadAsStringAsync()).Should().NotContain("\"productId\"", anahtar);
+            faulty.Fault.Attempts.Should().Be(1, anahtar);
+            await NothingWrittenAsync(faulty, id);
+        }
         faulty.Fault.Arm(_ => new DbUpdateException("kayıt düştü", SqlExceptionFactory.Create(547, "Kayıt hatası")), 1);   // emsal PanelProductsControllerTests.SayacKaydindakiIlgisizHata_CakismaOlarakYutulmaz
         await FluentActions.Awaiting(() => shop.Owner.PostAsJsonAsync(Complete, Bedenli(Guid.NewGuid(), ("S", null)))).Should().ThrowAsync<DbUpdateException>();
+    }
+
+    /// <summary>
+    /// Kod indeksi ihlal edildi ama sahibi okunamıyor (satırı yok): kod o arada serbest kalmış olabilir, deneme
+    /// baştan yapılır; tükenirse <c>product-create-busy</c> (Görev 11, kurucunun kararı).
+    /// </summary>
+    [Fact]
+    public async Task Siniflandirma_KodSahibiOkunamazsaBastanDenenir()
+    {
+        await using var faulty = new FaultFactory();
+        var shop = await OpenShopAsync(faulty);
+        Func<LicenseDbContext, Exception> kod = _ => Ihlal("IX_ProductBroadcastCodes_LicenseId_CodeNormalized", 2601);
+        var once = Guid.NewGuid();
+        faulty.Fault.Arm(kod, times: 1);
+        (await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(once, ("S", null)), "broadcastCode", "NAR"))).StatusCode.Should().Be(HttpStatusCode.Created);
+        faulty.Fault.Attempts.Should().Be(2);
+        (await CountsAsync(faulty, once)).Should().Be((1, 1, 0, 1, 0, 1));
+        var always = Guid.NewGuid();
+        faulty.Fault.Arm(kod, times: int.MaxValue);
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(always, ("S", null)), "broadcastCode", "GECE")),
+            new(HttpStatusCode.Conflict, "product-create-busy", null, "Aynı anda başka bir işlem yapıldı; bu ürün kaydedilmedi. Kaydet'e yeniden bas."));
+        faulty.Fault.Attempts.Should().Be(3);
+        await NothingWrittenAsync(faulty, always);
     }
 
     // ---- ortak yardımcılar (ilişkisel testler de kullanır) ----
@@ -598,8 +671,8 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         await db.SaveChangesAsync();
     }
 
-    /// <summary>Karta doğrudan, verilen anahtarla fotoğraf satırı (ayrı kapsamda).</summary>
-    private static async Task SeedPhotoAsync(ApiFactory f, Guid licenseId, Guid productId, string key)
+    /// <summary>Karta doğrudan, verilen anahtarla fotoğraf satırı (ayrı kapsamda; ilişkisel testler de kullanır).</summary>
+    internal static async Task SeedPhotoAsync(ApiFactory f, Guid licenseId, Guid productId, string key)
     {
         using var scope = f.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();

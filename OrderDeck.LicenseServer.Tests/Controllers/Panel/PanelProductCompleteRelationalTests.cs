@@ -98,6 +98,11 @@ public sealed class PanelProductCompleteRelationalTests(SqlServerContainerFixtur
         (await CountsAsync(_factory, productId)).Should().Be((1, 1, 1, 0, 0, 1));
     }
 
+    /// <remarks>
+    /// Bu test tasarımın sırasıyla (önce günlük, sonra kart) da yeşil kalır: kodlu gövdede geç istek kodun sahibini
+    /// kendisi bulup tekrara döner. Okuma sırasını (önce kart, sonra günlük; planın kurucu kararı) asıl sabitleyen
+    /// <see cref="AyniKimlik_GunlukOkumasindanSonraKazananYazar_200"/>'ün kodsuz satırıdır.
+    /// </remarks>
     [Fact]
     public async Task AyniKimlik_TekrarAramasiArasindaKazananYazar_200()
     {
@@ -229,6 +234,42 @@ public sealed class PanelProductCompleteRelationalTests(SqlServerContainerFixtur
         resp.StatusCode.Should().Be(HttpStatusCode.Created, await resp.Content.ReadAsStringAsync());
         _factory.Gate.Injected.Should().Be(1);
         (await CountsAsync(_factory, productId)).Should().Be((1, 1, 1, 0, 0, 1));
+    }
+
+    /// <summary>
+    /// Uygulamanın karşılaştırması "M" ile tam genişlikli "Ｍ"yi ayırır, veritabanı harmanlaması (genişlik duyarsız)
+    /// aynı sayar: bekçi benzersiz beden indeksi. İhlal denenmeden ikinci yazımın yoluyla reddedilir, işlem geri alınır,
+    /// sayaç kıpırdamaz.
+    /// </summary>
+    [Fact]
+    public async Task HarmanlamaTekrari_BedenIndeksiReddeder_HicbirSatirKalmaz()
+    {
+        await OldSellerCardAsync(_shop.Owner, "Örnek Etek", "Siyah");                     // varyantı sayacı açtı
+        var counter = await ReadCounterAsync();
+        var productId = Guid.NewGuid();
+        await ExpectAsync(await _shop.Owner.PostAsJsonAsync(Complete, Bedenli(productId, ("M", 1), ("Ｍ", null))),
+            new(HttpStatusCode.BadRequest, "duplicate-size", "sizes[1].value", "“M” ile “Ｍ” aynı beden sayılıyor. Birini çıkar."));
+        await NothingWrittenAsync(_factory, productId);
+        var after = await ReadCounterAsync();
+        after.Next.Should().Be(counter.Next);
+        after.RowVersion.Should().Equal(counter.RowVersion);
+    }
+
+    /// <summary>
+    /// Fotoğraf anahtarı başka bir kartın satırında (eşzamanlı yazımın sonucu): bekçi anahtarın benzersiz indeksi.
+    /// İhlal denenmeden o öğenin yoluyla reddedilir, hiçbir satır kalmaz.
+    /// </summary>
+    [Fact]
+    public async Task FotografAnahtariAlinmis_IndeksReddeder_HicbirSatirKalmaz()
+    {
+        var rival = await OldSellerCardAsync(_shop.Owner, "Örnek Etek", "Siyah");
+        var productId = Guid.NewGuid();
+        var key = $"{BroadcastMediaKeys.ProductPhotoPrefix(_shop.LicenseId, productId)}{Guid.NewGuid():N}.img";
+        _factory.BroadcastMedia.Seed(key, 1024, "image/jpeg");
+        await SeedPhotoAsync(_factory, _shop.LicenseId, rival.Id, key);
+        await ExpectAsync(await _shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(productId, ("S", 1)), "photos", new JsonArray(Foto(key, null, null)))),
+            new(HttpStatusCode.BadRequest, "invalid-photo-key", "photos[0]", "1. fotoğraf bu ürüne ait değil. Çıkarıp yeniden ekle."));
+        await NothingWrittenAsync(_factory, productId);
     }
 
     /// <summary>Lisansın barkod sayacı: sıradaki numara ve damga (ayrı kapsamda, izlemesiz).</summary>

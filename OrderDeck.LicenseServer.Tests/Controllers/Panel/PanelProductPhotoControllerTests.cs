@@ -4,6 +4,7 @@ using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Catalog;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -156,6 +157,12 @@ public class PanelProductPhotoControllerTests : IClassFixture<ApiFactory>
         var key = (await (await UploadUrlAsync(client, product.Id)).Content.ReadFromJsonAsync<UploadUrlDto>())!.ObjectKey;
         SimulateUpload(key, contentType: "image/gif");
         await ExpectAsync(await AttachAsync(client, product.Id, key), 400, "unsupported-media-type", Tur);
+        foreach (var size in new[] { ProductPhotoRules.MaxSizeBytes + 1, 0L })                // depodaki boyut, ortak kuralla
+        {
+            var sized = (await (await UploadUrlAsync(client, product.Id)).Content.ReadFromJsonAsync<UploadUrlDto>())!.ObjectKey;
+            SimulateUpload(sized, size: size);
+            await ExpectAsync(await AttachAsync(client, product.Id, sized), 400, "file-too-large", "Fotoğraf en çok 5 MB olabilir.");
+        }
     }
 
     [Fact]
