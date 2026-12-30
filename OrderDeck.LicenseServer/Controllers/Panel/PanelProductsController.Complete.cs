@@ -170,7 +170,8 @@ public sealed partial class PanelProductsController
                     else if (CatalogWriteConflict.VariantAxisKey(u)) return Reject(DuplicateSizeFromDatabase(req));
                     else if (CatalogWriteConflict.PhotoKey(u)) return Reject(await PhotoKeyFromDatabaseAsync(req, ct));
                     else if (CatalogWriteConflict.ProductCode(u)) busy = ProductEntryRules.CodeRace;
-                    else if (CatalogWriteConflict.Counter(u) || CatalogWriteConflict.Barcode(u)) busy = ProductEntryRules.CounterBusy;
+                    else if (CatalogWriteConflict.Counter(u) || CatalogWriteConflict.Barcode(u) || CatalogWriteConflict.ProductBarcode(u))
+                        busy = ProductEntryRules.CounterBusy;
                 }
                 if (busy is null && PersonBalance.IsDeadlock(ex)) busy = ProductEntryRules.CreateBusy;
                 if (busy is null) throw;
@@ -224,9 +225,10 @@ public sealed partial class PanelProductsController
     /// <summary>
     /// Bir yazım denemesi (§6.1.6). <c>now</c> bu denemede alınır; ürün kimliği üstünde Exclusive yapı kilidi
     /// alınamazsa (aynı kimlikle başka bir istek sürüyor) <c>false</c>. SK işlemin içinde okunur; barkod numaraları
-    /// <b>tek</b> ayırmadan, bedenlere istek sırasıyla. Kart bedenleri, kodu ve fotoğraflarıyla gezinme listeleri
-    /// üzerinden tek <c>Add</c>'le eklenir; hareketler ve istek günlüğü kendi kümelerine. Tek <c>SaveChanges</c>, sonra
-    /// commit. Kayıt hatası dışarı fırlar.
+    /// <b>tek</b> ayırmadan: bedenlere istek sırasıyla, <c>''</c> hedefinin ürün barkodu ayırmanın sonunda (§6.1.8).
+    /// Kart bedenleri, kodu, fotoğrafları ve ürün barkodu satırıyla gezinme listeleri üzerinden tek <c>Add</c>'le
+    /// eklenir; hareketler ve istek günlüğü kendi kümelerine. Tek <c>SaveChanges</c>, sonra commit. Kayıt hatası
+    /// dışarı fırlar.
     /// </summary>
     /// <remarks>
     /// Beden, kod ve fotoğraf satırlarının <c>LicenseId</c>'sinin yabancı anahtarı yok: unutulursa SQL sessizce
@@ -247,7 +249,8 @@ public sealed partial class PanelProductsController
 
         // Validate'ten geçti: bedenliyse liste dolu ve öğeler boş değil, ad ve fiyat var.
         var hasSizes = req.HasSizes!.Value;
-        var numbers = await NewProductNumbers.AllocateAsync(_barcodes, licenseId, hasSizes ? req.Sizes!.Count : 1, ct);
+        var numbers = await NewProductNumbers.AllocateAsync(
+            _barcodes, licenseId, hasSizes ? req.Sizes!.Count : 1, withProductBarcode: true, ct);
 
         var product = new Product
         {
@@ -328,6 +331,10 @@ public sealed partial class PanelProductsController
                 SortOrder = i,
                 CreatedAt = now,
             });
+
+        // Ürün barkodu (barkod tasarımı §5.3): uç satıcı ekseni kuramaz, hedef hep ''. Bedensizde de otomatik satırın
+        // numarası ürün barkodu yapılmaz; ayrı numaradır.
+        product.TargetBarcodes.Add(ProductBarcodeRules.NewRow(product, null, numbers.ProductBarcode!, now));
 
         // Çocuklar yalnız gezinme listelerinde: ayrıca DbSet'e eklenmez (yanıtta çift satır tuzağı, SaveProductAsync).
         _db.Products.Add(product);

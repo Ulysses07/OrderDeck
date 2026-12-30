@@ -156,7 +156,9 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
             .Should().Be((shop.LicenseId, Guid.Empty, "product-create", "applied", product.CreatedAt));
         log.ResultJson.Should().Be($"{{\"productId\":\"{productId}\"}}");
         log.RequestHash.Should().Equal(ProductEntryRules.Digest(JsonSerializer.Deserialize<CompleteProductRequest>(body.ToJsonString(), Web)!));
-        (await db.BarcodeCounters.AsNoTracking().SingleAsync(c => c.LicenseId == shop.LicenseId)).Next.Should().Be(5);
+        (await db.BarcodeCounters.AsNoTracking().SingleAsync(c => c.LicenseId == shop.LicenseId)).Next.Should().Be(6);
+        (await db.ProductTargetBarcodes.AsNoTracking().SingleAsync(t => t.ProductId == productId)).Should().BeEquivalentTo(new
+            { LicenseId = shop.LicenseId, SellerAxisName = "", SellerAxisValue = (string?)null, SellerAxisValueNorm = "", Barcode = BarcodeAllocator.Format(5), product.CreatedAt });
     }
 
     [Fact]
@@ -172,7 +174,10 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         (await db.ProductVariants.AsNoTracking().Where(v => v.ProductId == sayili || v.ProductId == sifir).OrderBy(v => v.Barcode)
             .Select(v => new { v.ProductId, v.Axis1Value, v.Barcode, v.IsActive }).ToListAsync()).Should().Equal(
             new { ProductId = sayili, Axis1Value = (string?)null, Barcode = BarcodeAllocator.Format(1), IsActive = true },
-            new { ProductId = sifir, Axis1Value = (string?)null, Barcode = BarcodeAllocator.Format(2), IsActive = true });
+            new { ProductId = sifir, Axis1Value = (string?)null, Barcode = BarcodeAllocator.Format(3), IsActive = true });
+        (await db.ProductTargetBarcodes.AsNoTracking().Where(t => t.ProductId == sayili || t.ProductId == sifir).OrderBy(t => t.Barcode)
+            .Select(t => new { t.ProductId, t.Barcode }).ToListAsync())
+            .Should().Equal(new { ProductId = sayili, Barcode = BarcodeAllocator.Format(2) }, new { ProductId = sifir, Barcode = BarcodeAllocator.Format(4) });
         (await db.StockMovements.AsNoTracking().Where(m => m.ProductId == sayili || m.ProductId == sifir).ToListAsync())
             .Should().ContainSingle().Which.Should().BeEquivalentTo(new { ProductId = sayili, ProductVariantId = (Guid?)null, Quantity = 6, Reason = StockMovementReason.Entry });
     }
@@ -470,6 +475,8 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         { "sayaç damgası", db => new DbUpdateConcurrencyException("sayaç", db.ChangeTracker.Entries<BarcodeCounter>().Select(e => (IUpdateEntry)e.GetInfrastructure()).ToList()), "barcode-counter-busy" },
 #pragma warning restore EF1001
         { "barkod", _ => Ihlal("IX_ProductVariants_LicenseId_Barcode", 2601), "barcode-counter-busy" },
+        { "ürün barkodu", _ => Ihlal(ProductTargetBarcode.BarcodeIndex, 2601), "barcode-counter-busy" },
+        { "ürün barkodu hedefi", _ => Ihlal(ProductTargetBarcode.TargetIndex, 2601), "barcode-counter-busy" },
         { "kilitlenme ioe-db", _ => Kilitlenme("ioe-db"), "product-create-busy" },
         { "kilitlenme db", _ => Kilitlenme("db"), "product-create-busy" },
         { "kilitlenme ioe", _ => Kilitlenme("ioe"), "product-create-busy" },
@@ -661,9 +668,14 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
             await db.SalesCommandLogs.CountAsync(c => c.CommandId == productId));
     }
 
-    /// <summary>Ret hiçbir şey yazmadı: altı sayım da 0.</summary>
+    /// <summary>Ret hiçbir şey yazmadı: altı sayım da 0, ürün barkodu satırı da yok.</summary>
     internal static async Task NothingWrittenAsync(ApiFactory f, Guid productId)
-        => (await CountsAsync(f, productId)).Should().Be((0, 0, 0, 0, 0, 0));
+    {
+        (await CountsAsync(f, productId)).Should().Be((0, 0, 0, 0, 0, 0));
+        using var scope = f.Services.CreateScope();
+        (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().ProductTargetBarcodes
+            .CountAsync(t => t.ProductId == productId)).Should().Be(0);
+    }
 
     /// <summary>Sahibin kategori ucuyla kök kategori.</summary>
     internal static async Task<Guid> CreateCategoryAsync(HttpClient owner, string name)
