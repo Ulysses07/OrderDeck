@@ -204,9 +204,9 @@ public sealed partial class PanelProductsController : ControllerBase
                 && c.Path.StartsWith(path)));
         }
 
-        // Eşleşme satış aramasıyla ortak kuraldır (ad, SK kodu, tam varyant barkodu).
+        // Eşleşme satış aramasıyla ortak kuraldır (ad, SK kodu, tam varyant barkodu, canlı ürün barkodu).
         if (!string.IsNullOrWhiteSpace(q))
-            query = ProductSearch.Match(query, licenseId.Value, q);
+            query = await ProductSearch.MatchAsync(_db, query, licenseId.Value, q, ct);
 
         var total = await query.CountAsync(ct);
 

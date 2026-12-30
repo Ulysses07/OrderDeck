@@ -298,10 +298,11 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
 
     /// <summary>
     /// "Ürün ekle" araması: müşterinin lisansında, arşivsiz, katalog listesiyle aynı eşleşme
-    /// (<see cref="ProductSearch.Match"/>: ad, SK kodu, tam varyant barkodu), kod sırasıyla en çok
+    /// (<see cref="ProductSearch.MatchAsync"/>: ad, SK kodu, tam varyant barkodu, canlı ürün barkodu), kod sırasıyla en çok
     /// <see cref="MaxSaleProducts"/> ürün. Yalnız <c>orders</c> ister; katalog ve stok listesinin <c>view</c> kuralı bu
     /// uca uygulanmaz. Eksensizlik <see cref="StockKeyPolicy"/>'dendir (satış da onu uygular): eksensiz üründe varyant
-    /// dizisi boştur. Barkod eşleşmesi yalnız etkin varyantı seçer.
+    /// dizisi boştur. Barkod eşleşmesi yalnız etkin varyantı seçer. Ürün barkodu varyant seçmez (<c>matchedVariantId</c>
+    /// boş, bedeni panel sorar) ve çok renkli kartın varyantlarını daraltmaz; numara yanıtta yok.
     /// </summary>
     [HttpGet("{customerId}/sale-products")]
     [PanelAccess(PanelSection.Orders)]
@@ -321,7 +322,7 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
             return NotFound();
         var licenseId = located.LicenseId;
 
-        var products = await ProductSearch.Match(_db.Products.AsNoTracking(), licenseId, term)
+        var products = await (await ProductSearch.MatchAsync(_db, _db.Products.AsNoTracking(), licenseId, term, ct))
             .Where(p => !p.IsArchived)
             .OrderBy(p => p.Code)
             .Take(MaxSaleProducts)

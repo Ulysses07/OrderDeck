@@ -232,6 +232,20 @@ public sealed class PanelProductBarcodesTests(ProductBarcodesApiFactory factory)
         states.Should().Equal(EntityState.Modified);
     }
 
+    [Fact]
+    public async Task Arama_SifirlariDusmusNumara_UrunBarkoduSayilmaz()
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        var plain = await SeedProductAsync(shop.LicenseId, "ESKI-SAL", "Örnek Şal");
+        await SeedRowsAsync(shop.LicenseId, plain, ("", null, 57));
+        var blouse = await CreateAsync(shop.Owner, "Örnek Bluz", "Beden", 2);
+        (await AddAsync(shop.Owner, Id(blouse), "S", barcode: "57")).StatusCode.Should().Be(HttpStatusCode.Created);
+        async Task<Guid[]> ListAsync(string q) => (await shop.Owner.GetFromJsonAsync<JsonElement>($"/api/panel/products?q={Uri.EscapeDataString(q)}"))
+            .GetProperty("items").EnumerateArray().Select(r => r.GetProperty("id").GetGuid()).ToArray();
+        (await ListAsync("57")).Should().Equal(Id(blouse));
+        (await ListAsync(BarcodeAllocator.Format(57))).Should().Equal(plain);
+    }
+
     // ---- dosyaya özel yardımcılar (HTTP olanlar sahip istemcisiyle; beden ekleme isActive = true) ----
 
     /// <summary>Yanıt gövdesinin <c>id</c> alanı (kart ya da beden).</summary>
