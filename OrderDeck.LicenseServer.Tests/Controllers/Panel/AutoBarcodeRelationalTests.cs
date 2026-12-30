@@ -345,6 +345,113 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
         (await CounterAsync(db)).Next.Should().Be(3);
     }
 
+    [Fact]
+    public async Task HedefNumarasiVeElleBedenBarkodu_AyniAnda_IkiTablodaTekNumara()
+    {
+        var colored = await CreateAsync("Örnek Etek", withAxis: true);
+        var sized = await CreateAsync("Örnek Elbise", withAxis: true, viewer: true);           // '' hedefi 1
+        var size = (await (await _client.PostAsJsonAsync($"{Products}/{sized.Id}/variants", new { axis1Value = "S", isActive = true }))
+            .Content.ReadFromJsonAsync<VariantRow>())!;                                         // 2; sayaçta sıradaki 3
+        var contested = BarcodeAllocator.Format(3);
+        var results = await RaceAsync(
+            () => _client.PostAsJsonAsync($"{Products}/{colored.Id}/variants", new { axis1Value = "Siyah", isActive = true, barcode = $"EL-{Guid.NewGuid():N}"[..14] }),
+            () => _client.PutAsJsonAsync($"{Products}/{sized.Id}/variants/{size.Id}", new { axis1Value = "S", isActive = true, barcode = contested }),
+            (a, b) => (a.CounterState, b.CounterState).Should().Be((EntityState.Modified, EntityState.Modified)));
+        results.Select(r => r.StatusCode).Should().ContainSingle(s => s == HttpStatusCode.Conflict)
+            .And.Contain(s => s == HttpStatusCode.Created || s == HttpStatusCode.OK);
+        (await results.Single(r => r.StatusCode == HttpStatusCode.Conflict).Content.ReadFromJsonAsync<ProblemDetails>())!.Title.Should().Be("barcode-counter-busy");
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var all = (await db.ProductVariants.Where(v => v.LicenseId == _licenseId).Select(v => v.Barcode).ToListAsync())
+            .Concat(await db.ProductTargetBarcodes.Where(t => t.LicenseId == _licenseId).Select(t => t.Barcode).ToListAsync()).ToList();
+        all.Should().OnlyHaveUniqueItems().And.ContainSingle(b => b == contested);
+    }
+
+    // Güncellemede elle yazılan 10 haneli beden barkodu yineleme denetimini geçer; kaydından önce aynı numara başka
+    // kartın yeni rengine verilir. Sayaç satırı denetimden ÖNCE okunduğu için güncelleme sayaçta çakışır, numara iki
+    // tabloda doğmaz (tasarım §5.13). Güncelleme numara ayırmaz (bedenin satıcı değeri aynı), sayaca tek yazımı
+    // dokunuştur. Satıcı ekseni ikinci eksendeyken izleyici değeri de değişir: satıcı değeri yanlış eksenden okunsaydı
+    // güncelleme numara ayırırdı. Dokunuş silinse ya da denetimden sonraya kaysa güncelleme geçer ve numara iki tabloda
+    // kalır; yakalama ayırmaya daralsa hata 500 olur.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ElleOnHaneliBarkodGuncellemesi_DenetimdenSonraHedefeVerilir_SayacMesgul(bool sellerOnAxis2)
+    {
+        var colored = await CreateAsync("Örnek Etek", withAxis: true);                      // Renk satıcı, numara almaz
+        Guid cardId;
+        VariantRow size;
+        if (sellerOnAxis2)
+        {
+            // Beden izleyici (1), Renk satıcı (2): kart numara almaz; beden 1, Siyah hedefi 2.
+            var created = await _client.PostAsJsonAsync(Products, new
+            {
+                name = "Örnek Elbise", defaultPrice = 1m, axis1Name = "Beden", axis1Role = 2, axis2Name = "Renk", axis2Role = 1,
+            });
+            created.StatusCode.Should().Be(HttpStatusCode.Created);
+            cardId = (await created.Content.ReadFromJsonAsync<ProductRow>())!.Id;
+            size = (await (await _client.PostAsJsonAsync($"{Products}/{cardId}/variants",
+                new { axis1Value = "S", axis2Value = "Siyah", isActive = true })).Content.ReadFromJsonAsync<VariantRow>())!;
+        }
+        else
+        {
+            cardId = (await CreateAsync("Örnek Elbise", withAxis: true, viewer: true)).Id;    // '' hedefi 1
+            size = (await (await _client.PostAsJsonAsync($"{Products}/{cardId}/variants",
+                new { axis1Value = "S", isActive = true })).Content.ReadFromJsonAsync<VariantRow>())!;   // 2
+        }
+        var contested = BarcodeAllocator.Format(3);                                             // iki kurulumda da sayaçta sıradaki
+
+        var writes = new ConcurrentQueue<PendingWrite>();
+        var checkedValue = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _factory.Probe.BeforeWrite = write => { writes.Enqueue(write); return Task.CompletedTask; };
+        _factory.Probe.AfterRead = async command =>
+        {
+            // Elle değerin ürün barkodu denetimi: bu istekte o değerle ProductTargetBarcodes'a giden tek sorgu.
+            if (!command.CommandText.Contains("[ProductTargetBarcodes]", StringComparison.Ordinal)
+                || !command.Parameters.Cast<DbParameter>().Any(p => contested.Equals(p.Value)))
+                return;
+            _factory.Probe.AfterRead = null;
+            checkedValue.SetResult();
+            await release.Task.WaitAsync(Limit);
+        };
+
+        var update = _client.PutAsJsonAsync($"{Products}/{cardId}/variants/{size.Id}", sellerOnAxis2
+            ? new { axis1Value = "M", axis2Value = (string?)"Siyah", isActive = true, barcode = contested }
+            : new { axis1Value = "S", axis2Value = (string?)null, isActive = true, barcode = contested });
+        try
+        {
+            await checkedValue.Task.WaitAsync(Limit);
+            // Denetim geçti, kayıt bekliyor: yeni renk sayaçtan sıradaki numarayı alır ve kaydedilir.
+            var color = await _client.PostAsJsonAsync($"{Products}/{colored.Id}/variants",
+                new { axis1Value = "Siyah", isActive = true, barcode = $"EL-{Guid.NewGuid():N}"[..14] });
+            color.StatusCode.Should().Be(HttpStatusCode.Created, await color.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            _factory.Probe.AfterRead = null;
+            release.TrySetResult();
+        }
+
+        var resp = await update.WaitAsync(Limit);
+        _factory.Probe.BeforeWrite = null;
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict, await resp.Content.ReadAsStringAsync());
+        (await resp.Content.ReadFromJsonAsync<ProblemDetails>())!.Title.Should().Be("barcode-counter-busy");
+        writes.Select(w => w.ProductId).Should().Equal(colored.Id, cardId);
+        writes.Select(w => w.CounterState).Should().Equal(EntityState.Modified, EntityState.Modified);
+        writes.Select(w => w.Next).Should().Equal(4, 3);                                     // güncelleme ayırmadı, dokundu
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.ProductTargetBarcodes.SingleAsync(t => t.ProductId == colored.Id)).Barcode.Should().Be(contested);
+        (await db.ProductTargetBarcodes.Where(t => t.ProductId == cardId).Select(t => t.Barcode).ToListAsync())
+            .Should().Equal(BarcodeAllocator.Format(sellerOnAxis2 ? 2 : 1));
+        (await db.ProductVariants.SingleAsync(v => v.Id == size.Id)).Barcode.Should().Be(size.Barcode);
+        var all = (await db.ProductVariants.Where(v => v.LicenseId == _licenseId).Select(v => v.Barcode).ToListAsync())
+            .Concat(await db.ProductTargetBarcodes.Where(t => t.LicenseId == _licenseId).Select(t => t.Barcode).ToListAsync()).ToList();
+        all.Should().OnlyHaveUniqueItems().And.ContainSingle(b => b == contested);
+        (await CounterAsync(db)).Next.Should().Be(4);
+    }
+
     private sealed record VariantRow(Guid Id, string Barcode);
     private sealed record ProductRow(Guid Id, string Code, VariantRow[] Variants);
 

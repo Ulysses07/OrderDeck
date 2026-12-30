@@ -365,10 +365,24 @@ public sealed class PanelProductVariantsController : ControllerBase
         // geri-doldurmaya ait. Güncelleme yolu böylece saf kalıyor: yalnız
         // ÇAĞIRANIN istediğini yapıyor, yan etkiyle veri onarmıyor. Aksi hâlde
         // "sadece IsActive'i kapat" isteği sessizce barkod da atardı.
+        //
+        // Bugünkü değer aynen geldiyse (panel PUT'u barkodu hep gönderir; bedeni
+        // pasife alma yayında en sık yazım) dala girilmez ve sayaca dokunulmaz:
+        // eşzamanlı numara verme bu güncellemeyi 409'a düşürmez. Değişen elle
+        // değer 10 haneli saf sayıysa sayaç satırı da bu kayıtta yazılır (tasarım
+        // §5.13; gerekçe Create'te). Dokunuş yineleme denetiminden ÖNCE: sayaç
+        // satırı sonra okunsaydı arada kaydedilen bir ayırmayı ne denetim ne kayıt
+        // görürdü (BarcodeAllocator sınıf notu).
         var requestedBarcode = Trim(req.Barcode);
+        string? manual = null;
+        var touched = false;
         if (requestedBarcode is not null
             && !string.Equals(requestedBarcode, variant.Barcode, StringComparison.Ordinal))
         {
+            manual = requestedBarcode;
+            touched = BarcodeAllocator.IsCounterFormat(requestedBarcode);
+            if (touched) await _barcodes.TouchAsync(product.LicenseId, ct);
+
             if (await CheckManualBarcodeAsync(product.LicenseId, requestedBarcode, ct) is { } invalid)
                 return invalid;
 
@@ -401,6 +415,7 @@ public sealed class PanelProductVariantsController : ControllerBase
         // Aynı SaveChanges içinde: ayrı bir kaydetme, arada düşen bir istekte
         // kodu sahipsiz bırakırdı.
         var newSellerNorm = SearchNormalizer.Normalize(product.SellerAxisValueOf(variant));
+        var allocated = 0;
         if (product.SellerAxis != 0
             && oldSellerNorm.Length > 0
             && !string.Equals(oldSellerNorm, newSellerNorm, StringComparison.Ordinal))
@@ -410,10 +425,10 @@ public sealed class PanelProductVariantsController : ControllerBase
                 && string.Equals(
                     SearchNormalizer.Normalize(product.SellerAxisValueOf(v)),
                     oldSellerNorm, StringComparison.Ordinal));
+            var newSellerValue = product.SellerAxisValueOf(variant);
 
             if (!stillUsed)
             {
-                var newSellerValue = product.SellerAxisValueOf(variant);
                 // LicenseId süzgeci burada gereksiz — ürün sahiplik kontrolünden
                 // geçti ve ProductId kiracıyı zaten belirliyor. Yine de duruyor:
                 // bu depoda yayın kodu sorguları İSTİSNASIZ kiracıyla süzülüyor
@@ -430,11 +445,53 @@ public sealed class PanelProductVariantsController : ControllerBase
                             oldSellerNorm, StringComparison.Ordinal))
                         codeRow.SellerAxisValue = newSellerValue;
             }
+
+            // Ürün barkodu satırı (tasarım §5.4), aynı SaveChanges içinde. Yeni
+            // değerin satırı yoksa: eski değerde başka varyant kalmadıysa eski
+            // satır taşınır (numara ve eksen adı aynı; norm SyncDerivedColumns'ta),
+            // kaldıysa yeni değer yeni numara alır. Yeni değerin satırı varsa
+            // dokunulmaz; eski satır yetim kalır. Hiçbir satır silinmez.
+            // Satırlar izlemeli ve bellekte karşılaştırılır: hedef anahtarının
+            // sütunları BIN2, SQL'de hiçbir sütunla karşılaştırılmaz.
+            var name = ProductBarcodeRules.SellerAxisNameOf(product);
+            var rows = await _db.ProductTargetBarcodes
+                .Where(t => t.LicenseId == product.LicenseId && t.ProductId == product.Id)
+                .ToListAsync(ct);
+            var oldRow = rows.FirstOrDefault(r =>
+                r.SellerAxisName == name && r.SellerAxisValueNorm == oldSellerNorm);
+            var newRow = rows.FirstOrDefault(r =>
+                r.SellerAxisName == name && r.SellerAxisValueNorm == newSellerNorm);
+
+            if (newRow is null)
+            {
+                if (!stillUsed && oldRow is not null)
+                {
+                    oldRow.SellerAxisValue = newSellerValue;
+                }
+                else
+                {
+                    // İstek başına tek ayırma; değişen elle değer ayrılmış sayılır,
+                    // hedef numarası onu atlar.
+                    var numbers = await _barcodes.AllocateAsync(
+                        product.LicenseId, 1, manual is null ? [] : [manual], ct);
+                    allocated = numbers.Count;
+                    _db.ProductTargetBarcodes.Add(
+                        ProductBarcodeRules.NewRow(product, newSellerValue, numbers[0], now));
+                }
+            }
         }
 
         try
         {
             await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex) when ((allocated > 0 || touched)
+            && (CatalogWriteConflict.Counter(ex) || CatalogWriteConflict.ProductBarcode(ex)))
+        {
+            // Ayırma ya da dokunuş varsa sayaç satırı ya da ürün barkodu indeksi
+            // eşzamanlı bir yazıcıyla çakışabilir; kaybedene tekrar dene (tasarım
+            // §5.3 Yarışlar).
+            return CounterBusy(ex);
         }
         catch (DbUpdateException ex) when (CatalogWriteConflict.Variant(ex))
         {

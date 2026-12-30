@@ -154,6 +154,54 @@ public sealed class PanelProductBarcodesTests(ProductBarcodesApiFactory factory)
         (await NextAsync(shop.LicenseId)).Should().Be(7);
     }
 
+    [Fact]
+    public async Task AdDegisimi_SatiriTasir_VarOlanaTasimaz_EskiDegerKullanimdaysaYeniNumara()
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        var card = await CreateAsync(shop.Owner, "Örnek Elbise", "Renk", 1, "Beden", 2);
+        var made = await (await BulkAsync(shop.Owner, Id(card), ("Kırmızı", "S", null), ("Kırmızı", "M", null), ("Mavi", "S", null)))
+            .Content.ReadFromJsonAsync<JsonElement>();                                         // bedenler 1–3; Kırmızı 4, Mavi 5
+        Guid V(int i) => made.GetProperty("variants")[i].GetProperty("id").GetGuid();
+        string B(int i) => made.GetProperty("variants")[i].GetProperty("barcode").GetString()!;
+        (await PutVariantAsync(shop.Owner, Id(card), V(2), "Lacivert", "S", true, B(2))).StatusCode.Should().Be(HttpStatusCode.OK); // taşınır
+        (await PutVariantAsync(shop.Owner, Id(card), V(0), "Yeşil", "S", true, B(0))).StatusCode.Should().Be(HttpStatusCode.OK);    // Kırmızı M'de: yeni
+        (await PutVariantAsync(shop.Owner, Id(card), V(0), "Lacivert", "M", true, B(0))).StatusCode.Should().Be(HttpStatusCode.OK); // var olana: yetim
+        (await RowsAsync(Id(card))).Should().Equal(("Renk", "Kırmızı", BarcodeAllocator.Format(4)), ("Renk", "Lacivert", BarcodeAllocator.Format(5)),
+            ("Renk", "Yeşil", BarcodeAllocator.Format(6)));
+        (await NextAsync(shop.LicenseId)).Should().Be(7);
+    }
+
+    [Fact]
+    public async Task Guncelleme_ElleBarkodUrunBarkodunaEsitse409()
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        await CreateAsync(shop.Owner, "Örnek Şal");                                       // '' hedefi Format(2)
+        var colored = await CreateAsync(shop.Owner, "Örnek Etek", "Renk", 1);
+        var size = await (await AddAsync(shop.Owner, Id(colored), "Siyah")).Content.ReadFromJsonAsync<JsonElement>();   // beden 3, hedef 4
+        var taken = BarcodeAllocator.Format(2);
+        await ExpectAsync(await PutVariantAsync(shop.Owner, Id(colored), Id(size), "Siyah", null, true, taken), 409, "barcode-is-product-barcode",
+            $"'{taken}' bir ürünün barkodu; varyanta verilemez. Başka bir barkod yaz ya da boş bırak.");
+        (await GetAsync(shop.Owner, Id(colored))).GetProperty("variants")[0].GetProperty("barcode").GetString().Should().Be(BarcodeAllocator.Format(3));
+    }
+
+    [Fact]
+    public async Task Pasiflestirme_DegismeyenBarkodla_SayacaYazmaz_YeniElleOnHaneliDokunur()
+    {
+        await using var watched = new CounterWatchFactory();
+        var shop = await PanelProductCompleteTests.OpenShopAsync(watched);
+        var colored = await CreateAsync(shop.Owner, "Örnek Etek", "Renk", 1);
+        var size = await (await AddAsync(shop.Owner, Id(colored), "Siyah")).Content.ReadFromJsonAsync<JsonElement>();
+        var states = new List<EntityState>();
+        Task Capture(DbContext ctx) { states.AddRange(ctx.ChangeTracker.Entries<BarcodeCounter>().Select(e => e.State)); return Task.CompletedTask; }
+        watched.Hook.Once(Capture);
+        (await PutVariantAsync(shop.Owner, Id(colored), Id(size), "Siyah", null, false, size.GetProperty("barcode").GetString()))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        states.Should().BeEmpty("beden pasife alınırken aynı barkod sayaca dokunmaz");
+        watched.Hook.Once(Capture);
+        (await PutVariantAsync(shop.Owner, Id(colored), Id(size), "Siyah", null, false, BarcodeAllocator.Format(9))).StatusCode.Should().Be(HttpStatusCode.OK);
+        states.Should().Equal(EntityState.Modified);
+    }
+
     // ---- dosyaya özel yardımcılar (HTTP olanlar sahip istemcisiyle; beden ekleme isActive = true) ----
 
     /// <summary>Yanıt gövdesinin <c>id</c> alanı (kart ya da beden).</summary>
@@ -285,5 +333,14 @@ public sealed class PanelProductBarcodesTests(ProductBarcodesApiFactory factory)
             Barcode = BarcodeAllocator.Format(r.N), CreatedAt = now,
         }));
         await db.SaveChangesAsync();
+    }
+
+    /// <summary>Kayıt kancalı fabrika: <see cref="RaceSaveHook.Once(Func{DbContext, Task})"/> kaydedilmekte olan
+    /// bağlamın sayaç satırını görür (dokunuş var mı, yok mu).</summary>
+    private sealed class CounterWatchFactory : ApiFactory
+    {
+        public RaceSaveHook Hook { get; } = new();
+
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook);
     }
 }

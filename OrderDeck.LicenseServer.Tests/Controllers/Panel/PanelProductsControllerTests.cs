@@ -396,6 +396,25 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         (await db.BarcodeCounters.SingleAsync(c => c.LicenseId == licenseId)).Next.Should().Be(2);
     }
 
+    [Theory]
+    [InlineData("elle")]
+    [InlineData("ad")]
+    public async Task VaryantGuncelleme_SayacCakismasi_SayacMesgul(string path)
+    {
+        await using var factory = new CounterFaultFactory();
+        var (client, _) = await SeedAsync(factory);
+        var card = await CreateProductAsync(client, "Örnek Elbise", axis1Name: "Renk", axis1Role: 1, axis2Name: "Beden", axis2Role: 2);
+        var made = await client.PostAsJsonAsync($"/api/panel/products/{card.Id}/variants/bulk", new { items = new[]
+            { new { axis1Value = "Siyah", axis2Value = "S", isActive = true }, new { axis1Value = "Siyah", axis2Value = "M", isActive = true } } });
+        var small = (await made.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("variants")[0];
+        factory.Fault.BeforeFailure = () => Task.CompletedTask;
+        var resp = await client.PutAsJsonAsync($"/api/panel/products/{card.Id}/variants/{small.GetProperty("id").GetGuid()}", path == "elle"
+            ? new { axis1Value = "Siyah", axis2Value = "S", isActive = true, barcode = (string?)BarcodeAllocator.Format(9) }
+            : new { axis1Value = "Beyaz", axis2Value = "S", isActive = true, barcode = small.GetProperty("barcode").GetString() });
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await TitleAsync(resp)).Should().Be("barcode-counter-busy");
+    }
+
     private sealed class CounterFaultFactory : ApiFactory
     {
         public CounterFault Fault { get; } = new();
