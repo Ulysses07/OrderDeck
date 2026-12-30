@@ -339,6 +339,8 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Backup.BackupOrphanCleanupJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.BroadcastPosts.BroadcastPostCleanupJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Catalog.ProductPhotoOrphanCleanupJob>();
+        // Eksik ürün barkodlarını tamamlayan iş (ürün barkodu tasarımı §5.7); takvim ScheduleProductBarcodeJobs'ta.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeRepairJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Catalog.BarcodeAllocator>();
         builder.Services.AddHttpContextAccessor();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Audit.IAuditService,
@@ -1393,6 +1395,9 @@ public class Program
             // İade bildirimi (dakikada bir): takvim ve gerekçe ScheduleReturnJobs'ta.
             ScheduleReturnJobs(manager);
 
+            // Ürün barkodu onarımı (05:28 UTC + açılışta bir kez): takvim ve gerekçe ScheduleProductBarcodeJobs'ta.
+            ScheduleProductBarcodeJobs(manager, scope.ServiceProvider.GetRequiredService<IBackgroundJobClient>());
+
             // Ürün fotoğrafı mutabakatı — R2'de kalmış yetim nesneleri süpürür.
             // Ürün silme ucundaki inline silme yetmiyor: Attach edilmeden yüklenen
             // dosyalar DB'ye hiç yazılmıyor, lisans cascade'i o uçtan geçmiyor.
@@ -1685,6 +1690,23 @@ public class Program
             OrderDeck.LicenseServer.Services.Returns.ReturnNotificationJob.JobId,
             j => j.RunAsync(CancellationToken.None),
             OrderDeck.LicenseServer.Services.Returns.ReturnNotificationJob.Cron);
+
+    /// <summary>
+    /// Ürün barkodu onarımının Hangfire takvimi (ürün barkodu tasarımı §5.7; UTC). <c>product-barcode-repair</c> günde bir,
+    /// 05:28'de: yayın penceresi (TR 20:00–01:00) dışında; mevcut günlük işlerin, 5 dakikalık ızgaranın, kargo tıklarının
+    /// (<c>1-59/5</c>) ve saatlik :02/:07/:12/:13/:25 işlerinin dakikalarına denk gelmez. Eksik hedef yalnız geri alma
+    /// penceresinde ya da özellikten önce doğar; günlük sıklık yeter. Ayrıca açılışta bir kez kuyruğa alınır
+    /// (<see cref="ScheduleSalesSyncJobs"/> emsali): deploy'dan önce açılmış kartlar bir gün beklemesin. Kuyruğa almak
+    /// yalnız bir kayıttır; iş arka planda koşar, açılışı bekletmez.
+    /// </summary>
+    public static void ScheduleProductBarcodeJobs(IRecurringJobManager manager, IBackgroundJobClient jobs)
+    {
+        manager.AddOrUpdate<OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeRepairJob>(
+            OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeRepairJob.JobId,
+            j => j.RunAsync(CancellationToken.None),
+            OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeRepairJob.Cron);
+        jobs.Enqueue<OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeRepairJob>(j => j.RunAsync(CancellationToken.None));
+    }
 
     /// <summary>
     /// Banka işlerinin Hangfire takvimi (saatler UTC — Hangfire varsayılanı, bu repo saat dilimi vermiyor).
