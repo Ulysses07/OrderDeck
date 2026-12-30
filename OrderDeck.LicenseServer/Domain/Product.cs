@@ -105,9 +105,17 @@ public sealed class Product
     /// kuralı değiştiği gün kopya sessizce ayrışırdı.
     /// </summary>
     [NotMapped]
-    public int SellerAxis =>
-        Axis1Name is not null && Axis1Role == AxisRole.Seller ? 1
-        : Axis2Name is not null && Axis2Role == AxisRole.Seller ? 2
+    public int SellerAxis => SellerAxisOf(Axis1Name, Axis1Role, Axis2Name, Axis2Role);
+
+    /// <summary>
+    /// <see cref="SellerAxis"/>'in tek tanımı, eksen alanlarından: adı null
+    /// olmayan ve rolü Satıcı olan ilk eksen. Statik çünkü varlığı yüklemeyen
+    /// okuma yolları (masaüstü çekmesinin projeksiyonu) aynı kuralı
+    /// kopyalamadan kullanabilsin.
+    /// </summary>
+    public static int SellerAxisOf(string? axis1Name, AxisRole? axis1Role, string? axis2Name, AxisRole? axis2Role) =>
+        axis1Name is not null && axis1Role == AxisRole.Seller ? 1
+        : axis2Name is not null && axis2Role == AxisRole.Seller ? 2
         : 0;
 
     /// <summary>Varyantın satıcı ekseni değeri; satıcı ekseni yoksa null.</summary>
