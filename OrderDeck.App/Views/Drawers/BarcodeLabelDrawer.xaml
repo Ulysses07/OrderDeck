@@ -2,8 +2,10 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <!-- Etiket basma çekmecesi. Başlık şeritten geliyor; gövde ürün adını,
-         varyant satırlarını ve adet kutusunu taşıyor. Satırlar varsayılan
-         SEÇİLİ: operatör çoğunlukla hepsini basıyor, tersini seçmek istisna. -->
+         etiket satırlarını ve adet kutusunu taşıyor. Ürün etiketi varsa en
+         üstte ve yalnız o SEÇİLİ gelir, beden satırları seçilmemiş. Yoksa
+         bütün satırlar SEÇİLİ: operatör çoğunlukla hepsini basıyor, tersini
+         seçmek istisna. -->
     <StackPanel Margin="{StaticResource OD.Pad.5}" VerticalAlignment="Top">
         <TextBlock Text="{Binding ProductName}"
                    Style="{StaticResource OD.Text.Section}"/>
