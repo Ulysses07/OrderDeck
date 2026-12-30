@@ -178,6 +178,23 @@ public class ProductCardViewModelTests
         bildirilen.Should().Contain(new[] { nameof(ProductCardViewModel.UnknownTitle), nameof(ProductCardViewModel.UnknownHint) });
         vm.Load("Z999");
         vm.UnknownTitle.Should().Be("Z999 katalogda yok");
+
+        // Aynı ham metnin sebebi bir katalog turundan sonra değişir ("Kataloğu
+        // şimdi yenile"): Code eşit kaldığı için onun bildirimi susar, ilk iki
+        // satırı yalnız Load'un kendi bildirimi tazeler.
+        var gelecek = Numara(7206);
+        vm.Load(gelecek);
+        vm.UnknownTitle.Should().Be($"{gelecek} katalogda yok");
+        repo.Replace(
+            [new CatalogProduct("p3", null, "SK00003", "SK00003", "Örnek Çanta", 50m, null, null, null, null, null, null, 0)],
+            [], [], [], [new CatalogProductBarcode("p3", null, gelecek)]);
+        bildirilen.Clear();
+        vm.Load(gelecek);
+        vm.Code.Should().Be(gelecek);
+        vm.UnknownTitle.Should().Be($"{gelecek}: bu ürünün yayın kodu yok");
+        vm.UnknownHint.Should().Be("Panelden yayın kodu verin");
+        bildirilen.Should().NotContain(nameof(ProductCardViewModel.Code), "aynı metin: haberi Code değil Load verir");
+        bildirilen.Should().Contain(new[] { nameof(ProductCardViewModel.UnknownTitle), nameof(ProductCardViewModel.UnknownHint) });
     }
 
     [Fact]
