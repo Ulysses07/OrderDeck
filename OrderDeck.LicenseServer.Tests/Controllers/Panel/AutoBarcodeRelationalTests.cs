@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
@@ -171,7 +172,7 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var newProductWon = results[0].StatusCode == HttpStatusCode.Created;
-        (await CounterAsync(db)).Next.Should().Be(newProductWon ? 3 : 2);
+        (await CounterAsync(db)).Next.Should().Be(3);
         var saved = await db.ProductVariants.SingleAsync(v => v.LicenseId == _licenseId);
         var winnerId = newProductWon
             ? (await results[0].Content.ReadFromJsonAsync<ProductRow>())!.Id
@@ -189,17 +190,20 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
     [InlineData(true, true)]
     public async Task VaryantYarisi_OtomatikVeElleGirilenBarkodAyrilir(bool bulk, bool manual)
     {
-        var first = await CreateAsync("Birinci", withAxis: true);
-        var second = await CreateAsync("İkinci", withAxis: true);
+        // İzleyici eksenli kartlar: '' hedefleri 1 ve 2'yi aldı, sayaç var; beden eklemek hedef doğurmaz.
+        var first = await CreateAsync("Birinci", withAxis: true, viewer: true);
+        var second = await CreateAsync("İkinci", withAxis: true, viewer: true);
+        // Elle değer 10 haneli değil (sayaca dokunmaz) ve iki kartta aynı.
+        var typed = $"EL-{Guid.NewGuid():N}"[..14];
 
         Task<HttpResponseMessage> SendAsync(Guid productId)
         {
             var path = $"{Products}/{productId}/variants";
-            var item = new { axis1Value = "Siyah", isActive = true, barcode = manual ? "0000000001" : null };
+            var item = new { axis1Value = "S", isActive = true, barcode = manual ? typed : null };
             if (!bulk) return _client.PostAsJsonAsync(path, item);
 
             // Aynı partide diğer satırın elle girilmiş barkodu iki üründe farklı.
-            var other = new { axis1Value = "Mavi", isActive = true, barcode = (string?)$"M-{productId:N}" };
+            var other = new { axis1Value = "M", isActive = true, barcode = (string?)$"M-{productId:N}" };
             return _client.PostAsJsonAsync($"{path}/bulk", new { items = new[] { other, item } });
         }
 
@@ -208,9 +212,16 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
             {
                 foreach (var write in new[] { a, b })
                 {
-                    write.Barcodes.Should().Contain("0000000001");
-                    if (manual) write.CounterState.Should().BeNull();
-                    else write.CounterState.Should().Be(EntityState.Added);
+                    if (manual)
+                    {
+                        write.CounterState.Should().BeNull();
+                        write.Barcodes.Should().Contain(typed);
+                    }
+                    else
+                    {
+                        write.CounterState.Should().Be(EntityState.Modified);
+                        write.Barcodes.Should().Contain(BarcodeAllocator.Format(3));
+                    }
                 }
             });
 
@@ -221,17 +232,117 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
         (await db.ProductVariants.CountAsync(v => v.LicenseId == _licenseId)).Should().Be(bulk ? 2 : 1);
         if (manual)
         {
-            (await db.BarcodeCounters.AnyAsync(c => c.LicenseId == _licenseId)).Should().BeFalse();
+            (await CounterAsync(db)).Next.Should().Be(3);                                 // sayaç dokunulmadı
             return;
         }
 
-        (await CounterAsync(db)).Next.Should().Be(2);
+        (await CounterAsync(db)).Next.Should().Be(4);
         var loser = results[0].StatusCode == HttpStatusCode.Conflict ? first : second;
         var retry = await SendAsync(loser.Id);
         retry.StatusCode.Should().Be(bulk ? HttpStatusCode.OK : HttpStatusCode.Created);
-        (await CounterAsync(db)).Next.Should().Be(3);
-        (await db.ProductVariants.AnyAsync(v => v.ProductId == loser.Id && v.Barcode == "0000000002"))
+        (await CounterAsync(db)).Next.Should().Be(5);
+        (await db.ProductVariants.AnyAsync(v => v.ProductId == loser.Id && v.Barcode == BarcodeAllocator.Format(4)))
             .Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task YeniLisans_VaryantVeRenkNumarasi_TekAyirma(bool bulk)
+    {
+        var card = await CreateAsync("Örnek Etek", withAxis: true);                          // Renk satıcı, sayaç satırı yok
+        var item = new { axis1Value = "Siyah", isActive = true };
+        var resp = bulk ? await _client.PostAsJsonAsync($"{Products}/{card.Id}/variants/bulk", new { items = new[] { item } })
+                        : await _client.PostAsJsonAsync($"{Products}/{card.Id}/variants", item);
+        resp.StatusCode.Should().Be(bulk ? HttpStatusCode.OK : HttpStatusCode.Created, await resp.Content.ReadAsStringAsync());
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.ProductVariants.SingleAsync(v => v.ProductId == card.Id)).Barcode.Should().Be(BarcodeAllocator.Format(1));
+        (await db.ProductTargetBarcodes.SingleAsync(t => t.ProductId == card.Id)).Barcode.Should().Be(BarcodeAllocator.Format(2));
+        (await CounterAsync(db)).Next.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task EksenAdiYalnizHarfBuyuklugundeDegisince_YeniNumara_409Degil()
+    {
+        var card = await CreateAsync("Örnek Etek", withAxis: true);                          // "Renk"
+        var red = (await (await _client.PostAsJsonAsync($"{Products}/{card.Id}/variants", new { axis1Value = "Kırmızı", isActive = true }))
+            .Content.ReadFromJsonAsync<VariantRow>())!;                                       // beden 1, hedef 2
+        (await _client.DeleteAsync($"{Products}/{card.Id}/variants/{red.Id}")).StatusCode.Should().Be(HttpStatusCode.NoContent);
+        (await PutAxisAsync(card.Id, "Örnek Etek", "renk", 1)).StatusCode.Should().Be(HttpStatusCode.OK);
+        var again = await _client.PostAsJsonAsync($"{Products}/{card.Id}/variants", new { axis1Value = "Kırmızı", isActive = true });
+        again.StatusCode.Should().Be(HttpStatusCode.Created, await again.Content.ReadAsStringAsync());
+        using var scope = _factory.Services.CreateScope();
+        (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().ProductTargetBarcodes.AsNoTracking().Where(t => t.ProductId == card.Id)
+            .OrderBy(t => t.Barcode).Select(t => new { t.SellerAxisName, t.Barcode }).ToListAsync())
+            .Should().Equal(new { SellerAxisName = "Renk", Barcode = BarcodeAllocator.Format(2) }, new { SellerAxisName = "renk", Barcode = BarcodeAllocator.Format(4) });
+    }
+
+    // Elle yazılan 10 haneli beden barkodu yineleme denetimini geçer; kaydından önce aynı numara başka kartın yeni
+    // rengine verilir. Sayaç satırı denetimden ÖNCE okunduğu için elle değerli kayıt sayaçta çakışır, numara iki
+    // tabloda doğmaz (tasarım §5.13). Sıra zorlanır, kaybeden hep dokunan taraftır: dokunuş silinse ya da denetimden
+    // sonraya kaysa elle değerli kayıt geçer; yakalama otomatik yola daralsa 500 olur.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ElleOnHaneliBedenBarkodu_DenetimdenSonraHedefeVerilir_SayacMesgul(bool bulk)
+    {
+        var colored = await CreateAsync("Örnek Etek", withAxis: true);                      // Renk satıcı, numara almaz
+        var sized = await CreateAsync("Örnek Elbise", withAxis: true, viewer: true);       // '' hedefi 1; sıradaki 2
+        var contested = BarcodeAllocator.Format(2);
+
+        Task<HttpResponseMessage> SendAsync(Guid productId, string axis1Value, string barcode)
+        {
+            var path = $"{Products}/{productId}/variants";
+            var item = new { axis1Value, isActive = true, barcode };
+            return bulk ? _client.PostAsJsonAsync($"{path}/bulk", new { items = new[] { item } })
+                        : _client.PostAsJsonAsync(path, item);
+        }
+
+        var writes = new ConcurrentQueue<PendingWrite>();
+        var checkedValue = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _factory.Probe.BeforeWrite = write => { writes.Enqueue(write); return Task.CompletedTask; };
+        _factory.Probe.AfterRead = async command =>
+        {
+            // Elle değerin ürün barkodu denetimi: bu istekte o değerle ProductTargetBarcodes'a giden tek sorgu.
+            if (!command.CommandText.Contains("[ProductTargetBarcodes]", StringComparison.Ordinal)
+                || !command.Parameters.Cast<DbParameter>().Any(p => contested.Equals(p.Value)))
+                return;
+            _factory.Probe.AfterRead = null;
+            checkedValue.SetResult();
+            await release.Task.WaitAsync(Limit);
+        };
+
+        var manual = SendAsync(sized.Id, "S", contested);
+        try
+        {
+            await checkedValue.Task.WaitAsync(Limit);
+            // Denetim geçti, kayıt bekliyor: yeni renk sayaçtan sıradaki numarayı alır ve kaydedilir.
+            var color = await SendAsync(colored.Id, "Siyah", $"EL-{Guid.NewGuid():N}"[..14]);
+            color.StatusCode.Should().Be(bulk ? HttpStatusCode.OK : HttpStatusCode.Created, await color.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            _factory.Probe.AfterRead = null;
+            release.TrySetResult();
+        }
+
+        var resp = await manual.WaitAsync(Limit);
+        _factory.Probe.BeforeWrite = null;
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict, await resp.Content.ReadAsStringAsync());
+        (await resp.Content.ReadFromJsonAsync<ProblemDetails>())!.Title.Should().Be("barcode-counter-busy");
+        writes.Select(w => w.ProductId).Should().Equal(colored.Id, sized.Id);
+        writes.Select(w => w.CounterState).Should().Equal(EntityState.Modified, EntityState.Modified);
+        writes.Select(w => w.Next).Should().Equal(3, 2);                                     // elle değerli kayıt ayırmadı, dokundu
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.ProductTargetBarcodes.SingleAsync(t => t.ProductId == colored.Id)).Barcode.Should().Be(contested);
+        (await db.ProductVariants.AnyAsync(v => v.ProductId == sized.Id)).Should().BeFalse();
+        var all = (await db.ProductVariants.Where(v => v.LicenseId == _licenseId).Select(v => v.Barcode).ToListAsync())
+            .Concat(await db.ProductTargetBarcodes.Where(t => t.LicenseId == _licenseId).Select(t => t.Barcode).ToListAsync()).ToList();
+        all.Should().OnlyHaveUniqueItems().And.ContainSingle(b => b == contested);
+        (await CounterAsync(db)).Next.Should().Be(3);
     }
 
     private sealed record VariantRow(Guid Id, string Barcode);
@@ -240,21 +351,28 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
     private Task<BarcodeCounter> CounterAsync(LicenseDbContext db) =>
         db.BarcodeCounters.AsNoTracking().SingleAsync(c => c.LicenseId == _licenseId);
 
-    private Task<HttpResponseMessage> PostAsync(string name, bool withAxis) =>
+    /// <summary>Kart açar. <paramref name="withAxis"/>: tek eksen, satıcı "Renk" (rol 1); <paramref name="viewer"/> ise izleyici "Beden" (rol 2).</summary>
+    private Task<HttpResponseMessage> PostAsync(string name, bool withAxis, bool viewer = false) =>
         _client.PostAsJsonAsync(Products, new
         {
-            name, defaultPrice = 1m, axis1Name = withAxis ? "Renk" : null, axis1Role = withAxis ? (int?)1 : null,
+            name, defaultPrice = 1m,
+            axis1Name = withAxis ? (viewer ? "Beden" : "Renk") : null,
+            axis1Role = withAxis ? (int?)(viewer ? 2 : 1) : null,
         });
 
-    private async Task<ProductRow> CreateAsync(string name, bool withAxis = false)
+    private async Task<ProductRow> CreateAsync(string name, bool withAxis = false, bool viewer = false)
     {
-        var response = await PostAsync(name, withAxis);
+        var response = await PostAsync(name, withAxis, viewer);
         response.StatusCode.Should().Be(HttpStatusCode.Created);
         return (await response.Content.ReadFromJsonAsync<ProductRow>())!;
     }
 
     private Task<HttpResponseMessage> UpdateAsync(Guid id, string name) =>
         _client.PutAsJsonAsync($"{Products}/{id}", new { name, defaultPrice = 1m });
+
+    /// <summary>Kart güncelleme: ad ve tek eksen (ad, rol); fiyat 1.</summary>
+    private Task<HttpResponseMessage> PutAxisAsync(Guid id, string name, string axis1Name, int axis1Role) =>
+        _client.PutAsJsonAsync($"{Products}/{id}", new { name, defaultPrice = 1m, axis1Name, axis1Role });
 
     private static async Task AssertRaceAsync(HttpResponseMessage[] results, HttpStatusCode success, string title)
     {
@@ -312,6 +430,18 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
     private sealed class WriteProbe : DbCommandInterceptor
     {
         public Func<PendingWrite, Task>? BeforeWrite;
+
+        /// <summary>Kayıt dışındaki bir sorgu SQL'de çalıştıktan sonra, sonucu okunmadan önce.</summary>
+        public Func<DbCommand, Task>? AfterRead;
+
+        public override async ValueTask<DbDataReader> ReaderExecutedAsync(
+            DbCommand command, CommandExecutedEventData eventData, DbDataReader result,
+            CancellationToken ct = default)
+        {
+            if (eventData.CommandSource != CommandSource.SaveChanges && AfterRead is { } after)
+                await after(command);
+            return result;
+        }
 
         public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
             DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
