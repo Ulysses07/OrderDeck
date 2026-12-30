@@ -87,12 +87,38 @@ public sealed class PanelProductBarcodesTests(ProductBarcodesApiFactory factory)
     }
 
     [Fact]
+    public async Task TopluEkleme_SaticiIkinciEksende_HedefSatirlariIkinciEksenDegeriyle()
+    {
+        // Satıcı ekseni 2'de: hedefler bedenin (eksen 1) değil rengin değerleriyle doğar.
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        var card = await CreateAsync(shop.Owner, "Örnek Elbise", "Beden", 2, "Renk", 1);
+        var resp = await BulkAsync(shop.Owner, Id(card), ("S", "Siyah", null), ("M", "siyah", null), ("S", "Mavi", null));
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("variants").EnumerateArray().Select(v => v.GetProperty("barcode").GetString())
+            .Should().Equal(BarcodeAllocator.Format(1), BarcodeAllocator.Format(2), BarcodeAllocator.Format(3));
+        (await RowsAsync(Id(card))).Should().Equal(("Renk", "Siyah", BarcodeAllocator.Format(4)), ("Renk", "Mavi", BarcodeAllocator.Format(5)));
+        (await NextAsync(shop.LicenseId)).Should().Be(6);
+    }
+
+    [Fact]
     public async Task TekliEkleme_YeniRenkNumaraAlir_AyniNormdakiYazimAlmaz()
     {
         var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
         var card = await CreateAsync(shop.Owner, "Örnek Elbise", "Renk", 1, "Beden", 2);
         foreach (var (color, size) in new[] { ("Siyah", "S"), ("siyah", "M"), ("Beyaz", "S") })
             (await AddAsync(shop.Owner, Id(card), color, size)).StatusCode.Should().Be(HttpStatusCode.Created);
+        (await RowsAsync(Id(card))).Should().Equal(("Renk", "Siyah", BarcodeAllocator.Format(2)), ("Renk", "Beyaz", BarcodeAllocator.Format(5)));
+        (await NextAsync(shop.LicenseId)).Should().Be(6);
+    }
+
+    [Fact]
+    public async Task TekliEkleme_SaticiIkinciEksende_HedefSatirlariIkinciEksenDegeriyle()
+    {
+        // Satıcı ekseni 2'de: hedefler bedenin (eksen 1) değil rengin değerleriyle doğar.
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        var card = await CreateAsync(shop.Owner, "Örnek Elbise", "Beden", 2, "Renk", 1);
+        foreach (var (size, color) in new[] { ("S", "Siyah"), ("M", "Siyah"), ("S", "Beyaz") })
+            (await AddAsync(shop.Owner, Id(card), size, color)).StatusCode.Should().Be(HttpStatusCode.Created);
         (await RowsAsync(Id(card))).Should().Equal(("Renk", "Siyah", BarcodeAllocator.Format(2)), ("Renk", "Beyaz", BarcodeAllocator.Format(5)));
         (await NextAsync(shop.LicenseId)).Should().Be(6);
     }
