@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
 using FluentAssertions.Execution;
@@ -114,6 +115,43 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
 
         var other = await SeedAsync();
         (await other.Client.GetAsync(url)).StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    [Fact]
+    public async Task SayimGoruntusu_SatirlarBedenSirasinda_SurumKimlikSirasiyla()
+    {
+        var s = await SeedAsync();
+        var productId = Guid.NewGuid();
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.Order().ToArray();
+        var values = new Dictionary<Guid, string> { [ids[0]] = "XL", [ids[1]] = "S", [ids[2]] = "M" };
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            db.Products.Add(new Product { Id = productId, LicenseId = s.LicenseId, Code = "SK90001", Name = "Örnek Elbise",
+                DefaultPrice = 100m, Axis1Name = "Beden", Axis1Role = AxisRole.Viewer, CreatedAt = now, UpdatedAt = now });
+            foreach (var (id, value) in values)
+                db.ProductVariants.Add(new ProductVariant { Id = id, LicenseId = s.LicenseId, ProductId = productId,
+                    Axis1Value = value, Barcode = $"b-{id:N}", CreatedAt = now, UpdatedAt = now });
+            await db.SaveChangesAsync();
+        }
+
+        var image = await s.Client.GetFromJsonAsync<JsonElement>($"/api/panel/stock/count-context?productId={productId}");
+
+        // Sürüm sıralamadan önceki formülle aynı (CountSnapshot.cs:85, 93-99): değişkenler kimlik sırasında.
+        // Satır sırasından önce sınanır: kırmızı koşuda da çalışır ve bugünkü kodla geçer.
+        var variants = ids.Select(id => new CountSnapshot.Variant(id, values[id], null, true, 0, default)).ToArray();
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            licenseId = s.LicenseId, productId, Name = "Örnek Elbise", IsArchived = false,
+            Axis1Name = (string?)"Beden", Axis1Role = (AxisRole?)AxisRole.Viewer, Axis2Name = (string?)null, Axis2Role = (AxisRole?)null,
+            general = 0, generalSales = default(CountSnapshot.SalesCounts), variants, movementCount = 0L,
+        });
+        image.GetProperty("version").GetString().Should().Be(Convert.ToHexString(SHA256.HashData(bytes)));
+
+        var rows = image.GetProperty("rows").EnumerateArray().ToArray();
+        rows[0].GetProperty("productVariantId").ValueKind.Should().Be(JsonValueKind.Null);
+        rows.Skip(1).Select(r => r.GetProperty("axisValues")[0].GetString()).Should().Equal("S", "M", "XL");
     }
 
     [Fact]

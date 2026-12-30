@@ -11,6 +11,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.Catalog;
 using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 
@@ -200,7 +201,9 @@ public sealed class PanelStockController : ControllerBase
         };
         if (!image.Axisless)
         {
-            foreach (var variant in image.Variants.Values)
+            // Satırlar beden sırasında (SizeOrder); sürümün özet girdisi CountSnapshot'ta kimlik sırasında kalır, yani
+            // dağıtım anında açık bir sayım ekranı bayatlamaz. Genel satır yine ilk.
+            foreach (var variant in SizeOrder.Sort(image.Variants.Values, v => v.Axis1Value, v => v.Axis2Value, v => v.Id))
             {
                 var values = new List<string?>(axes.Count);
                 if (image.Axis1Name is not null) values.Add(variant.Axis1Value);
