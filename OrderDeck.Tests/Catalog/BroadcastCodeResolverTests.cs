@@ -244,10 +244,11 @@ public class BroadcastCodeResolverTests
     [Fact]
     public void Eksensiz_urunun_kodu_yoksa_barkodu_reddedilir()
     {
-        // Eksensiz dal `codes[0]` diyor; boş liste bekçisi düşerse burası
-        // IndexOutOfRange ile ÇÖKER. Eksenli kardeş test (yukarıdaki
-        // Yayin_kodu_olmayan_urunun_barkodu_reddedilir) o dala hiç girmediği
-        // için bekçiyi tutmuyor — bu test tutuyor.
+        // Eksensiz dal ortak kuyrukta (CodeForTarget) `codes.FirstOrDefault()`
+        // diyor: kod yoksa kart açılmaz, sebep "yayın kodu yok" olur. Dal
+        // `codes[0]`'a dönerse burası IndexOutOfRange ile ÇÖKER. Eksenli kardeş
+        // test (yukarıdaki Yayin_kodu_olmayan_urunun_barkodu_reddedilir) o dala
+        // hiç girmediği için bunu tutmuyor — bu test tutuyor.
         //
         // Senaryo gündelik: operatör eksensiz ürünü açar, sunucu barkodu
         // kendiliğinden atar, ama operatör daha yayın kodu vermemiştir ve
@@ -261,6 +262,7 @@ public class BroadcastCodeResolverTests
             Array.Empty<CatalogBroadcastCode>());
 
         sut.Resolve("0000000009").Should().BeNull();
+        sut.Capture(Numara(9)).Uncoded.Should().Be(new UncodedTarget(null), "eksensiz hedefin etkin beden barkodu da 'yayın kodu yok' der");
     }
 
     [Fact]
@@ -408,7 +410,18 @@ public class BroadcastCodeResolverTests
             t.Uncoded.Should().BeNull();
         }
         sut.Resolve(Numara(7112))!.Code.Should().Be("KAR", "şekil AxisIndexOf ile değil sunucunun tanımıyla ölçülür");
+        sut.Resolve(Numara(7112))!.ProductBarcode.Should().Be(Numara(7112), "çekmecenin anahtarı da aynı tanımla: '' satırı numarasını taşır");
         sut.Resolve("ates")!.ProductBarcode.Should().BeNull("şekli uymayan satır çekmeceye de çıkmaz");
+    }
+
+    [Fact]
+    public void Urun_barkodu_satici_degerini_yazimdan_bagimsiz_eslestirir()
+    {
+        // Tel ham yazımı taşır: numara satırı "KIRMIZI", kod satırı "Kırmızı" olabilir.
+        var sut = Build(OrnekElbise(), [V("v1", "Kırmızı", "M")], [Kod("p1", "Kırmızı", "ATEŞ")], [Pb("p1", "KIRMIZI", 7116)]);
+
+        sut.Resolve("ates")!.ProductBarcode.Should().Be(Numara(7116), "çekmece ürün etiketini kaybetmez");
+        sut.Resolve(Numara(7116))!.Code.Should().Be("ATEŞ");
     }
 
     [Fact]

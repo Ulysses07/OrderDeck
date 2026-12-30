@@ -379,6 +379,31 @@ public class CatalogReplicaRepositoryTests
     }
 
     [Fact]
+    public void UrunBarkodu_ilk_anahtarda_esitlikte_sira_ikinci_anahtardan()
+    {
+        // Satırlar beklenen sıranın tersiyle yazılıyor: ikinci anahtar düşerse
+        // sıra yazılış sırasına kalır ve test kırılır.
+        var repo = Make(out _);
+        repo.Replace([Product("p1", "SK00001", "Örnek Elbise")], [], [], [],
+            [Pb("p1", "Kırmızı", 7309), Pb("p1", "Kırmızı", 7308), Pb("p1", "Mavi", 7310), Pb("p1", null, 7310)]);
+
+        repo.GetProductBarcodes("p1").Select(b => b.Barcode)
+            .Should().Equal(Numara(7310), Numara(7308), Numara(7309), Numara(7310));
+        repo.FindProductBarcode(Numara(7310)).Should().Be(Pb("p1", null, 7310), "aynı üründe satıcı değeri sırası");
+    }
+
+    [Fact]
+    public void SatisAramasi_urun_barkoduyla_bulunani_one_alir()
+    {
+        // p0 adıyla (SK sırasında önde), p1 ürün barkoduyla bulunuyor.
+        var repo = Make(out _);
+        repo.Replace([Product("p0", "SK00000", $"Örnek Kupa {Numara(7311)}"), Product("p1", "SK00001", "Örnek Elbise")],
+            [], [], [], [Pb("p1", null, 7311)]);
+
+        repo.SearchForSale(Numara(7311)).Select(p => p.Id).Should().Equal("p1", "p0");
+    }
+
+    [Fact]
     public void UrunBarkodlari_ayni_islemde_silinip_yeniden_yazilir()
     {
         var repo = Make(out _);

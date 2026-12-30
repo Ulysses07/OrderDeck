@@ -614,7 +614,7 @@ public sealed class CatalogSyncServiceTests
             { Name = "Örnek Elbise", ProductBarcodes = [new("Kırmızı", Numara(7401)), new("Mavi", Numara(7402)), new("Yeşil", "  "), null!] };
         var kolye = CodedProduct(Guid.NewGuid(), "SK00012", []) with
             { Name = "Örnek Kolye", Axis1Name = null, Axis1Role = null, ProductBarcodes = [new(null, Numara(7403))] };
-        var eski = CodedProduct(Guid.NewGuid(), "SK00013", []) with { Name = "Örnek Etek" };   // alan yok
+        var eski = CodedProduct(Guid.NewGuid(), "SK00013", []) with { Name = "Örnek Etek" };   // alan null (alansız gövde LicenseApiClientTests'te)
         using var harness = Harness.WithCatalog([elbise, kolye, eski]);
 
         (await harness.Service.SyncOnceAsync(CancellationToken.None)).Should().Be(3);

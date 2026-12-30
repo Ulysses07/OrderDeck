@@ -216,6 +216,11 @@ public class MigrationRunnerTests
         conn.Query<(string Name, long Unique)>(
                 @"SELECT name, ""unique"" FROM pragma_index_list('CatalogProductBarcode') ORDER BY name")
             .Should().Equal(("IX_CatalogProductBarcode_Barcode", 0L), ("IX_CatalogProductBarcode_ProductId", 0L));
+        conn.Query<(string IndexName, string ColumnName)>(
+                @"SELECT il.name AS IndexName, ii.name AS ColumnName
+                  FROM pragma_index_list('CatalogProductBarcode') il, pragma_index_info(il.name) ii
+                  ORDER BY il.name, ii.seqno")
+            .Should().Equal(("IX_CatalogProductBarcode_Barcode", "Barcode"), ("IX_CatalogProductBarcode_ProductId", "ProductId"));
         conn.ExecuteScalar<long>("SELECT COUNT(*) FROM pragma_foreign_key_list('CatalogProductBarcode')").Should().Be(0);
 
         new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(56)).Run();
