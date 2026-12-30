@@ -837,8 +837,9 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
 
     /// <summary>
     /// Ürün barkodu tasarımı §5.6: bayrak açıkken satır siparişin ürününün ve varyantının satıcı değerinin canlı
-    /// hedefinin numarasını taşır. Satıcı ekseni yoksa ürünün <c>''</c> hedefi; satıcı eksenli üründe varyant bağı yoksa
-    /// alan yok. Doğrulanmış kesin yedeğin bağı asıl satıştan gelir. Alan satırın son alanıdır.
+    /// hedefinin numarasını taşır. Satıcı ekseni yoksa ürünün <c>''</c> hedefi: eksensiz üründe de, varyant bağı olmayan
+    /// satışta da; eksensiz ürünün otomatik varyantının barkodu ürün barkodu yapılmaz (iki numara). Satıcı eksenli üründe
+    /// varyant bağı yoksa alan yok. Doğrulanmış kesin yedeğin bağı asıl satıştan gelir. Alan satırın son alanıdır.
     /// </summary>
     [Fact]
     public async Task UrunBarkodu_SiparisinHedefininNumarasi_SaticiEkseniYoksaUrununki_BagYoksaYok()
@@ -861,18 +862,25 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         var sariL = With(NewVariant(gomlek, "L", "Sarı"), v => v.Barcode = $"v-{Guid.NewGuid():N}");
         var yesilL = With(NewVariant(gomlek, "L", "Yeşil"), v => v.Barcode = $"v-{Guid.NewGuid():N}");
         var green = Sale(licenseId, buyer, scene.Shipped, scene.At, yesilL);
+        // Satıcı ekseni olmayan üründe numara varyant bağına bakmaz: eksensiz şal (otomatik varyantı ve ürün geneli satışı;
+        // eksensiz dal ayrı) ve kazağın varyantsız satışı da ürünün '' hedefini taşır.
+        var sal = With(NewProduct(licenseId), p => p.Name = "Örnek Şal");
+        var salAuto = With(NewVariant(sal), v => v.Barcode = $"v-{Guid.NewGuid():N}");
+        var shawl = Sale(licenseId, buyer, scene.Shipped, scene.At, salAuto);
+        var shawlProduct = Sale(licenseId, buyer, scene.Shipped, scene.At, product: sal);
+        var sweaterProduct = Sale(licenseId, buyer, scene.Shipped, scene.At, product: kazak);
         var other = Projection(licenseId, $"ornekhesap{Guid.NewGuid():N}"[..20]);
         var parent = Parent(licenseId, other, scene.Session, kirmiziM, scene.At);
         var red = Sale(licenseId, buyer, scene.Shipped, scene.At, kirmiziM);
         var sweater = Sale(licenseId, buyer, scene.Shipped, scene.At, kazakM);
         var unlinked = Sale(licenseId, buyer, scene.Shipped, scene.At, product: etek);
         var backup = Backup(licenseId, buyer, scene.Shipped, scene.Session, parent.Id, scene.At);
-        await SeedAsync(on, scene, [etek, kazak, gomlek], [kirmiziM, maviM, kazakM, sariL, yesilL],
+        await SeedAsync(on, scene, [etek, kazak, gomlek, sal], [kirmiziM, maviM, kazakM, sariL, yesilL, salAuto],
             [
                 TargetRow(etek, "Kırmızı", 11), TargetRow(etek, "Mavi", 12), TargetRow(kazak, null, 13),
-                TargetRow(gomlek, "Sarı", 14), TargetRow(gomlek, "Yeşil", 15),
+                TargetRow(gomlek, "Sarı", 14), TargetRow(gomlek, "Yeşil", 15), TargetRow(sal, null, 16),
             ],
-            [red, sweater, unlinked, backup, parent, blue, green], other);
+            [red, sweater, unlinked, backup, parent, blue, green, shawl, shawlProduct, sweaterProduct], other);
 
         var orders = (await (await owner.GetAsync(OrdersPath(buyer.Id.ToString()))).Content.ReadFromJsonAsync<JsonElement>(Web))
             .GetProperty("orders").EnumerateArray().ToDictionary(o => o.GetProperty("orderId").GetGuid());
@@ -883,6 +891,10 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         orders[red.Id].EnumerateObject().Last().Name.Should().Be("productBarcode");
         orders[blue.Id].GetProperty("productBarcode").GetString().Should().Be(BarcodeAllocator.Format(12), "siparişin kendi hedefi");
         orders[green.Id].GetProperty("productBarcode").GetString().Should().Be(BarcodeAllocator.Format(15), "satıcı ekseni 2. eksen");
+        orders[shawl.Id].GetProperty("productBarcode").GetString().Should().Be(BarcodeAllocator.Format(16), "eksensiz ürünün '' hedefi");
+        orders[shawl.Id].GetProperty("barcode").GetString().Should().Be(salAuto.Barcode, "otomatik varyantın numarası ürün barkodu değil");
+        orders[shawlProduct.Id].GetProperty("productBarcode").GetString().Should().Be(BarcodeAllocator.Format(16), "ürün geneli satış");
+        orders[sweaterProduct.Id].GetProperty("productBarcode").GetString().Should().Be(BarcodeAllocator.Format(13), "satıcı ekseni yoksa bağ gerekmez");
     }
 
     /// <summary>
@@ -911,6 +923,40 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
             .GetProperty("orders").EnumerateArray().Should().ContainSingle().Subject;
         order.GetProperty("productBarcode").GetString().Should().Be(BarcodeAllocator.Format(21));
         order.GetProperty("variants").GetArrayLength().Should().Be(0, "arşivdeki üründe değişim seçeneği yok");
+    }
+
+    /// <summary>
+    /// Ürün barkodu tasarımı §5.4 ve Claude'un kararı 16: iade numarayı yalnız canlı satırla tanır. Satır doğduğu satıcı
+    /// ekseni adına bağlıdır; ürünün bugünkü satıcı ekseni adından başka adla doğmuş (uyuyan) satır siparişin değerini
+    /// taşısa da sayılmaz. Ad yalnız harf büyüklüğünde değişince (inceleme odağı 5) aynı değerin uyuyan ve canlı satırı
+    /// birlikte durur; satır canlı olanın numarasını taşır.
+    /// </summary>
+    [Fact]
+    public async Task UrunBarkodu_UyuyanSatirSayilmaz_YalnizCanliSatirinNumarasi()
+    {
+        await using var on = new ProductBarcodesApiFactory();
+        // ceket (Renk satıcı + Beden izleyici): Siyah/M, Lacivert/M; satırlar (Model,Siyah,17) ve (renk,Lacivert,18) uyuyan,
+        // (Renk,Lacivert,19) canlı; uyuyan Lacivert satırı canlıdan önce yazılır. Satışlar: black = Siyah/M, navy = Lacivert/M
+        var scene = await BarcodeSceneAsync(on);
+        var (owner, buyer, licenseId) = (scene.Owner, scene.Buyer, scene.License.Id);
+        var ceket = With(NewProduct(licenseId, "Renk", AxisRole.Seller, "Beden", AxisRole.Viewer), p => p.Name = "Örnek Ceket");
+        var siyahM = With(NewVariant(ceket, "Siyah", "M"), v => v.Barcode = $"v-{Guid.NewGuid():N}");
+        var lacivertM = With(NewVariant(ceket, "Lacivert", "M"), v => v.Barcode = $"v-{Guid.NewGuid():N}");
+        var black = Sale(licenseId, buyer, scene.Shipped, scene.At, siyahM);
+        var navy = Sale(licenseId, buyer, scene.Shipped, scene.At, lacivertM);
+        // Uyuyan satırlar, satıcı ekseni başka adla anılırken doğmuş gibi: ad satırda kalır, ürünle değişmez.
+        await SeedAsync(on, scene, [ceket], [siyahM, lacivertM],
+            [
+                With(TargetRow(ceket, "Siyah", 17), r => r.SellerAxisName = "Model"),
+                With(TargetRow(ceket, "Lacivert", 18), r => r.SellerAxisName = "renk"),
+                TargetRow(ceket, "Lacivert", 19),
+            ],
+            [black, navy]);
+
+        var orders = (await (await owner.GetAsync(OrdersPath(buyer.Id.ToString()))).Content.ReadFromJsonAsync<JsonElement>(Web))
+            .GetProperty("orders").EnumerateArray().ToDictionary(o => o.GetProperty("orderId").GetGuid());
+        orders[black.Id].TryGetProperty("productBarcode", out _).Should().BeFalse("Siyah'ın tek satırı uyuyor");
+        orders[navy.Id].GetProperty("productBarcode").GetString().Should().Be(BarcodeAllocator.Format(19), "Lacivert'in canlı satırı");
     }
 
     // ---- HTTP ----
