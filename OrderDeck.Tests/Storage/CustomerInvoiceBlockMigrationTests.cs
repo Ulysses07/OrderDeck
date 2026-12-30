@@ -113,7 +113,7 @@ public sealed class CustomerInvoiceBlockMigrationTests
 
         new MigrationRunner(db).Run();
 
-        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(56);
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(57);
         conn.Query<(string Name, string Type, long NotNull, string? Default)>(
                 @"SELECT name, type, ""notnull"", dflt_value FROM pragma_table_info('Customer')
                    WHERE name LIKE 'Invoice%' ORDER BY cid")
