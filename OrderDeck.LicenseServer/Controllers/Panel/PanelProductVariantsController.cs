@@ -70,14 +70,34 @@ public sealed class PanelProductVariantsController : ControllerBase
         var conflict = await VariantValuesTakenAsync(product.Id, built, excludeId: null, ct);
         if (conflict is not null) return conflict;
 
-        // Hatayı değil DEĞERİ soruyoruz: böylece derleyici barcode'u buradan
-        // sonra null-olmayan sayıyor ve aşağıdaki üç kullanım susturma
-        // gerektirmiyor. Değer null ise hata dolu olmak zorunda.
-        var (barcode, barcodeError) = await ResolveBarcodeAsync(
-            product.LicenseId, req.Barcode, ct);
-        if (barcode is null) return barcodeError!;
+        // Elle yazılan değer 10 haneli saf sayıysa sayaç satırı da bu kayıtta
+        // yazılır (tasarım §5.13): ürün barkoduyla yarışı tek indeks görmez, aynı
+        // anda koşan bir ayırmayla sayaçta çakışır. Dokunuş yineleme
+        // denetiminden ÖNCE: sayaç satırı sonra okunsaydı arada kaydedilen bir
+        // ayırmayı ne denetim ne kayıt görürdü (BarcodeAllocator sınıf notu).
+        var manual = Trim(req.Barcode);
+        var touched = manual is not null && BarcodeAllocator.IsCounterFormat(manual);
+        if (touched) await _barcodes.TouchAsync(product.LicenseId, ct);
 
-        var automatic = Trim(req.Barcode) is null;
+        if (manual is not null
+            && await CheckManualBarcodeAsync(product.LicenseId, manual, ct) is { } invalid)
+            return invalid;
+
+        // Yeni satıcı değerinin hedefi satırsızsa numarasını bu istekte alır.
+        var missing = await MissingSellerTargetsAsync(product, [built], ct);
+
+        // İstek başına TEK ayırma (tasarım §5.3): boş barkodun numarası önce,
+        // hedef numaraları sonra. Elle yazılan değer ayrılmış sayılır; hedef
+        // numarası onu atlar, iki tabloda aynı numara doğmaz.
+        var automatic = manual is null;
+        var auto = automatic ? 1 : 0;
+        var allocated = auto + missing.Count;
+        IReadOnlyList<string> numbers = allocated == 0
+            ? []
+            : await _barcodes.AllocateAsync(
+                product.LicenseId, allocated, manual is null ? [] : [manual], ct);
+        var barcode = manual ?? numbers[0];
+
         var barcodeConflict = await BarcodeTakenAsync(
             product.LicenseId, barcode, excludeId: null, ct, automatic);
         if (barcodeConflict is not null) return barcodeConflict;
@@ -96,13 +116,18 @@ public sealed class PanelProductVariantsController : ControllerBase
             UpdatedAt = now,
         };
         _db.ProductVariants.Add(variant);
+        for (var i = 0; i < missing.Count; i++)
+            _db.ProductTargetBarcodes.Add(
+                ProductBarcodeRules.NewRow(product, missing[i], numbers[auto + i], now));
         product.UpdatedAt = now;
 
         try
         {
+            // Sayaç, beden, hedef satırları ve kart aynı işlemde yazılır.
             await _db.SaveChangesAsync(ct);
         }
-        catch (DbUpdateException ex) when (automatic && CatalogWriteConflict.Counter(ex))
+        catch (DbUpdateException ex) when ((allocated > 0 || touched)
+            && (CatalogWriteConflict.Counter(ex) || CatalogWriteConflict.ProductBarcode(ex)))
         {
             return CounterBusy(ex);
         }
@@ -191,33 +216,46 @@ public sealed class PanelProductVariantsController : ControllerBase
 
         // 4) Elle yazılmış barkodların HEPSİ, ayırmadan ÖNCE doğrulanır.
         //    Sıra keyfî değil: geçersiz bir satır yüzünden buradan dönülürse
-        //    sayaç hiç dokunulmamış olur. (Erken dönüşte SaveChanges
+        //    sayaç hiç ilerletilmemiş olur. (Erken dönüşte SaveChanges
         //    çalışmadığı için ilerlemiş sayaç zaten diske yazılmazdı — ama o
         //    güvence isteğin şekline bağlı bir tesadüf; ayırmayı doğrulamanın
         //    ARDINA almak "istek başına tam bir ayırma" kuralını yapısal kılar.)
+        //
+        //    Elle değerlerden biri 10 haneli saf sayıysa sayaç satırı da bu
+        //    kayıtta yazılır (gerekçe Create'te). Dokunuş denetimlerden ÖNCE ve
+        //    yalnız bellekte: erken dönüşte hiçbir şey yazılmaz.
+        var touched = items.Any(
+            item => Trim(item.Barcode) is { } typed && BarcodeAllocator.IsCounterFormat(typed));
+        if (touched) await _barcodes.TouchAsync(product.LicenseId, ct);
+
         var explicitCodes = new string?[items.Count];
         for (var i = 0; i < items.Count; i++)
         {
-            if (Trim(items[i].Barcode) is null) continue;
+            // Null bir yuva aşağıda "boş, ayırma gerekiyor" demek.
+            var manual = Trim(items[i].Barcode);
+            if (manual is null) continue;
 
-            var (resolved, barcodeError) = await ResolveBarcodeAsync(
-                product.LicenseId, items[i].Barcode, ct);
-            // Değer üzerinden soruyoruz ki derleyici daraltabilsin: null bir
-            // yuva aşağıda "boş, ayırma gerekiyor" demek: hatayı değerden
-            // ayrı sorsaydık, hatasız gelen bir null autoCount'u şişirirdi.
-            if (resolved is null) return barcodeError!;
-            explicitCodes[i] = resolved;
+            if (await CheckManualBarcodeAsync(product.LicenseId, manual, ct) is { } invalid)
+                return invalid;
+            explicitCodes[i] = manual;
         }
 
+        // Satırı olmayan yeni satıcı değerleri, partideki ilk yazımlarıyla.
+        var missing = await MissingSellerTargetsAsync(product, built, ct);
+
         // Tek ayırma çağrısı: ayırıcı yalnız KAYDEDİLMİŞ satırları görüyor,
-        // parti içinde ikinci kez çağırmak aynı numaraları verirdi.
+        // parti içinde ikinci kez çağırmak aynı numaraları verirdi. Beden ve
+        // hedef numaraları birlikte; elle yazılan değerler ayrılmış sayılır.
         var autoCount = explicitCodes.Count(c => c is null);
+        var allocated = autoCount + missing.Count;
         var pool = new Queue<string>(
-            await _barcodes.AllocateAsync(product.LicenseId, autoCount, ct));
+            await _barcodes.AllocateAsync(
+                product.LicenseId, allocated, explicitCodes.OfType<string>().ToList(), ct));
 
         // Konum eşlemesi korunuyor: barcodes[i] ↔ items[i] ↔ built[i]. Aşağıdaki
         // Select((segments, i) => …) bu hizaya güveniyor; listenin uzunluğu ve
-        // sırası items ile birebir aynı kalmalı.
+        // sırası items ile birebir aynı kalmalı. Kuyruk önce boş bedenlere,
+        // kalanı sırayla hedeflere.
         var barcodes = new List<string>(items.Count);
         for (var i = 0; i < items.Count; i++)
             barcodes.Add(explicitCodes[i] ?? pool.Dequeue());
@@ -261,13 +299,17 @@ public sealed class PanelProductVariantsController : ControllerBase
         }).ToList();
 
         _db.ProductVariants.AddRange(variants);
+        foreach (var value in missing)
+            _db.ProductTargetBarcodes.Add(
+                ProductBarcodeRules.NewRow(product, value, pool.Dequeue(), now));
         product.UpdatedAt = now;
 
         try
         {
             await _db.SaveChangesAsync(ct);
         }
-        catch (DbUpdateException ex) when (autoCount > 0 && CatalogWriteConflict.Counter(ex))
+        catch (DbUpdateException ex) when ((allocated > 0 || touched)
+            && (CatalogWriteConflict.Counter(ex) || CatalogWriteConflict.ProductBarcode(ex)))
         {
             return CounterBusy(ex);
         }
@@ -327,15 +369,14 @@ public sealed class PanelProductVariantsController : ControllerBase
         if (requestedBarcode is not null
             && !string.Equals(requestedBarcode, variant.Barcode, StringComparison.Ordinal))
         {
-            var (resolved, barcodeError) = await ResolveBarcodeAsync(
-                product.LicenseId, requestedBarcode, ct);
-            if (resolved is null) return barcodeError!;
+            if (await CheckManualBarcodeAsync(product.LicenseId, requestedBarcode, ct) is { } invalid)
+                return invalid;
 
             var barcodeConflict = await BarcodeTakenAsync(
-                product.LicenseId, resolved, id, ct);
+                product.LicenseId, requestedBarcode, id, ct);
             if (barcodeConflict is not null) return barcodeConflict;
 
-            variant.Barcode = resolved;
+            variant.Barcode = requestedBarcode;
         }
 
         // Eski satıcı değeri, atamalardan ÖNCE okunmalı: aşağıdaki satırlar
@@ -507,11 +548,15 @@ public sealed class PanelProductVariantsController : ControllerBase
         s.All(c => c >= ' ' && c <= '~');
 
     /// <summary>
-    /// Barkod yükünü hazırlar: elle yazılmışsa doğrular, boşsa sayaçtan ayırır.
-    /// Hata, geri callback ile değil dönen ikilinin <c>Error</c> alanıyla
-    /// bildirilir — böylece çağıranın kontrolü atlaması hâlinde <c>Value</c>
-    /// null kaldığı için derleyici uyarabiliyor; callback kalıbında her çağrı
-    /// yerinde bir <c>!</c> gerekiyordu ve bu güvenceyi susturuyordu.
+    /// Elle yazılmış barkod yükünü doğrular: geçerliyse <c>null</c>, değilse
+    /// hata yanıtı. <paramref name="barcode"/> kırpılmış ve dolu gelir
+    /// (çağıran <see cref="Trim"/>'den geçirdi).
+    ///
+    /// <para><b>Ayırma YOK:</b> boş barkodun numarası çağıranda, hedef
+    /// numaralarıyla birlikte istek başına tek ayırmada alınır (tasarım §5.3).
+    /// Ayırma burada kalsaydı aynı istekteki hedef numarası ikinci bir ayırma
+    /// isterdi; ayırıcı kaydedilmemiş numaraları görmediği için ikincisi
+    /// birincinin numaralarını yeniden verebilirdi.</para>
     ///
     /// <para><b>Boş = hata değil:</b> kural "kullanıcı barkod yazsın" değil,
     /// "barkodsuz varyant var olmasın". Sunucu boşluğu kendisi doldurunca
@@ -523,21 +568,14 @@ public sealed class PanelProductVariantsController : ControllerBase
     /// model doğrulamasında 400 alıyor ve eylem gövdesine hiç ulaşmıyor.
     /// Buradaki ikinci kontrol ölü koddu.</para>
     /// </summary>
-    private async Task<(string? Value, IActionResult? Error)> ResolveBarcodeAsync(
-        Guid licenseId, string? requested, CancellationToken ct)
+    private async Task<IActionResult?> CheckManualBarcodeAsync(
+        Guid licenseId, string barcode, CancellationToken ct)
     {
-        var trimmed = Trim(requested);
-        if (trimmed is null)
-        {
-            var allocated = await _barcodes.AllocateAsync(licenseId, 1, ct);
-            return (allocated[0], null);
-        }
-
-        if (!IsPrintableCode128(trimmed))
-            return (null, Problem(title: "barcode-not-printable",
+        if (!IsPrintableCode128(barcode))
+            return Problem(title: "barcode-not-printable",
                 detail: "Barkod yalnız İngiliz alfabesi harfleri, rakam ve "
                       + "temel noktalama içerebilir (Code128).",
-                statusCode: 400));
+                statusCode: 400);
 
         // Yayın kodu uzayıyla çakışmayı engelle. Kutuda kod barkodu YENİYOR
         // (BroadcastCodeResolver: önce kod, bulunamazsa barkod), yani bir yayın
@@ -554,24 +592,31 @@ public sealed class PanelProductVariantsController : ControllerBase
         // Normalize onun için sadece büyük harfe çevirmek demek.
         //
         // Geriye dönük DEĞİL: bekçiden önce yazılmış veriyi onarmıyor.
-        var normalized = SearchNormalizer.Normalize(trimmed);
+        var normalized = SearchNormalizer.Normalize(barcode);
         var shadows = await _db.ProductBroadcastCodes
             .AsNoTracking()
             .AnyAsync(c => c.LicenseId == licenseId && c.CodeNormalized == normalized, ct);
         if (shadows)
-            return (null, Problem(title: "barcode-shadows-broadcast-code",
-                detail: $"'{trimmed}' bir yayın koduyla aynı; bu barkod "
+            return Problem(title: "barcode-shadows-broadcast-code",
+                detail: $"'{barcode}' bir yayın koduyla aynı; bu barkod "
                       + "okutulduğunda kodun sahibi ürün açılır. Başka bir "
                       + "barkod yaz ya da boş bırak.",
-                statusCode: 409));
+                statusCode: 409);
 
-        return (trimmed, null);
+        return null;
     }
 
     /// <summary>
     /// Bu barkod lisansta zaten kullanılıyorsa 409 döndürür, yoksa null.
     /// <c>VariantValuesTakenAsync</c> ile aynı gerekçe: hem SaveChanges öncesi
     /// ön kontrol hem sonrası yarış sınıflandırması tek metottan geçsin.
+    ///
+    /// <para>Önce beden barkodları, sonra ürün barkodları (tasarım §5.3, elle
+    /// girilen beden barkodu bekçisi): <c>(LicenseId, Barcode)</c> tekillik
+    /// indeksi yalnız kendi tablosunu korur, ürün barkoduna eşit bir beden
+    /// barkodunu hiçbir indeks görmez. Elle yazılmışsa
+    /// <c>barcode-is-product-barcode</c>; sayaçtan gelmişse numarayı arada
+    /// başka bir yazıcı almıştır, <c>barcode-counter-busy</c>.</para>
     /// </summary>
     private async Task<IActionResult?> BarcodeTakenAsync(
         Guid licenseId, string barcode, Guid? excludeId, CancellationToken ct, bool automatic = false)
@@ -582,14 +627,49 @@ public sealed class PanelProductVariantsController : ControllerBase
                            && v.Barcode == barcode
                            && (excludeId == null || v.Id != excludeId), ct);
 
-        if (!exists) return null;
+        if (exists)
+        {
+            // Tahsis ile ön kontrol arasında da başka bir yazıcı numarayı alabilir.
+            if (automatic) return CatalogWriteConflict.CounterBusy(this);
 
-        // Tahsis ile ön kontrol arasında da başka bir yazıcı numarayı alabilir.
+            return Problem(title: "duplicate-barcode",
+                detail: $"'{barcode}' barkodu başka bir varyantta kullanılıyor.",
+                statusCode: 409);
+        }
+
+        var isProductBarcode = await _db.ProductTargetBarcodes
+            .AsNoTracking()
+            .AnyAsync(t => t.LicenseId == licenseId && t.Barcode == barcode, ct);
+
+        if (!isProductBarcode) return null;
+
         if (automatic) return CatalogWriteConflict.CounterBusy(this);
 
-        return Problem(title: "duplicate-barcode",
-            detail: $"'{barcode}' barkodu başka bir varyantta kullanılıyor.",
+        return Problem(title: "barcode-is-product-barcode",
+            detail: $"'{barcode}' bir ürünün barkodu; varyanta verilemez. "
+                  + "Başka bir barkod yaz ya da boş bırak.",
             statusCode: 409);
+    }
+
+    /// <summary>
+    /// Satırı olmayan satıcı değeri hedefleri, <paramref name="built"/> sırasıyla
+    /// ve ilk yazımlarıyla (<see cref="ProductBarcodeRules.MissingTargets"/>).
+    /// Satıcı ekseni yoksa boş: varyant yolları yalnız satıcı değeri hedeflerini
+    /// doğurur, <c>''</c> hedefi ürün kaydının ve onarım işinindir (tasarım §5.3).
+    /// Ürünün satırları bellekte karşılaştırılır: hedef anahtarının sütunları
+    /// BIN2, SQL'de hiçbir sütunla karşılaştırılmaz.
+    /// </summary>
+    private async Task<IReadOnlyList<string?>> MissingSellerTargetsAsync(
+        Product product, IReadOnlyList<Segments> built, CancellationToken ct)
+    {
+        if (product.SellerAxis == 0) return [];
+
+        var rows = await _db.ProductTargetBarcodes
+            .AsNoTracking()
+            .Where(t => t.LicenseId == product.LicenseId && t.ProductId == product.Id)
+            .ToListAsync(ct);
+        return ProductBarcodeRules.MissingTargets(
+            product, built.Select(s => product.SellerAxis == 1 ? s.Axis1Value : s.Axis2Value), rows);
     }
 
     private IActionResult CounterBusy(DbUpdateException ex)

@@ -73,6 +73,61 @@ public sealed class PanelProductBarcodesTests(ProductBarcodesApiFactory factory)
         (await RowsAsync(Id(plain))).Should().BeEmpty();
     }
 
+    [Fact]
+    public async Task TopluEkleme_YeniRenkBasinaBirNumara_AyniNormTekNumara_IlkYazim()
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        var card = await CreateAsync(shop.Owner, "Örnek Elbise", "Renk", 1, "Beden", 2);
+        var resp = await BulkAsync(shop.Owner, Id(card), ("Kırmızı", "S", null), ("kırmızı", "M", null), ("Mavi", "S", null));
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("variants").EnumerateArray().Select(v => v.GetProperty("barcode").GetString())
+            .Should().Equal(BarcodeAllocator.Format(1), BarcodeAllocator.Format(2), BarcodeAllocator.Format(3));
+        (await RowsAsync(Id(card))).Should().Equal(("Renk", "Kırmızı", BarcodeAllocator.Format(4)), ("Renk", "Mavi", BarcodeAllocator.Format(5)));
+        (await NextAsync(shop.LicenseId)).Should().Be(6);
+    }
+
+    [Fact]
+    public async Task TekliEkleme_YeniRenkNumaraAlir_AyniNormdakiYazimAlmaz()
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        var card = await CreateAsync(shop.Owner, "Örnek Elbise", "Renk", 1, "Beden", 2);
+        foreach (var (color, size) in new[] { ("Siyah", "S"), ("siyah", "M"), ("Beyaz", "S") })
+            (await AddAsync(shop.Owner, Id(card), color, size)).StatusCode.Should().Be(HttpStatusCode.Created);
+        (await RowsAsync(Id(card))).Should().Equal(("Renk", "Siyah", BarcodeAllocator.Format(2)), ("Renk", "Beyaz", BarcodeAllocator.Format(5)));
+        (await NextAsync(shop.LicenseId)).Should().Be(6);
+    }
+
+    [Fact]
+    public async Task ElleBedenBarkodu_UrunBarkodunaEsitse409_TekliVeToplu()
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        await CreateAsync(shop.Owner, "Örnek Şal");                                     // '' hedefi Format(2)
+        var colored = await CreateAsync(shop.Owner, "Örnek Etek", "Renk", 1);
+        var taken = BarcodeAllocator.Format(2);
+        var detail = $"'{taken}' bir ürünün barkodu; varyanta verilemez. Başka bir barkod yaz ya da boş bırak.";
+        await ExpectAsync(await AddAsync(shop.Owner, Id(colored), "Siyah", barcode: taken), 409, "barcode-is-product-barcode", detail);
+        await ExpectAsync(await BulkAsync(shop.Owner, Id(colored), ("Siyah", null, null), ("Mavi", null, taken)), 409, "barcode-is-product-barcode", detail);
+        (await GetAsync(shop.Owner, Id(colored))).GetProperty("variants").GetArrayLength().Should().Be(0);
+        (await RowsAsync(Id(colored))).Should().BeEmpty();
+        (await NextAsync(shop.LicenseId)).Should().Be(3);
+    }
+
+    [Fact]
+    public async Task TekliVeTopluEkleme_ElleOnHaneliBarkod_HedefNumarasiOnuAtlar()
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        var first = await CreateAsync(shop.Owner, "Örnek Etek", "Renk", 1);
+        (await AddAsync(shop.Owner, Id(first), "Siyah", barcode: BarcodeAllocator.Format(1))).StatusCode.Should().Be(HttpStatusCode.Created);
+        (await RowsAsync(Id(first))).Should().Equal(("Renk", "Siyah", BarcodeAllocator.Format(2)));
+        var second = await CreateAsync(shop.Owner, "Örnek Bluz", "Renk", 1);
+        var bulk = await BulkAsync(shop.Owner, Id(second), ("Mavi", null, BarcodeAllocator.Format(4)), ("Yeşil", null, null));
+        bulk.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await bulk.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("variants").EnumerateArray().Select(v => v.GetProperty("barcode").GetString())
+            .Should().Equal(BarcodeAllocator.Format(4), BarcodeAllocator.Format(3));
+        (await RowsAsync(Id(second))).Should().Equal(("Renk", "Mavi", BarcodeAllocator.Format(5)), ("Renk", "Yeşil", BarcodeAllocator.Format(6)));
+        (await NextAsync(shop.LicenseId)).Should().Be(7);
+    }
+
     // ---- dosyaya özel yardımcılar (HTTP olanlar sahip istemcisiyle; beden ekleme isActive = true) ----
 
     /// <summary>Yanıt gövdesinin <c>id</c> alanı (kart ya da beden).</summary>

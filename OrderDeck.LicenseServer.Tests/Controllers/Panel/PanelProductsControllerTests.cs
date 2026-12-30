@@ -230,7 +230,7 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         var next = await CreateProductAsync(client, "Tek kalem");
         var first = await CreateProductAsync(other, "Diğer lisans");
 
-        next.Variants.Single().Barcode.Should().Be("0000000002");
+        next.Variants.Single().Barcode.Should().Be(BarcodeAllocator.Format(3));
         first.Variants.Single().Barcode.Should().Be("0000000001");
     }
 

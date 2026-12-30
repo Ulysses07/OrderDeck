@@ -740,7 +740,7 @@ public class PanelProductVariantsControllerTests : IClassFixture<ApiFactory>
 
     /// <summary>
     /// Toplu uç de aynı bekçiden geçmeli: barkod çözümü tek huniden
-    /// (<c>ResolveBarcodeAsync</c>) akıyor, bu test o huninin toplu yolda da
+    /// (<c>CheckManualBarcodeAsync</c>) akıyor, bu test o huninin toplu yolda da
     /// kullanıldığını çiviliyor.
     /// </summary>
     [Fact]
