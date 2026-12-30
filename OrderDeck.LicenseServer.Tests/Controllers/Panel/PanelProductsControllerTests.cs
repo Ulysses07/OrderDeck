@@ -359,6 +359,43 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         (await TitleAsync(resp)).Should().Be("barcode-counter-busy");
     }
 
+    // Elle yazılan beden barkodu 10 haneli değil (tedarikçi EAN'ı gibi), renk yeni: beden numara almaz, dokunuş da yok;
+    // sayaca yalnız yeni rengin hedef numarası yüzünden yazılır. Yakalama otomatik bedene ya da dokunuşa daralırsa
+    // (tekli `automatic || touched`, toplu `autoCount > 0 || touched`) bu kayıttaki sayaç çakışması 500 olur.
+    [Theory]
+    [InlineData("tekli", "PK_BarcodeCounters")]
+    [InlineData("tekli", ProductTargetBarcode.BarcodeIndex)]
+    [InlineData("tekli", ProductTargetBarcode.TargetIndex)]
+    [InlineData("toplu", "PK_BarcodeCounters")]
+    [InlineData("toplu", ProductTargetBarcode.BarcodeIndex)]
+    [InlineData("toplu", ProductTargetBarcode.TargetIndex)]
+    public async Task VaryantEkleme_ElleOnHaneliOlmayanBarkod_YalnizHedefNumarasi_SayacMesgul(string path, string index)
+    {
+        await using var factory = new CounterFaultFactory();
+        var (client, licenseId) = await SeedAsync(factory);
+        var card = await CreateProductAsync(client, "Örnek Etek", axis1Name: "Renk", axis1Role: 1);
+        var typed = $"EL-{Guid.NewGuid():N}"[..14];
+        var item = new { axis1Value = "Siyah", isActive = true, barcode = typed };          // yalnız Siyah hedefi numara alır
+        var variants = $"/api/panel/products/{card.Id}/variants";
+        Task<HttpResponseMessage> SendAsync() => path == "tekli"
+            ? client.PostAsJsonAsync(variants, item)
+            : client.PostAsJsonAsync($"{variants}/bulk", new { items = new[] { item } });
+
+        factory.Fault.Index = index;
+        factory.Fault.BeforeFailure = () => Task.CompletedTask;
+        var resp = await SendAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await TitleAsync(resp)).Should().Be("barcode-counter-busy");
+
+        // Hata tek seferlik: tekrar yazılır; beden elle değeri taşır, istek tek numara (hedefin) ayırdı.
+        (await SendAsync()).StatusCode.Should().Be(path == "tekli" ? HttpStatusCode.Created : HttpStatusCode.OK);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.ProductVariants.SingleAsync(v => v.ProductId == card.Id)).Barcode.Should().Be(typed);
+        (await db.ProductTargetBarcodes.SingleAsync(t => t.ProductId == card.Id)).Barcode.Should().Be(BarcodeAllocator.Format(1));
+        (await db.BarcodeCounters.SingleAsync(c => c.LicenseId == licenseId)).Next.Should().Be(2);
+    }
+
     private sealed class CounterFaultFactory : ApiFactory
     {
         public CounterFault Fault { get; } = new();
