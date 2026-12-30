@@ -1,8 +1,11 @@
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Catalog;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -126,6 +129,10 @@ public class CatalogModelTests : IClassFixture<ApiFactory>
             (typeof(ProductBroadcastCode), nameof(ProductBroadcastCode.SellerAxisValue), CatalogLimits.AxisValue),
             (typeof(ProductBroadcastCode), nameof(ProductBroadcastCode.Code), CatalogLimits.BroadcastCode),
             (typeof(ProductBroadcastCode), nameof(ProductBroadcastCode.CodeNormalized), CatalogLimits.BroadcastCode),
+            (typeof(ProductTargetBarcode), nameof(ProductTargetBarcode.SellerAxisName), CatalogLimits.AxisName),
+            (typeof(ProductTargetBarcode), nameof(ProductTargetBarcode.SellerAxisValue), CatalogLimits.AxisValue),
+            (typeof(ProductTargetBarcode), nameof(ProductTargetBarcode.SellerAxisValueNorm), CatalogLimits.AxisValue),
+            (typeof(ProductTargetBarcode), nameof(ProductTargetBarcode.Barcode), CatalogLimits.Barcode),
         };
 
         foreach (var (entity, property, limit) in expected)
@@ -389,5 +396,48 @@ public class CatalogModelTests : IClassFixture<ApiFactory>
 
         entity.FindProperty(nameof(ProductVariant.Barcode))!
             .IsNullable.Should().BeFalse("barkodsuz varyant var olmamalı");
+    }
+
+    [Fact]
+    public void Urun_barkodu_iki_tekil_indeks_urune_kaskad_lisans_skaler()
+    {
+        using var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>()
+            .UseSqlServer("Server=model-okuma;Database=yok").Options);
+        var et = db.GetService<IDesignTimeModel>().Model.FindEntityType(typeof(ProductTargetBarcode))!;
+        et.GetTableName().Should().Be("ProductTargetBarcodes");
+        et.GetIndexes().Select(i => (i.GetDatabaseName(), i.IsUnique, i.GetFilter(), string.Join(",", i.Properties.Select(p => p.Name))))
+            .Should().BeEquivalentTo(new (string?, bool, string?, string)[]
+            {
+                ("IX_ProductTargetBarcodes_LicenseId_Barcode", true, null, "LicenseId,Barcode"),
+                ("IX_ProductTargetBarcodes_ProductId_SellerAxisName_SellerAxisValueNorm", true, null, "ProductId,SellerAxisName,SellerAxisValueNorm"),
+            });
+        var fk = et.GetForeignKeys().Should().ContainSingle("License ilişkisi iki kaskad yolu açardı").Subject;
+        (fk.PrincipalEntityType.ClrType, fk.DeleteBehavior, fk.Properties.Single().Name)
+            .Should().Be((typeof(Product), DeleteBehavior.Cascade, nameof(ProductTargetBarcode.ProductId)));
+        et.GetProperties().Where(p => p.GetCollation() is not null).Select(p => (p.Name, p.GetCollation()))
+            .Should().BeEquivalentTo(new[] { ("SellerAxisName", "Latin1_General_100_BIN2"), ("SellerAxisValueNorm", "Latin1_General_100_BIN2") });
+        et.GetProperties().Where(p => p.IsNullable).Select(p => p.Name).Should().Equal(nameof(ProductTargetBarcode.SellerAxisValue));
+    }
+
+    [Fact]
+    public async Task Urun_barkodu_deger_normu_turetilir_bos_deger_bos_dize()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var license = NewLicense();
+        db.Licenses.Add(license);
+        var product = new Product { Id = Guid.NewGuid(), LicenseId = license.Id, Code = "SK00001", Name = "Örnek Etek",
+            DefaultPrice = 100m, CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow };
+        db.Products.Add(product);
+        var color = new ProductTargetBarcode { LicenseId = license.Id, ProductId = product.Id, SellerAxisName = "Renk",
+            SellerAxisValue = "  kırmızı ", Barcode = BarcodeAllocator.Format(1), CreatedAt = DateTimeOffset.UtcNow };
+        var whole = new ProductTargetBarcode { LicenseId = license.Id, ProductId = product.Id, SellerAxisName = "",
+            Barcode = BarcodeAllocator.Format(2), CreatedAt = DateTimeOffset.UtcNow };
+        db.ProductTargetBarcodes.AddRange(color, whole);
+        await db.SaveChangesAsync();
+        (color.SellerAxisValueNorm, whole.SellerAxisValueNorm).Should().Be(("KIRMIZI", ""));
+        color.SellerAxisValue = "Lacivert";
+        await db.SaveChangesAsync();
+        color.SellerAxisValueNorm.Should().Be("LACIVERT");
     }
 }

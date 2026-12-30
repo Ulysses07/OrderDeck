@@ -92,6 +92,12 @@ public sealed class Product
     public List<ProductBroadcastCode> BroadcastCodes { get; set; } = new();
 
     /// <summary>
+    /// Bu ürünün hedeflerine verilmiş ürün barkodları; uyuyan satırlar dahil
+    /// (satır silinmiyor, yalnız ürün silme götürür).
+    /// </summary>
+    public List<ProductTargetBarcode> TargetBarcodes { get; set; } = new();
+
+    /// <summary>
     /// Satıcı ekseninin sırası: 1, 2 ya da 0 (satıcı ekseni yok). Satıcı
     /// ekseni barkot okutmayla sabitlenen eksendir; yayın kodu ona bağlanır.
     /// Türetme domain'de duruyor çünkü hangi eksenin satıcı ekseni olduğu
