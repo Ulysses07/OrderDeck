@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Tests.Controllers.Panel;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -266,6 +267,33 @@ public class LicensesWpfCatalogPullControllerTests : IClassFixture<ApiFactory>
         var rows = await client.GetFromJsonAsync<List<JsonElement>>($"/api/v1/licenses/{licenseId}/catalog/products");
         rows!.Single(r => r.GetProperty("code").GetString() == "BED1").GetProperty("variants").EnumerateArray()
             .Select(v => v.GetProperty("axis1Value").GetString()).Should().Equal("S", "M", "L", "XL", "4", "10");
+    }
+
+    /// <summary>
+    /// Tek ekranla açılan kart masaüstü telinde bugünkü şekliyle gelir (tasarım §2.3 madde 7): alanlar aynı, sahte
+    /// satır yok, bedenler küçükten büyüğe, izleyici ekseni 2; bedensiz kartın tek otomatik satırı değersiz.
+    /// </summary>
+    [Fact]
+    public async Task Single_screen_card_keeps_the_desktop_wire_shape()
+    {
+        var (client, licenseId) = await SeedAsync(0);
+        var (sized, plain) = (Guid.NewGuid(), Guid.NewGuid());
+        (await client.PostAsJsonAsync("/api/panel/products/complete",
+            PanelProductCompleteTests.With(PanelProductCompleteTests.Bedenli(sized, ("XL", null), ("S", 1), ("M", null), ("L", null)), "broadcastCode", "NAR")))
+            .StatusCode.Should().Be(HttpStatusCode.Created);
+        (await client.PostAsJsonAsync("/api/panel/products/complete", PanelProductCompleteTests.Bedensiz(plain, 2))).StatusCode.Should().Be(HttpStatusCode.Created);
+        var rows = await client.GetFromJsonAsync<List<JsonElement>>($"/api/v1/licenses/{licenseId}/catalog/products");
+        var card = rows!.Single(r => r.GetProperty("id").GetGuid() == sized);
+        card.EnumerateObject().Select(p => p.Name).Should().Equal("id", "categoryId", "code", "name", "nameSearch", "defaultPrice", "shelfLocation",
+            "axis1Name", "axis1Role", "axis2Name", "axis2Role", "updatedAt", "coverPhotoKey", "coverPhotoUrl", "variants", "broadcastCodes");
+        (card.GetProperty("axis1Name").GetString(), card.GetProperty("axis1Role").GetInt32()).Should().Be(("Beden", 2));
+        var variants = card.GetProperty("variants").EnumerateArray().ToList();
+        variants.Select(v => v.GetProperty("axis1Value").GetString()).Should().Equal("S", "M", "L", "XL");
+        variants.Should().OnlyContain(v => v.EnumerateObject().Select(p => p.Name).SequenceEqual(new[] { "id", "axis1Value", "axis2Value", "barcode", "isActive" }));
+        card.GetProperty("broadcastCodes").EnumerateArray().Select(c => (c.GetProperty("code").GetString(), c.GetProperty("sellerAxisValue").ValueKind))
+            .Should().Equal(("NAR", JsonValueKind.Null));
+        rows.Single(r => r.GetProperty("id").GetGuid() == plain).GetProperty("variants").EnumerateArray()
+            .Should().ContainSingle().Which.GetProperty("axis1Value").ValueKind.Should().Be(JsonValueKind.Null);
     }
 
     [Fact]

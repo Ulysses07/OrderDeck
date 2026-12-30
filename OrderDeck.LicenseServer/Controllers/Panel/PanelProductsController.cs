@@ -32,13 +32,16 @@ public sealed partial class PanelProductsController : ControllerBase
     private readonly LicenseDbContext _db;
     private readonly IBroadcastMediaStorage _storage;
     private readonly BarcodeAllocator _barcodes;
+    private readonly ILogger<PanelProductsController> _log;
 
     public PanelProductsController(
-        LicenseDbContext db, IBroadcastMediaStorage storage, BarcodeAllocator barcodes)
+        LicenseDbContext db, IBroadcastMediaStorage storage, BarcodeAllocator barcodes,
+        ILogger<PanelProductsController> log)
     {
         _db = db;
         _storage = storage;
         _barcodes = barcodes;
+        _log = log;
     }
 
     // DİKKAT — positional record'da doğrulama attribute'u PARAMETREYE yazılır,
