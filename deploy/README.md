@@ -275,6 +275,14 @@ IntakeForm__CompanyInvoiceEnabled=
 # varsayılanı 14 gün.
 PersonBalance__MinClientVersion=
 
+# Ürün barkodu (tasarım 2026-12-28 §5.5). docker-compose.yml'de listeli; boş ya da
+# yazılmazsa "false". Görünürlük bayrağı, bütün lisanslar için tek: kapalıyken
+# numaralar yine verilir, aramalar onları tanır ve onarım işi çalışır; yalnız üç
+# alan (panel ürün yanıtı, masaüstü çekmesi, iade satırı) telde yoktur. Yalnız
+# true/false okunur; başka değer (ör. "evet", "1") kapalı sayılır, açılışta tek
+# uyarı yazılır. Açmadan önce aşağıdaki "Ürün barkodu bayrağı" adımları.
+ProductBarcodes__Enabled=false
+
 # Optional: SMTP (set to real values when email features needed)
 SMTP_HOST=smtp.example.com
 SMTP_PORT=587
@@ -969,6 +977,50 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 > S3a ve S3b bloklarındaki "karar katmanı bu sürümde kapalı" cümleleri yalnız
 > o imajlar için geçerlidir; S4'ten o imajlara dönülürse açılmış lisans açık
 > kalır.
+
+> **UYARI — Ürün barkodu tabanı (tasarım 2026-12-28 §5.2–§5.7, §6).** Göç
+> (`AddProductTargetBarcodes`) yalnız `ProductTargetBarcodes` tablosunu ve iki
+> tekil indeksini ekler. Otomatik geri alma (yukarıdaki workflow) önceki imajı
+> çalıştırır; göç kalır, `Down` kullanılmaz.
+>
+> Pencerede önceki imaj:
+> - Tabloyu bilmez (okumaz, yazmaz); ürün silme satırları FK kaskadıyla yine
+>   götürür.
+> - Yeni ürün ve yeni renk numara almaz. Ayırıcısı tabloyu görmez ama sayaç
+>   ortak olduğu için yeni beden numarası ürün numarasıyla çakışmaz; yeni imaj
+>   dönünce açılışta kuyruğa alınan onarım işi eksikleri tamamlar.
+> - Elle beden barkodu bekçisi ve sayaç dokunuşu yoktur: bir bedene ürün
+>   barkoduna eşit değer yazılabilir (masaüstü beden barkodunu önce dener, o
+>   bedenin kartı açılır).
+> - Ad değişimi satırı taşımaz: eski etiket "katalogda yok" der, onarım işi
+>   yeni değere yeni numara verir.
+> - Eksen değişimi satır silmez; yeni imaj dönünce eksen adı tutmayan satırlar
+>   uyur.
+> - Bayrağı bilmez: açık olsa da üç alan telde olmaz; basılı ürün etiketleri
+>   bir sonraki senkronda "katalogda yok" der, beden etiketleri çalışır.
+> - Hangfire `product-barcode-repair` işinin tipini yükleyemez ve "can't be
+>   scheduled" yazar (ölümcül değil). Kalıcı geri çekilirse iş panodan ya da
+>   `RemoveIfExists` ile silinir.
+>
+> Pencere sayımı (salt okunur, sahibin onayıyla, yeni imaj yeniden
+> yayınlanmadan önce), iki tabloda aynı numara:
+> `SELECT COUNT(*) FROM ProductVariants v JOIN ProductTargetBarcodes t ON t.LicenseId = v.LicenseId AND t.Barcode = v.Barcode`
+
+> **Ürün barkodu bayrağı (tasarım 2026-12-28 §5.5).** Bayrak
+> (`ProductBarcodes__Enabled`) bütün lisanslar için tek, varsayılanı `false`.
+> Açmak üretim ayarıdır: sahibin onayıyla, yayın penceresi dışında, bu işi
+> taşıyan masaüstü sürümü yayımlandıktan sonra.
+>
+> Önce salt okunur denetim (sahibin onayıyla):
+> `docker exec orderdeck-license dotnet OrderDeck.LicenseServer.dll product-barcode-readiness --min-version <sürüm>`
+> Çıkış kodu 0 = HAZIR; 1 = eski ya da sürümü kanıtlanamayan etkin cihaz var
+> (lisans başına sayılır; cihaz güncellenip yeniden bildirmeli); 2 = kullanım
+> ya da bağlantı. Kanıt `enable-order-returns`'ünkiyle aynı (son bildirim
+> sürümlüydü).
+>
+> HAZIR ise `.env`'e `ProductBarcodes__Enabled=true`, ardından
+> `docker compose up -d license-server`. Açıldıktan sonra kapatılırsa basılı
+> ürün etiketleri bir sonraki senkronda çalışmaz (beden etiketleri çalışır).
 
 > **Havale soruları (banka havalesi onayı, spec 2026-10-10 §2.7, §14).**
 > Lisansın havale sorularını YALNIZ CLI açar ve kapatır
