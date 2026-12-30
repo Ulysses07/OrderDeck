@@ -65,8 +65,10 @@ public sealed partial class BarcodeLabelViewModel : ObservableObject
         if (hasProductRow)
         {
             // Değer çözümün satıcı değeri: kartın " · Kırmızı" ekiyle aynı
-            // kaynak. Kod basım anında hedefin güncel kodu (çözümün kartı
-            // açtığı kod), panelde yazıldığı gibi, yalnız büyük harfle.
+            // kaynak. Kod çözümün kartı açtığı kod, panelde yazıldığı gibi,
+            // yalnız büyük harfle. Okutmada bu hedefin güncel kodudur; kutuya
+            // emekli bir kod elle yazıldıysa o koddur (rezerve kalır, aynı
+            // ürünü açar).
             var display = string.IsNullOrWhiteSpace(resolution.SellerAxisValue)
                 ? "Ürün etiketi"
                 : $"Ürün etiketi · {resolution.SellerAxisValue.Trim()}";

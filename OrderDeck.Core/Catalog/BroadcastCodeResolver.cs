@@ -47,8 +47,10 @@ public sealed class BroadcastCodeResolver
     /// <para><b>Bu sıra estetik değil, TAŞIYICI.</b> Çakışmada kod kazanıyor,
     /// yani barkodun sahibi ürüne bu yolla ERİŞİLEMEZ olur. Sırayı çevirmek
     /// daha kötüsünü yapardı: operatörün söylediği koda başkasının etiketi
-    /// gölge düşürürdü. Sıra bir testle sabit
-    /// (<c>Yayin_kodu_barkoda_gore_oncelikli</c>).</para>
+    /// gölge düşürürdü. Sıra testlerle sabit
+    /// (<c>Yayin_kodu_barkoda_gore_oncelikli</c>: kod barkoddan önce;
+    /// <c>Yayin_kodu_ve_beden_barkodu_urun_barkodundan_once</c>: beden
+    /// barkodu ürün barkodundan önce).</para>
     ///
     /// <para><b>Çakışma sunucuda ÖNLENİYOR:</b> lisans içinde iki uzay ayrık
     /// tutuluyor — sayaç barkodunun biçimi (10 haneli saf sayı) yayın kodu
@@ -137,8 +139,9 @@ public sealed class BroadcastCodeResolver
     /// açıldığı için parçanın satılabilir olduğuna inanıp kodu izleyicilere
     /// söyler, hata ancak yorumdan gelen sipariş varyanta çevrilemediğinde —
     /// yani yayının ortasında, izleyici parçayı çoktan istemişken — ortaya
-    /// çıkardı. <c>null</c> dönmek operatörü yanlış anda değil, güvenli anda
-    /// durduruyor. <c>FindVariantByBarcode</c>'un doc'u tam da bunun bedelini
+    /// çıkardı. Boş isabet dönmek (kod yok, sebep yok; kart açılmaz)
+    /// operatörü yanlış anda değil, güvenli anda durduruyor.
+    /// <c>FindVariantByBarcode</c>'un doc'u tam da bunun bedelini
     /// uyarıyor — "sessizce bulunamadı demek operatörü etiketin bozuk olduğuna
     /// inandırır" — ve o bedel burada BİLEREK kabul ediliyor: yanlış kırılımla
     /// yayına devam etmek, bir etiketi boşuna şüpheli saymaktan pahalı.
