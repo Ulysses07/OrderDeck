@@ -2,6 +2,7 @@ using FluentAssertions;
 using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
+using OrderDeck.Shared.Text;
 using OrderDeck.Tests.TestHelpers;
 using Xunit;
 
@@ -20,8 +21,9 @@ public class BroadcastCodeResolverTests
     private static BroadcastCodeResolver Build(
         CatalogProduct product,
         IReadOnlyList<CatalogVariant> variants,
-        IReadOnlyList<CatalogBroadcastCode> codes)
-        => Build(new[] { product }, variants, codes);
+        IReadOnlyList<CatalogBroadcastCode> codes,
+        IReadOnlyList<CatalogProductBarcode>? productBarcodes = null)
+        => Build(new[] { product }, variants, codes, productBarcodes);
 
     /// <summary>
     /// Çok ürünlü kurulum. Tek ürünle kurulan testler bir metnin hangi YOLDAN
@@ -32,7 +34,8 @@ public class BroadcastCodeResolverTests
     private static BroadcastCodeResolver Build(
         IReadOnlyList<CatalogProduct> products,
         IReadOnlyList<CatalogVariant> variants,
-        IReadOnlyList<CatalogBroadcastCode> codes)
+        IReadOnlyList<CatalogBroadcastCode> codes,
+        IReadOnlyList<CatalogProductBarcode>? productBarcodes = null)
     {
         // Şema önce göç ettirilmeli: tablolar olmadan her sorgu patlar.
         var db = new InMemorySqlite();
@@ -47,9 +50,21 @@ public class BroadcastCodeResolverTests
             products,
             variants.Select((v, i) => v with { SortOrder = i }).ToList(),
             Array.Empty<CatalogCategory>(),
-            codes);
+            codes,
+            productBarcodes);
         return new BroadcastCodeResolver(repo);
     }
+
+    private static string Numara(int n) => n.ToString("D10");
+    private static CatalogProduct OrnekElbise() => Elbise() with { Name = "Örnek Elbise" };   // Renk satıcı, Beden izleyici
+    private static CatalogProduct BedenliElbise() => new(
+        "p1", null, "SK00001", "SK00001", "Örnek Elbise", 100m, null, "Beden", 2, null, null, null, 0);
+    private static CatalogProduct Eksensiz(string id, string name) => new(
+        id, null, "SK" + id, "SK" + id, name, 50m, null, null, null, null, null, null, 0);
+    private static CatalogVariant Beden(string id, string beden, bool active = true) => new(id, "p1", beden, null, null, active, 0);
+    private static CatalogBroadcastCode Kod(string productId, string? seller, string code, int sortOrder = 0) =>
+        new(productId, seller, code, SearchNormalizer.Normalize(code), 0, sortOrder);
+    private static CatalogProductBarcode Pb(string productId, string? seller, int n) => new(productId, seller, Numara(n));
 
     [Fact]
     public void Kod_urunu_ve_satici_ekseni_degerini_cozer()
@@ -326,5 +341,122 @@ public class BroadcastCodeResolverTests
         // ...ama pasif parçanın etiketi açmaz: kart açılsaydı operatör satışta
         // olmayan bir kırılımı okutmuş olduğunu göremezdi (bkz. karar notu).
         sut.Resolve("0000000002").Should().BeNull();
+    }
+
+    [Fact]
+    public void Urun_barkodu_hedefin_kartini_butun_bedenlerle_acar_cok_renkte_kendi_rengini()
+    {
+        var tek = Build(BedenliElbise(), [Beden("v1", "S"), Beden("v2", "M")], [Kod("p1", null, "ATEŞ")], [Pb("p1", null, 7101)]);
+        var hit = tek.Resolve(Numara(7101))!;
+        hit.Code.Should().Be("ATEŞ");
+        hit.ViewerAxisValues.Should().Equal("S", "M");
+        hit.ProductBarcode.Should().Be(Numara(7101));
+        tek.Resolve("ates")!.ProductBarcode.Should().Be(Numara(7101), "kodla açılan kart da hedefin numarasını taşır");
+
+        var renkli = Build(OrnekElbise(), [V("v1", "Kırmızı", "M"), V("v2", "Mavi", "M"), V("v3", "Mavi", "L")],
+            [Kod("p1", "Kırmızı", "ATEŞ"), Kod("p1", "Mavi", "DENİZ", 1)], [Pb("p1", "Kırmızı", 7102), Pb("p1", "Mavi", 7103)]);
+        var mavi = renkli.Resolve(Numara(7103))!;
+        mavi.Code.Should().Be("DENİZ");
+        mavi.SellerAxisValue.Should().Be("Mavi");
+        mavi.Variants.Select(v => v.Id).Should().Equal("v2", "v3");
+        mavi.ProductBarcode.Should().Be(Numara(7103));
+        renkli.Resolve(Numara(7102))!.Code.Should().Be("ATEŞ");
+    }
+
+    [Fact]
+    public void Yayin_kodu_ve_beden_barkodu_urun_barkodundan_once()
+    {
+        var sut = Build([BedenliElbise(), Eksensiz("p2", "Örnek Çanta")],
+            [Beden("v1", "S"), new CatalogVariant("v9", "p2", null, null, Numara(7104), true, 0)],
+            [Kod("p1", null, "ATEŞ"), Kod("p2", null, "ÇANTA"), Kod("p2", null, Numara(7105), 1)],
+            [Pb("p1", null, 7104), Pb("p1", null, 7105)]);
+
+        sut.Resolve(Numara(7104))!.Product.Id.Should().Be("p2", "beden barkodu ürün barkodundan önce");
+        sut.Resolve(Numara(7105))!.Product.Id.Should().Be("p2", "yayın kodu her şeyden önce");
+    }
+
+    [Fact]
+    public void Kodsuz_hedef_reddedilir_ve_yayin_kodu_yok_sebebini_tasir()
+    {
+        var sut = Build([OrnekElbise(), Eksensiz("p2", "Örnek Kolye")],
+            [V("v1", "Kırmızı", "M"), V("v2", "Mavi", "M") with { Barcode = Numara(7108) },
+             V("v3", "Kırmızı", "L", active: false) with { Barcode = Numara(7109) }],
+            [Kod("p1", "Kırmızı", "ATEŞ")], [Pb("p1", "Mavi", 7106), Pb("p2", null, 7107)]);
+
+        var mavi = sut.Capture(Numara(7106));
+        mavi.Resolution.Should().BeNull();
+        mavi.Uncoded.Should().Be(new UncodedTarget("Mavi"));
+        mavi.Code.Should().Be(Numara(7106), "çözülmeyen metin ham hâliyle akar");
+        sut.Capture(Numara(7107)).Uncoded.Should().Be(new UncodedTarget(null));
+        sut.Capture(Numara(7108)).Uncoded.Should().Be(new UncodedTarget("Mavi"), "etkin beden barkodunun hedefi kodsuz");
+        sut.Capture(Numara(7109)).Uncoded.Should().BeNull("pasif beden barkodu bugünkü iletiyi korur");
+        sut.Capture("Z999").Uncoded.Should().BeNull();
+    }
+
+    [Fact]
+    public void Sekli_uymayan_urun_barkodu_reddedilir_adsiz_eksen_satici_sayilmaz()
+    {
+        var adsiz = Eksensiz("p3", "Örnek Şal") with { Axis1Role = 1 };   // rol Satıcı ama ad yok: sunucuya göre satıcı ekseni yok
+        var sut = Build([OrnekElbise(), Eksensiz("p2", "Örnek Kolye"), adsiz], [],
+            [Kod("p1", null, "ATEŞ"), Kod("p2", null, "BUZ"), Kod("p3", null, "KAR")],
+            [Pb("p1", null, 7110), Pb("p2", "Kırmızı", 7111), Pb("p3", null, 7112)]);
+
+        foreach (var reddedilen in new[] { Numara(7110), Numara(7111) })
+        {
+            var t = sut.Capture(reddedilen);
+            t.Resolution.Should().BeNull();
+            t.Uncoded.Should().BeNull();
+        }
+        sut.Resolve(Numara(7112))!.Code.Should().Be("KAR", "şekil AxisIndexOf ile değil sunucunun tanımıyla ölçülür");
+        sut.Resolve("ates")!.ProductBarcode.Should().BeNull("şekli uymayan satır çekmeceye de çıkmaz");
+    }
+
+    [Fact]
+    public void Butun_bedenleri_pasif_hedef_kod_yazilmis_gibi_acilir()
+    {
+        var sut = Build(BedenliElbise(), [Beden("v1", "S", active: false), Beden("v2", "M", active: false)],
+            [Kod("p1", null, "ATEŞ")], [Pb("p1", null, 7113)]);
+
+        var hit = sut.Resolve(Numara(7113))!;
+        hit.Code.Should().Be("ATEŞ");
+        hit.Variants.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Replikada_urunu_olmayan_urun_barkodu_katalogda_yok()
+    {
+        var sut = Build(BedenliElbise(), [], [Kod("p1", null, "ATEŞ")], [Pb("p-arsiv", null, 7114)]);
+
+        var t = sut.Capture(Numara(7114));
+        t.Resolution.Should().BeNull();
+        t.Uncoded.Should().BeNull();
+    }
+
+    [Fact]
+    public void Urun_barkodu_kod_degisince_guncel_kodla_acilir()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var repo = new CatalogReplicaRepository(db);
+        var sut = new BroadcastCodeResolver(repo);
+        repo.Replace([BedenliElbise()], [Beden("v1", "M")], [], [Kod("p1", null, "ATEŞ")], [Pb("p1", null, 7115)]);
+        sut.Resolve(Numara(7115))!.Code.Should().Be("ATEŞ");
+
+        // Kod değişikliği yeni satırdır: emekli ATEŞ replikada kalır, önce yazılır ve alfabetik önde
+        // (Barkod_emekli_degil_guncel_kodu_verir kalıbı).
+        repo.Replace([BedenliElbise()], [Beden("v1", "M")], [],
+            [Kod("p1", null, "ATEŞ", sortOrder: 1), Kod("p1", null, "KOR", sortOrder: 0)], [Pb("p1", null, 7115)]);
+        sut.Resolve(Numara(7115))!.Code.Should().Be("KOR", "aynı etiket emekli kodu karta çıkarmaz");
+    }
+
+    [Fact]
+    public void Urun_barkodu_bastaki_sifirlari_dusmus_numarayla_eslesmez()
+    {
+        var sut = Build(BedenliElbise(), [], [Kod("p1", null, "ATEŞ")], [Pb("p1", null, 57)]);
+
+        var kisa = sut.Capture("57");
+        kisa.Resolution.Should().BeNull();
+        kisa.Uncoded.Should().BeNull("katalogda yok: başka bir ürün de açılmaz");
+        sut.Resolve(Numara(57))!.Code.Should().Be("ATEŞ");
     }
 }
