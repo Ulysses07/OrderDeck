@@ -24,7 +24,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 [ApiController]
 [Route("api/panel/products")]
 [Authorize(AuthenticationSchemes = "Bearer-Customer")]
-public sealed class PanelProductsController : ControllerBase
+public sealed partial class PanelProductsController : ControllerBase
 {
     private const int DefaultPageSize = 50;
     private const int MaxPageSize = 200;
@@ -293,7 +293,7 @@ public sealed class PanelProductsController : ControllerBase
         var values = fromAxis1.Concat(fromAxis2)
             .GroupBy(SearchNormalizer.Normalize, StringComparer.Ordinal)
             .Select(g => g.First())
-            .OrderBy(v => v, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(v => v, SizeOrder.Values)
             .Take(MaxAxisValueSuggestions)
             .ToList();
 
@@ -520,8 +520,9 @@ public sealed class PanelProductsController : ControllerBase
         var needsVariant = product.Axis1Name is null && product.Variants.Count == 0;
         if (needsVariant)
         {
-            var allocated = await _barcodes.AllocateAsync(product.LicenseId, 1, ct);
-            var created = BuildAutoVariant(product, now, allocated[0]);
+            // Yeni ürün ucuyla ortak yardımcı: istek başına tek ayırma.
+            var numbers = await NewProductNumbers.AllocateAsync(_barcodes, product.LicenseId, 1, ct);
+            var created = BuildAutoVariant(product, now, numbers.VariantBarcodes[0]);
             // Önce navigasyona, sonra DbSet'e: EF'in fixup'ı koleksiyonda zaten varsa
             // bir daha eklemez. Ters sırada aynı satır listeye İKİ kez giriyor ve
             // yanıt DTO'su varyantı çift gösteriyordu (DB'de tek satır vardı).
@@ -791,13 +792,17 @@ public sealed class PanelProductsController : ControllerBase
     {
         if (categoryId is null) return null;
 
-        var exists = await _db.Categories.AnyAsync(
-            c => c.Id == categoryId.Value && c.LicenseId == licenseId, ct);
-
-        return exists
+        return await CategoryExistsAsync(categoryId.Value, licenseId, ct)
             ? null
             : Problem(title: "category-not-found", detail: "Kategori bulunamadı.", statusCode: 400);
     }
+
+    /// <summary>
+    /// Kategori bu lisansta var mı. Sorgu eski uçlarla yeni ürün ucunda ortak; metni
+    /// her uç kendi kurar (eski uçlarda bugünkü "Kategori bulunamadı.").
+    /// </summary>
+    private Task<bool> CategoryExistsAsync(Guid categoryId, Guid licenseId, CancellationToken ct)
+        => _db.Categories.AnyAsync(c => c.Id == categoryId && c.LicenseId == licenseId, ct);
 
     private static ProductVariant BuildAutoVariant(
         Product product, DateTimeOffset now, string barcode) => new()
@@ -848,15 +853,18 @@ public sealed class PanelProductsController : ControllerBase
             p.ShelfLocation,
             p.Axis1Name, p.Axis1Role, p.Axis2Name, p.Axis2Role,
             photoDtos, p.IsArchived, p.CreatedAt, p.UpdatedAt,
-            // Sıralama normalize değerlerde: ASCII'ye katlanmış, yani "Kırmızı"
-            // ile "kirmizi" aynı yere düşüyor.
+            // Sıra SizeOrder'ın tek kuralı: küçükten büyüğe — harf merdiveni (S, M,
+            // L, XL …), sonra sayılar değerine göre, sonra öbür adlar normalize
+            // yazıyla ("Kırmızı" ile "kirmizi" aynı yere düşüyor); önce 1. eksen,
+            // sonra 2. eksen, eşitlikte kimlik. Stok kartı, masaüstü çekmesi ve
+            // öneri çipleri aynı karşılaştırıcıyı kullanıyor: bedenler her ekranda
+            // aynı sırada durur.
             //
             // Burada collation riski YOK: p.Variants bir List ve Include ile zaten
-            // belleğe yüklendi, bu OrderBy LINQ-to-Objects — SQL'e hiç çevrilmiyor.
-            // StringComparer.Ordinal yine de açıkça yazılı, çünkü varsayılan
-            // karşılaştırıcı kültüre bağlıdır (sunucunun kültürü değişince sıra da
-            // değişirdi); ordinal, sırayı sağlayıcıdan ve kültürden bağımsız
-            // deterministik tutar. Collation'a karşı asıl önlem WPF çekme ucunda
+            // belleğe yüklendi, bu sıralama LINQ-to-Objects — SQL'e hiç çevrilmiyor.
+            // SizeOrder kültürden de bağımsız (sayı invariant okunur, yazı ordinal
+            // karşılaştırılır); sunucunun kültürü değişince sıra değişmez.
+            // Collation'a karşı asıl önlem WPF çekme ucunda
             // (LicensesWpfCatalogPullController) — sırayı istemci orada devralıyor.
             OrderedVariants(p)
                 .Select(v => new VariantDto(
@@ -875,9 +883,8 @@ public sealed class PanelProductsController : ControllerBase
             .Select(v => new StockVariantDto(v.Id, v.Axis1Value, v.Axis2Value, v.IsActive))
             .ToList());
 
-    private static IEnumerable<ProductVariant> OrderedVariants(Product p) => p.Variants
-        .OrderBy(v => v.Axis1ValueNorm, StringComparer.Ordinal)
-        .ThenBy(v => v.Axis2ValueNorm, StringComparer.Ordinal);
+    private static IEnumerable<ProductVariant> OrderedVariants(Product p)
+        => SizeOrder.Sort(p.Variants, v => v.Axis1Value, v => v.Axis2Value, v => v.Id);
 
     private Task<Guid?> ResolveActiveLicenseAsync(CancellationToken ct)
         => PanelLicenseScope.ResolveAsync(_db, User, ct);

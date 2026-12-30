@@ -11,6 +11,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.Catalog;
 using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 
@@ -200,7 +201,9 @@ public sealed class PanelStockController : ControllerBase
         };
         if (!image.Axisless)
         {
-            foreach (var variant in image.Variants.Values)
+            // Satırlar beden sırasında (SizeOrder); sürümün özet girdisi CountSnapshot'ta kimlik sırasında kalır, yani
+            // dağıtım anında açık bir sayım ekranı bayatlamaz. Genel satır yine ilk.
+            foreach (var variant in SizeOrder.Sort(image.Variants.Values, v => v.Axis1Value, v => v.Axis2Value, v => v.Id))
             {
                 var values = new List<string?>(axes.Count);
                 if (image.Axis1Name is not null) values.Add(variant.Axis1Value);
@@ -304,13 +307,9 @@ public sealed class PanelStockController : ControllerBase
                         statusCode: StatusCodes.Status409Conflict);
 
                 var now = DateTimeOffset.UtcNow;
-                var entry = _db.StockMovements.Add(new StockMovement
-                {
-                    Id = Guid.NewGuid(), LicenseId = licenseId.Value, RequestId = req.RequestId,
-                    ProductId = key.ProductId, ProductVariantId = key.ProductVariantId,
-                    Quantity = req.Quantity, Reason = StockMovementReason.Entry, Note = req.Note,
-                    OccurredAt = now, CreatedAt = now, CreatedByOperatorId = User.GetOperatorId()
-                });
+                var entry = _db.StockMovements.Add(StockEntryRow.Create(
+                    licenseId.Value, key.ProductId, key.ProductVariantId, req.Quantity, req.Note,
+                    req.RequestId, User.GetOperatorId(), now));
                 try
                 {
                     await _db.SaveChangesAsync(ct);

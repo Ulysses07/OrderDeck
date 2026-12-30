@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Catalog;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -119,6 +120,91 @@ public class PanelBroadcastCodesControllerTests : IClassFixture<ApiFactory>
     {
         var body = await res.Content.ReadFromJsonAsync<JsonElement>();
         return body.GetProperty("detail").GetString()!;
+    }
+
+    /// <summary>
+    /// Bugünkü ret başlıklarının ve metinlerinin bekçisi. Kurallar ortak
+    /// yardımcıya (<c>BroadcastCodeRules</c>) taşındı; bu uçta başlık ve metin
+    /// harfi harfine aynı kalmalı.
+    /// </summary>
+    [Fact]
+    public async Task Put_rejections_keep_their_exact_titles_and_texts()
+    {
+        var client = await NewPanelClientAsync();
+        var owner = await NewOrnekCardAsync(client, "Örnek Elbise Lila", seller: true);
+        var target = await NewOrnekCardAsync(client, "Örnek Elbise Mavi", seller: true);
+        var plain = await NewOrnekCardAsync(client, "Örnek Şal", seller: false);
+        Task<HttpResponseMessage> PutAsync(Guid id, string? seller, string code) =>
+            client.PutAsJsonAsync($"/api/panel/products/{id}/broadcast-codes", new { sellerAxisValue = seller, code });
+        (await PutAsync(owner.Id, "Siyah", "ATEŞ")).StatusCode.Should().Be(HttpStatusCode.OK);
+        (await PutAsync(plain.Id, null, "GECE")).StatusCode.Should().Be(HttpStatusCode.OK);
+        var manual = $"KOD-{Guid.NewGuid():N}"[..12];
+        (await SetBarcodeAsync(client, target.Id, manual)).StatusCode.Should().Be(HttpStatusCode.OK);
+        const string Exit = " Kod tek başına devredilemez; boşaltmak için o ürünü arşivle (kodları silinir) ya da hiç stok hareketi yoksa sil.";
+
+        await ExpectAsync(await PutAsync(target.Id, "Siyah", "   "), 400, "missing-code", "Yayın kodu boş olamaz.");
+        await ExpectAsync(await PutAsync(target.Id, "Siyah", "---"), 400, "invalid-code", "Yayın kodu en az bir harf ya da rakam içermeli.");
+        await ExpectAsync(await PutAsync(target.Id, "Siyah", BarcodeAllocator.Format(42)), 400, "reserved-barcode-format",
+            "10 haneli saf sayı barkod numarası olarak ayrıldı; yayın kodu olarak kullanılamaz.");
+        var shadow = manual.ToLowerInvariant();
+        await ExpectAsync(await PutAsync(target.Id, "Siyah", shadow), 409, "code-shadows-barcode",
+            $"'{shadow}' bir varyantın barkoduyla aynı; yayın kodu olarak kullanılırsa o barkod okutulduğunda yanlış ürün açılır. Başka bir kod seç.");
+        await ExpectAsync(await PutAsync(target.Id, "Siyah", "ATEŞ"), 409, "broadcast-code-taken",
+            $"'ATEŞ' kodu '{owner.Code} {owner.Name}' ürününde 'Siyah' değerine ayrılmış.{Exit}");
+        await ExpectAsync(await PutAsync(target.Id, "Siyah", "ates"), 409, "broadcast-code-taken",
+            $"'ates' ('ATEŞ' ile aynı sayılıyor) kodu '{owner.Code} {owner.Name}' ürününde 'Siyah' değerine ayrılmış.{Exit}");
+        await ExpectAsync(await PutAsync(target.Id, "Siyah", "GECE"), 409, "broadcast-code-taken",
+            $"'GECE' kodu '{plain.Code} {plain.Name}' ürününe ayrılmış.{Exit}");
+    }
+
+    /// <summary>
+    /// ProblemDetails yanıtında durum, <c>title</c> ve <c>detail</c> birebir.
+    /// </summary>
+    private static async Task ExpectAsync(
+        HttpResponseMessage res, int status, string title, string detail)
+    {
+        ((int)res.StatusCode).Should().Be(status);
+        var body = await res.Content.ReadFromJsonAsync<JsonElement>();
+        body.GetProperty("title").GetString().Should().Be(title);
+        body.GetProperty("detail").GetString().Should().Be(detail);
+    }
+
+    /// <summary>
+    /// Eski uçla (<c>POST /api/panel/products</c>) "Örnek" adlı bir kart açar.
+    /// <paramref name="seller"/> ise "Renk" ekseni satıcı rolünde ve altında
+    /// Siyah varyantı; değilse eksensiz (otomatik varyantı sunucu açar). Kartın
+    /// sunucunun verdiği stok kodu ve kayıtlı adı döner.
+    /// </summary>
+    private static async Task<(Guid Id, string Code, string Name)> NewOrnekCardAsync(
+        HttpClient client, string name, bool seller)
+    {
+        var created = seller
+            ? await client.PostAsJsonAsync("/api/panel/products", new
+            {
+                name,
+                defaultPrice = 100m,
+                axis1Name = "Renk",
+                axis1Role = 1,
+            })
+            : await client.PostAsJsonAsync("/api/panel/products", new
+            {
+                name,
+                defaultPrice = 100m,
+            });
+        created.StatusCode.Should().Be(HttpStatusCode.Created);
+
+        var dto = await created.Content.ReadFromJsonAsync<JsonElement>();
+        var id = dto.GetProperty("id").GetGuid();
+
+        if (seller)
+        {
+            var variant = await client.PostAsJsonAsync(
+                $"/api/panel/products/{id}/variants",
+                new { axis1Value = "Siyah", isActive = true });
+            variant.StatusCode.Should().Be(HttpStatusCode.Created);
+        }
+
+        return (id, dto.GetProperty("code").GetString()!, dto.GetProperty("name").GetString()!);
     }
 
     /// <summary>

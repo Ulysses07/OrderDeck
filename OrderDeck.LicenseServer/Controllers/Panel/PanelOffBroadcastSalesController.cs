@@ -350,11 +350,9 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
 
         return Ok(products.Select(p =>
         {
-            // Ürün kartının sırası: normalleştirilmiş eksen değerleri, kültürden bağımsız ordinal.
-            var own = byProduct[p.Id]
-                .OrderBy(v => v.Axis1Norm, StringComparer.Ordinal)
-                .ThenBy(v => v.Axis2Norm, StringComparer.Ordinal)
-                .ToList();
+            // Ürün kartının sırası: SizeOrder'ın tek beden kuralı (küçükten büyüğe; önce 1. eksen, sonra 2. eksen,
+            // eşitlikte kimlik), bellekte ve kültürden bağımsız.
+            var own = SizeOrder.Sort(byProduct[p.Id], v => v.Axis1Value, v => v.Axis2Value, v => v.Id).ToList();
             return new SaleProductDto(
                 p.Id, p.Code, p.Name, p.DefaultPrice, covers.GetValueOrDefault(p.Id), p.Axis1Name, p.Axis2Name,
                 own.Select(v => new SaleVariantDto(v.Id, v.Axis1Value, v.Axis2Value)).ToList(),

@@ -174,16 +174,13 @@ public sealed class PanelProductVariantsController : ControllerBase
         //    kombinasyonu iki kez üretmiş ya da iki farklı yazım aynı değere
         //    normalize olmuş olabilir ("Siyah" / "siyah"). Bu kontrol olmasaydı
         //    hata ancak benzersiz indeksten dönerdi — yani prod'da 500 olarak.
-        for (var i = 0; i < built.Count; i++)
-        for (var j = i + 1; j < built.Count; j++)
-            if (string.Equals(built[i].Axis1ValueNorm, built[j].Axis1ValueNorm,
-                    StringComparison.Ordinal)
-                && string.Equals(built[i].Axis2ValueNorm, built[j].Axis2ValueNorm,
-                    StringComparison.Ordinal))
-                return Problem(title: "duplicate-in-batch",
-                    detail: $"'{Describe(built[j].Axis1Value, built[j].Axis2Value)}' "
-                          + "listede birden fazla kez var.",
-                    statusCode: 409);
+        //    Tarama kuralı yeni ürün ucuyla ortak (VariantValues); metin burada kalır.
+        if (VariantValues.FirstDuplicate(
+                built.Select(b => (b.Axis1ValueNorm, b.Axis2ValueNorm)).ToList()) is { } dup)
+            return Problem(title: "duplicate-in-batch",
+                detail: $"'{Describe(built[dup.Second].Axis1Value, built[dup.Second].Axis2Value)}' "
+                      + "listede birden fazla kez var.",
+                statusCode: 409);
 
         // 3) Var olanlarla çakışma — tekil uçla aynı kural, aynı metot.
         foreach (var segments in built)
@@ -474,8 +471,8 @@ public sealed class PanelProductVariantsController : ControllerBase
             return default;
         }
 
-        var axis1Value = Trim(req.Axis1Value);
-        var axis2Value = Trim(req.Axis2Value);
+        var axis1Value = VariantValues.Trim(req.Axis1Value);
+        var axis2Value = VariantValues.Trim(req.Axis2Value);
 
         if (axis1Value is null || (product.Axis2Name is not null && axis2Value is null))
         {
@@ -492,13 +489,13 @@ public sealed class PanelProductVariantsController : ControllerBase
         }
 
         // Normalleştirici arama, benzersizlik ve canlı eşleştirme ile ORTAK
-        // (SearchNormalizer): kopyası yazılsaydı tanımlar zamanla ayrışırdı.
-        // Kolonun kendisi SaveChanges zincirinde de aynı fonksiyonla doluyor;
-        // buradaki hesap yalnız ÖN kontrol sorgusu için.
+        // (VariantValues.Normalize → SearchNormalizer): kopyası yazılsaydı
+        // tanımlar zamanla ayrışırdı. Kolonun kendisi SaveChanges zincirinde de
+        // aynı fonksiyonla doluyor; buradaki hesap yalnız ÖN kontrol sorgusu için.
         return new Segments(
             axis1Value, axis2Value,
-            SearchNormalizer.Normalize(axis1Value),
-            SearchNormalizer.Normalize(axis2Value));
+            VariantValues.Normalize(axis1Value),
+            VariantValues.Normalize(axis2Value));
     }
 
     /// <summary>

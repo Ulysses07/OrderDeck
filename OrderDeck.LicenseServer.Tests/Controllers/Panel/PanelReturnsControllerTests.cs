@@ -593,6 +593,31 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         (await OptionsAsync(owner, a.Id)).Should().BeEquivalentTo(withFee, o => o.WithStrictOrdering(), "Mod Off");
     }
 
+    [Fact]
+    public async Task DegisimSecenekleri_BedenSirasinda()
+    {
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var license = NewLicense(customerId, now.AddDays(-1), sectionsEnabled: false);
+        var buyer = Projection(license.Id, $"ornekhesap{Guid.NewGuid():N}"[..20]);
+        var session = NewSession(license.Id, now.AddDays(-5));
+        var shipped = NewShipment(license.Id, buyer, ShipmentStatus.Shipped, now.AddDays(-2));
+        var sweater = With(NewProduct(license.Id, "Beden", AxisRole.Viewer), p => p.Name = "Örnek Kazak");
+        var sizes = new[] { "XL", "L", "S", "M" }.Select(v => NewVariant(sweater, v)).ToArray();
+        var sale = With(Sale(license.Id, buyer, shipped, now.AddDays(-5), sizes[3]), o =>
+        {
+            o.SessionId = session.Id;
+            o.SessionReleasedAt = session.ReleasedAt;
+        });
+        await ChangeAsync(db =>
+        {
+            db.Licenses.Add(license); db.WpfCustomerProjections.Add(buyer); db.StreamSessions.Add(session);
+            db.Shipments.Add(shipped); db.Products.Add(sweater); db.ProductVariants.AddRange(sizes); db.Orders.Add(sale);
+        });
+
+        (await OptionsAsync(owner, buyer.Id)).Orders.Single().Variants.Select(v => v.Size).Should().Equal("S", "L", "XL");
+    }
+
     /// <summary>
     /// G23: Shipped dosyada, güvenilir <c>ParentOrderId</c> taşıyan ve ürün bağı boş kesin yedek, asıl gelmeden
     /// listelenmez. Aynı lisans ve yayındaki ürünü ve varyantı geçerli asıl gelince listelenir (asıl iptalli olsa da).

@@ -185,7 +185,7 @@ public class PanelMediaAccessTests
         media.Deliver(put, HttpMethod.Put, at + sig.Lifetime + TimeSpan.FromSeconds(1)).Should().Be(Delivery.Expired);
         media.Contains(key).Should().BeFalse("süresi dolmuş PUT nesne yazmaz");
         media.Deliver(put, HttpMethod.Put, at + sig.Lifetime).Should().Be(Delivery.Ok);
-        (await media.HeadAsync(key)).Should().Be(new MediaObjectInfo(PhotoSize, Photo));
+        (await media.HeadAsync(key)).Should().Be(new MediaObjectInfo(PhotoSize, Photo, at + sig.Lifetime));
 
         var wa = await ((IWhatsAppMediaStore)media).CreateDownloadUrlAsync(
             $"{WhatsAppMediaKeys.LicensePrefix(Guid.NewGuid())}x.jpg", TimeSpan.FromMinutes(5));
