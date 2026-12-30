@@ -26,6 +26,13 @@ namespace OrderDeck.Labeling;
 /// <see cref="EncodeWithQuietZone"/> ve <see cref="MmToHundredths"/> saf
 /// hesap; ileride sunucu tarafında da çağrılabilsinler diye platformsuz
 /// bırakıldılar (ZXing'in çekirdek paketi de platformsuz).</para>
+///
+/// <para><b>İki düzen:</b> beden etiketi ad, beden satırı, çizgiler ve numara
+/// taşır. Ürün etiketi (<c>Label.BroadcastCode</c> dolu) beden satırının
+/// yerine hedefin yayın kodunu büyük ve kalın basar; renk satırı (kod rengi
+/// zaten belirtir), beden ve fiyat yok. Kod hiç kesilmez: kesik bir kod başka
+/// bir kod gibi okunabilir. Sığmazsa punto küçülür, en küçük puntoda da
+/// sığmazsa basım durur.</para>
 /// </summary>
 public static class BarcodeLabelDocument
 {
@@ -44,20 +51,58 @@ public static class BarcodeLabelDocument
     private const float TopMarginMm = 1.5f;
     private const float NameLineMm = 4f;
     private const float VariantLineMm = 3.5f;
+    // Ürün etiketinde beden satırının yerini alan yayın kodu satırı.
+    private const float BroadcastCodeLineMm = 6f;
     private const float BarToCodeGapMm = 1f;
     private const float CodeLineMm = 3f;
     private const float BottomMarginMm = 1f;
 
     /// <summary>
-    /// Düzenin dikeyde ihtiyaç duyduğu asgari etiket yüksekliği (mm).
+    /// Yayın kodunun en büyük puntosu (mm). Satır yüksekliğinden türetiliyor
+    /// (satır payı 1 mm, ad ve beden satırının kuralı): satır büyütülünce yazı
+    /// da onunla büyüsün, ikisi ayrışmasın.
+    /// </summary>
+    public const float BroadcastCodeMaxFontMm = BroadcastCodeLineMm - 1f;
+
+    /// <summary>
+    /// Yayın kodunun en küçük puntosu (mm): ad satırının puntosu. Kod etiketin
+    /// büyük çapası; ad puntosunun altına inerse uzaktan okunmaz. Bu puntoda
+    /// 58 mm'ye yirmiden çok büyük harf sığar. Satır yüksekliği sabit kaldığı
+    /// için punto küçülse de dikey bütçe değişmez.
+    /// </summary>
+    public const float BroadcastCodeMinFontMm = NameLineMm - 1f;
+
+    /// <summary>
+    /// Beden etiketinin dikeyde ihtiyaç duyduğu asgari yükseklik (mm).
     ///
-    /// <para>Varyant satırı VAR sayılıyor: barkodu olan şey varyanttır, satır
+    /// <para>Beden satırı VAR sayılıyor: beden barkodu taşıyan etikette satır
     /// pratikte hep dolu. Yok sayıp 3.5 mm kısmak, satırın çıktığı anda
-    /// kırpılan bir etiket üretirdi — kapının tek işi bunu engellemek.</para>
+    /// kırpılan bir etiket üretirdi. Ürün etiketi bu satırı taşımaz ama yerine
+    /// daha yüksek kod satırı gelir; onun bütçesi
+    /// <see cref="MinProductLabelHeightMm"/>. Kapı tek bir sabite bakmıyor,
+    /// basılacak etiketlerin en yükseğine bakıyor
+    /// (<see cref="RequiredHeightMm"/>): yalnız beden etiketi basan, ürün
+    /// etiketine yetmeyen kâğıt bugünkü gibi çalışmaya devam eder.</para>
     /// </summary>
     public const float MinLabelHeightMm =
         TopMarginMm + NameLineMm + VariantLineMm + BarHeightMm
         + BarToCodeGapMm + CodeLineMm + BottomMarginMm;
+
+    /// <summary>
+    /// Ürün etiketinin (ad, yayın kodu, çizgiler, numara) dikeyde ihtiyaç
+    /// duyduğu asgari yükseklik (mm): beden satırının yerinde yayın kodu
+    /// satırı. 60 × 30 varsayılanına sığar.
+    /// </summary>
+    public const float MinProductLabelHeightMm =
+        TopMarginMm + NameLineMm + BroadcastCodeLineMm + BarHeightMm
+        + BarToCodeGapMm + CodeLineMm + BottomMarginMm;
+
+    /// <summary>
+    /// Yayın kodu en küçük puntoda da etikete sığmadığında basımı durduran
+    /// ileti. Çekmece onu hata yolundan olduğu gibi gösterir.
+    /// </summary>
+    public const string CodeDoesNotFitMessage =
+        "Yayın kodu etikete sığmıyor; daha kısa bir kod ver ya da etiket genişliğini büyüt.";
 
     /// <summary>
     /// Milimetreyi <see cref="PrintDocument"/>'ın kullandığı 1/100 inch
@@ -124,7 +169,10 @@ public static class BarcodeLabelDocument
     /// <para><b>Neden ayrı bir kapı:</b> genişlik taşması patlarken yükseklik
     /// taşması SESSİZDİ. Ayarlar 10 mm yüksekliğe izin veriyor (ölçü müşteri
     /// etiketiyle paylaşılıyor, orada 10 mm mantıklı olabilir) ama barkod
-    /// düzeni <see cref="MinLabelHeightMm"/> mm istiyor. Kısa kâğıtta çizgilerin
+    /// düzeni <paramref name="requiredMm"/> mm istiyor (beden etiketi
+    /// <see cref="MinLabelHeightMm"/>, ürün etiketi
+    /// <see cref="MinProductLabelHeightMm"/>; basılacak etiketlerden
+    /// <see cref="RequiredHeightMm"/> hesaplar). Kısa kâğıtta çizgilerin
     /// altı ve insan-okur satır yazıcı tarafından kırpılır: etiket gözle
     /// neredeyse doğru görünür, ürüne yapıştırılır, sonra okuyucu ötmez ve elle
     /// yazılacak numara da yoktur. Genişlikte reddedilen hata sınıfının aynısı.</para>
@@ -136,18 +184,57 @@ public static class BarcodeLabelDocument
     ///
     /// <para>Saf hesap: System.Drawing'e dokunmuyor, platformsuz kalıyor.</para>
     /// </summary>
-    public static void EnsureLabelHeightFits(int labelHeightMm)
+    public static void EnsureLabelHeightFits(int labelHeightMm, float requiredMm = MinLabelHeightMm)
     {
-        if (labelHeightMm < MinLabelHeightMm)
+        if (labelHeightMm < requiredMm)
             throw new ArgumentException(
                 $"{labelHeightMm} mm etiket barkod düzenine yetmiyor: en az " +
-                $"{MinLabelHeightMm:0.#} mm gerekiyor. Ayarlar'dan etiket " +
+                $"{requiredMm:0.#} mm gerekiyor. Ayarlar'dan etiket " +
                 "yüksekliğini büyüt.",
                 nameof(labelHeightMm));
     }
 
-    /// <summary>Tek etikette basılacak içerik.</summary>
-    public sealed record Label(string Barcode, string ProductName, string VariantName);
+    /// <summary>
+    /// Basılacak etiketlerin en yükseğinin istediği yükseklik (mm): herhangi
+    /// biri ürün etiketiyse (yayın kodu dolu) <see cref="MinProductLabelHeightMm"/>,
+    /// yoksa <see cref="MinLabelHeightMm"/>.
+    ///
+    /// <para>Saf hesap: System.Drawing'e dokunmuyor, platformsuz kalıyor.</para>
+    /// </summary>
+    public static float RequiredHeightMm(IReadOnlyList<Label> labels) =>
+        labels.Any(l => l.BroadcastCode is { Length: > 0 })
+            ? MinProductLabelHeightMm
+            : MinLabelHeightMm;
+
+    /// <summary>
+    /// Tek etikette basılacak içerik. <c>BroadcastCode</c> doluysa ürün
+    /// etiketidir: beden satırı (<c>VariantName</c>) basılmaz, yerine kod
+    /// olduğu gibi basılır (büyük harfe çevirme çağıranın işi).
+    /// </summary>
+    public sealed record Label(string Barcode, string ProductName, string VariantName, string? BroadcastCode = null);
+
+    /// <summary>
+    /// Yayın kodunun <paramref name="maxWidthMm"/> genişliğe sığan en büyük
+    /// puntosu (mm): <see cref="BroadcastCodeMaxFontMm"/>'den 0.5 mm adımla
+    /// <see cref="BroadcastCodeMinFontMm"/>'ye iner; hiçbiri sığmazsa null.
+    ///
+    /// <para><b>Neden kesmiyoruz:</b> ad "…" ile kırpılabilir, kod
+    /// kırpılamaz — kesik bir kod başka bir kod gibi okunur, etiketteki kodu
+    /// elle yazan operatörü yanlış ürüne götürür. Sığmayan kodda karar
+    /// çağıranın: <see cref="Build"/> bütün basımı durdurur.</para>
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    internal static float? FitBroadcastCodeFontMm(Graphics g, string code, string fontFamily, float maxWidthMm)
+    {
+        g.PageUnit = GraphicsUnit.Millimeter;
+        for (var size = BroadcastCodeMaxFontMm; size >= BroadcastCodeMinFontMm; size -= 0.5f)
+        {
+            using var font = new Font(fontFamily, size, FontStyle.Bold, GraphicsUnit.Millimeter);
+            if (g.MeasureString(code, font).Width <= maxWidthMm)
+                return size;
+        }
+        return null;
+    }
 
     /// <summary>
     /// Her etiketi <paramref name="copies"/> kez basan bir belge kurar.
@@ -169,16 +256,33 @@ public static class BarcodeLabelDocument
         if (copies <= 0)
             throw new ArgumentOutOfRangeException(nameof(copies));
         // Yükseklik kapısı EN BAŞTA: yazıcı seçilmeden, sayfa boyutu
-        // kurulmadan patlıyor. Yüke bağlı olmadığı için tek etiket bile
+        // kurulmadan patlıyor. Yüke değil düzene bağlı (ürün etiketi varsa
+        // onun bütçesi, yoksa beden etiketininki), bu yüzden tek etiket bile
         // kodlanmadan bilinebiliyor.
-        EnsureLabelHeightFits(heightMm);
+        EnsureLabelHeightFits(heightMm, RequiredHeightMm(labels));
 
-        var queue = new List<(Label Label, bool[] Modules)>(labels.Count * copies);
+        var queue = new List<(Label Label, bool[] Modules, float CodeFontMm)>(labels.Count * copies);
         foreach (var label in labels)
         {
             var modules = EncodeForLabel(label.Barcode, widthMm);
+
+            // Yayın kodunun puntosu da burada seçiliyor, çizimde değil:
+            // sığmayan kod tek sayfa gitmeden BÜTÜN basımı durdurur (genişlik
+            // kapısının kalıbı). Yalnız o etiketi atlayıp öbürlerini basmak,
+            // operatörün eksik etiketi fark etmemesine yol açardı. Kenar ad
+            // satırınınki: iki yanda 1 mm.
+            var codeFontMm = 0f;
+            if (label.BroadcastCode is { Length: > 0 } code)
+            {
+                using var measure = new Bitmap(1, 1);
+                using var g = Graphics.FromImage(measure);
+                // paramName yok: ileti çekmecede harfi harfine görünür.
+                codeFontMm = FitBroadcastCodeFontMm(g, code, fontFamily, widthMm - 2f)
+                    ?? throw new ArgumentException(CodeDoesNotFitMessage);
+            }
+
             for (var i = 0; i < copies; i++)
-                queue.Add((label, modules));
+                queue.Add((label, modules, codeFontMm));
         }
 
         var doc = new PrintDocument();
@@ -202,8 +306,8 @@ public static class BarcodeLabelDocument
                 return;
             }
 
-            var (label, modules) = queue[index];
-            DrawLabel(e.Graphics!, label, modules, widthMm, fontFamily);
+            var (label, modules, codeFontMm) = queue[index];
+            DrawLabel(e.Graphics!, label, modules, widthMm, fontFamily, codeFontMm);
             index++;
             e.HasMorePages = index < queue.Count;
         };
@@ -212,7 +316,7 @@ public static class BarcodeLabelDocument
 
     [SupportedOSPlatform("windows")]
     private static void DrawLabel(
-        Graphics g, Label label, bool[] modules, int widthMm, string fontFamily)
+        Graphics g, Label label, bool[] modules, int widthMm, string fontFamily, float codeFontMm)
     {
         // Grafik birimi milimetreye çevriliyor: bütün ölçüler etiketin
         // fiziksel boyutuyla aynı dilde olsun, dpi hesabı tek yerde kalsın.
@@ -246,7 +350,16 @@ public static class BarcodeLabelDocument
             nameFont, black, 1f, y);
         y += NameLineMm;
 
-        if (label.VariantName.Length > 0)
+        if (label.BroadcastCode is { Length: > 0 } broadcastCode)
+        {
+            // Ürün etiketi: beden satırının yerinde yayın kodu, Build'in
+            // seçtiği (sığan en büyük) puntoyla. TruncateToWidth YOK: kesik
+            // bir kod başka bir kod gibi okunur. Beden satırı basılmaz.
+            using var broadcastCodeFont = new Font(fontFamily, codeFontMm, FontStyle.Bold, GraphicsUnit.Millimeter);
+            g.DrawString(broadcastCode, broadcastCodeFont, black, 1f, y);
+            y += BroadcastCodeLineMm;
+        }
+        else if (label.VariantName.Length > 0)
         {
             g.DrawString(
                 TruncateToWidth(g, label.VariantName, variantFont, widthMm - 2f),

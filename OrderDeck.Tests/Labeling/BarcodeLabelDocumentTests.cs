@@ -1,3 +1,6 @@
+using System.Drawing;
+using System.Drawing.Printing;
+using System.Reflection;
 using FluentAssertions;
 using OrderDeck.Core.Settings;
 using OrderDeck.Labeling;
@@ -91,9 +94,10 @@ public class BarcodeLabelDocumentTests
     {
         // Kullanıcı hiç ayara dokunmadan barkod bastığında iş görmeli.
         // Düzen sabitleri büyütülürse bu test varsayılanla birlikte
-        // güncellenmesi gerektiğini söyler.
+        // güncellenmesi gerektiğini söyler. Ürün etiketi çekmecede varsayılan
+        // seçili geldiği için ölçü onun daha yüksek bütçesi.
         new AppSettings().LabelHeightMm
-            .Should().BeGreaterThanOrEqualTo((int)BarcodeLabelDocument.MinLabelHeightMm);
+            .Should().BeGreaterThanOrEqualTo((int)Math.Ceiling(BarcodeLabelDocument.MinProductLabelHeightMm));
     }
 
     [Fact]
@@ -117,5 +121,123 @@ public class BarcodeLabelDocumentTests
         // ayrışsaydı biri kâğıda otururken diğeri kayardı.
         BarcodeLabelDocument.MmToHundredths(60)
             .Should().Be(LabelPrintDocument.MmToHundredths(60));
+    }
+
+    // ── Ürün etiketi (ürün barkodu, 0.9.16) ─────────────────────────────
+    // Ad, büyük yayın kodu, çizgiler, numara; beden satırı yok. Kod kesilmez:
+    // punto küçülür, en küçük puntoda da sığmazsa basım durur. Yükseklik kapısı
+    // basılacak etiketlerden hesaplanır. Sayfa gerçek yazıcı olmadan 60 × 30 mm,
+    // 203 dpi'lik bir bit eşlemeye çizilir.
+
+    [Fact]
+    public void Urun_etiketi_28_5_beden_etiketi_26_mm_ister()
+    {
+        BarcodeLabelDocument.MinLabelHeightMm.Should().Be(26f);
+        BarcodeLabelDocument.MinProductLabelHeightMm.Should().Be(28.5f);
+        BarcodeLabelDocument.RequiredHeightMm([BedenEtiketi()]).Should().Be(26f);
+        BarcodeLabelDocument.RequiredHeightMm([BedenEtiketi(), UrunEtiketi("ATEŞ")]).Should().Be(28.5f);
+    }
+
+    [Fact]
+    public void Yukseklik_28_beden_etiketi_gecer_urun_etiketi_reddedilir()
+    {
+        var beden = () => Belge(BedenEtiketi(), heightMm: 28).Dispose();
+        var urun = () => Belge(UrunEtiketi("ATEŞ"), heightMm: 28);
+        var urun29 = () => Belge(UrunEtiketi("ATEŞ"), heightMm: 29).Dispose();
+
+        beden.Should().NotThrow("beden etiketi bugünkü gibi 26 mm ister");
+        urun.Should().Throw<ArgumentException>().Which.Message.Should().Contain("Ayarlar'dan etiket yüksekliğini büyüt");
+        urun29.Should().NotThrow();
+    }
+
+    [Fact]
+    public void Uzun_kod_kesilmez_punto_kuculur_sigmazsa_basilmaz()
+    {
+        using var bmp = new Bitmap(1, 1);
+        using var g = Graphics.FromImage(bmp);
+
+        BarcodeLabelDocument.FitBroadcastCodeFontMm(g, "ATEŞ", "Arial", 58f).Should().Be(BarcodeLabelDocument.BroadcastCodeMaxFontMm);
+        BarcodeLabelDocument.FitBroadcastCodeFontMm(g, new string('W', 16), "Arial", 58f).Should()
+            .BeLessThan(BarcodeLabelDocument.BroadcastCodeMaxFontMm).And.BeGreaterThanOrEqualTo(BarcodeLabelDocument.BroadcastCodeMinFontMm);
+        BarcodeLabelDocument.FitBroadcastCodeFontMm(g, new string('W', 32), "Arial", 58f).Should().BeNull();
+        var sigmayan = () => Belge(UrunEtiketi(new string('W', 32)));
+        sigmayan.Should().Throw<ArgumentException>().Which.Message
+            .Should().Be("Yayın kodu etikete sığmıyor; daha kısa bir kod ver ya da etiket genişliğini büyüt.");
+    }
+
+    [Fact]
+    public void Urun_etiketi_cizimi_butcede_kod_satiri_dolu_beden_satiri_yok()
+    {
+        using var urun = IlkSayfa(UrunEtiketi("ATEŞ"));
+        using var adli = IlkSayfa(UrunEtiketi("ATEŞ") with { VariantName = "Kırmızı · M" });
+        using var beden = IlkSayfa(BedenEtiketi());
+
+        SonMurekkepMm(urun).Should().BeInRange(26.5, 28.5, "kod satırı çizgileri ve numarayı 6 mm aşağı iter");
+        MurekkepVar(urun, fromMm: 5.5, toMm: 11.5).Should().BeTrue("ad satırının altında büyük kod satırı");
+        AyniPikseller(urun, adli).Should().BeTrue("ürün etiketinde beden satırı yok");
+        SonMurekkepMm(beden).Should().BeLessThanOrEqualTo(26);
+    }
+
+    private const double MmPerPixel = 25.4 / 203;
+
+    private static string Numara(int n) => n.ToString("D10");
+
+    private static BarcodeLabelDocument.Label UrunEtiketi(string kod) => new(Numara(7801), "Örnek Elbise", "", kod);
+
+    private static BarcodeLabelDocument.Label BedenEtiketi() => new(Numara(7802), "Örnek Elbise", "Kırmızı · M");
+
+    private static PrintDocument Belge(BarcodeLabelDocument.Label label, int heightMm = 30) =>
+        BarcodeLabelDocument.Build([label], copies: 1, printerName: null, widthMm: 60, heightMm, fontFamily: "Arial");
+
+    /// <summary>
+    /// İlk sayfayı 60 × 30 mm'lik, 203 dpi'lik (yazıcının ızgarası) bir bit
+    /// eşlemeye çizer; <c>LabelPrintDocumentTests.RenderFirstPage</c> kalıbı.
+    /// </summary>
+    private static Bitmap IlkSayfa(BarcodeLabelDocument.Label label)
+    {
+        using var doc = Belge(label);
+        var bmp = new Bitmap(480, 240);
+        bmp.SetResolution(203f, 203f);
+        using var g = Graphics.FromImage(bmp);
+        g.Clear(Color.White);
+        var bounds = new Rectangle(0, 0, bmp.Width, bmp.Height);
+        var args = new PrintPageEventArgs(g, bounds, bounds, new PageSettings());
+        typeof(PrintDocument)
+            .GetMethod("OnPrintPage", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(doc, new object[] { args });
+        return bmp;
+    }
+
+    private static bool Murekkep(Bitmap bmp, int x, int y) => bmp.GetPixel(x, y).R < 128;
+
+    /// <summary>Mürekkep düşen en alt satırın alt kenarı (mm); mürekkep yoksa 0.</summary>
+    private static double SonMurekkepMm(Bitmap bmp)
+    {
+        for (var y = bmp.Height - 1; y >= 0; y--)
+            for (var x = 0; x < bmp.Width; x++)
+                if (Murekkep(bmp, x, y))
+                    return (y + 1) * MmPerPixel;
+        return 0;
+    }
+
+    private static bool MurekkepVar(Bitmap bmp, double fromMm, double toMm)
+    {
+        var from = Math.Max(0, (int)Math.Floor(fromMm / MmPerPixel));
+        var to = Math.Min(bmp.Height, (int)Math.Ceiling(toMm / MmPerPixel));
+        for (var y = from; y < to; y++)
+            for (var x = 0; x < bmp.Width; x++)
+                if (Murekkep(bmp, x, y))
+                    return true;
+        return false;
+    }
+
+    private static bool AyniPikseller(Bitmap a, Bitmap b)
+    {
+        if (a.Width != b.Width || a.Height != b.Height) return false;
+        for (var y = 0; y < a.Height; y++)
+            for (var x = 0; x < a.Width; x++)
+                if (a.GetPixel(x, y).ToArgb() != b.GetPixel(x, y).ToArgb())
+                    return false;
+        return true;
     }
 }
