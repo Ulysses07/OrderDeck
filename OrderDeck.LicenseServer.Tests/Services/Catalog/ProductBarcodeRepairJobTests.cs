@@ -70,6 +70,28 @@ public sealed class ProductBarcodeRepairJobTests
         (await RowsAsync(factory, conflicted)).Should().ContainSingle();
     }
 
+    /// <summary>
+    /// Sayfa döngüsü (kimlik anahtarı): sayfa küçültülür, ürünler birden çok sayfaya yayılır. 5/2 kısa son sayfayla,
+    /// 6/2 tam katla (son sayfa boş) biter. Her ürün bir kez taranır ve kimlik sırasıyla birer numara alır: anahtar
+    /// ilerlemezse ya da karşılaştırma şaşarsa sayı tutmaz, ürün atlanır ya da koşu süre dolunca iptalle düşer.
+    /// </summary>
+    [Theory]
+    [InlineData(5, 2)]
+    [InlineData(6, 2)]
+    public async Task Sayfalar_kimlik_sirasiyla_ilerler_her_urun_bir_kez_taranir(int count, int pageSize)
+    {
+        await using var factory = new RepairFactory();
+        var license = await PanelMediaAccessTests.AddLicenseAsync(factory, Guid.NewGuid(), DateTimeOffset.UtcNow.AddDays(-1));
+        var products = new List<Guid>();
+        for (var i = 0; i < count; i++) products.Add(await SeedPlainAsync(factory, license));
+
+        (await RunAsync(factory, pageSize)).Should().Be(new ProductBarcodeRepairJob.Report(count, count, count, 0, 0));
+        var ordered = products.Order().ToArray();
+        for (var i = 0; i < ordered.Length; i++)
+            (await RowsAsync(factory, ordered[i])).Should().Equal((string.Empty, (string?)null, BarcodeAllocator.Format(i + 1)));
+        (await RunAsync(factory, pageSize)).Should().Be(new ProductBarcodeRepairJob.Report(count, 0, 0, 0, 0));
+    }
+
     [Fact]
     public void Takvim_0528_UTC_ve_acilista_bir_kez_kuyruga_alinir()
     {
@@ -88,6 +110,17 @@ public sealed class ProductBarcodeRepairJobTests
     {
         using var scope = f.Services.CreateScope();
         return await scope.ServiceProvider.GetRequiredService<ProductBarcodeRepairJob>().RunAsync(default);
+    }
+
+    /// <summary>Sayfası küçültülmüş iş, yeni kapsamda DI'dan: sayfa döngüsünü sınar. İlerlemeyen anahtar testi
+    /// asılı bırakmasın diye koşu süre dolunca iptal edilir.</summary>
+    private static async Task<ProductBarcodeRepairJob.Report> RunAsync(ApiFactory f, int pageSize)
+    {
+        using var scope = f.Services.CreateScope();
+        var job = scope.ServiceProvider.GetRequiredService<ProductBarcodeRepairJob>();
+        job.PageSize = pageSize;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        return await job.RunAsync(timeout.Token);
     }
 
     /// <summary>Ürünün hedef satırları veritabanından, numaraya göre: (eksen adı, ham değer, numara).</summary>

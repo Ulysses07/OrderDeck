@@ -1,3 +1,4 @@
+using System.Data.SqlTypes;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -63,6 +64,25 @@ public sealed class ProductBarcodeRepairJobRelationalTests(SqlServerContainerFix
         (await RowsAsync(factory, busy)).Should().ContainSingle();
     }
 
+    /// <summary>
+    /// Sayfa döngüsü SQL'de: sayfa tek ürüne küçültülür, her sayfa dolu, son sayfa boş. <c>Id &gt; @last</c> ve
+    /// <c>ORDER BY Id</c> sunucuda, SQL Server'ın <c>uniqueidentifier</c> sırasıyla (.NET'in <see cref="Guid"/>
+    /// sırası değil; beklenen sıra <see cref="SqlGuid"/> ile) çalışır. Her ürün bir kez taranır, o sırayla birer
+    /// numara alır; ikinci koşu yazmaz.
+    /// </summary>
+    [Fact]
+    public async Task Sayfalama_SqlSirasiyla_HerUrunuBirKezTarar()
+    {
+        var products = new List<Guid> { busy, free };
+        for (var i = 0; i < 3; i++) products.Add(await SeedPlainAsync(factory, licenseId));
+
+        (await RunAsync(factory, pageSize: 1)).Should().Be(new ProductBarcodeRepairJob.Report(5, 5, 5, 0, 0));
+        var sqlOrder = products.OrderBy(id => new SqlGuid(id)).ToArray();
+        for (var i = 0; i < sqlOrder.Length; i++)
+            (await RowsAsync(factory, sqlOrder[i])).Should().Equal((string.Empty, (string?)null, BarcodeAllocator.Format(i + 1)));
+        (await RunAsync(factory, pageSize: 1)).Should().Be(new ProductBarcodeRepairJob.Report(5, 0, 0, 0, 0));
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     /// <summary>İşi yeni kapsamda DI'dan çözer (kayıt böylece sınanır) ve bir kez koşturur.</summary>
@@ -70,6 +90,17 @@ public sealed class ProductBarcodeRepairJobRelationalTests(SqlServerContainerFix
     {
         using var scope = f.Services.CreateScope();
         return await scope.ServiceProvider.GetRequiredService<ProductBarcodeRepairJob>().RunAsync(default);
+    }
+
+    /// <summary>Sayfası küçültülmüş iş, yeni kapsamda DI'dan: sayfa döngüsünü sınar. İlerlemeyen anahtar testi
+    /// asılı bırakmasın diye koşu süre dolunca iptal edilir.</summary>
+    private static async Task<ProductBarcodeRepairJob.Report> RunAsync(ApiFactory f, int pageSize)
+    {
+        using var scope = f.Services.CreateScope();
+        var job = scope.ServiceProvider.GetRequiredService<ProductBarcodeRepairJob>();
+        job.PageSize = pageSize;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        return await job.RunAsync(timeout.Token);
     }
 
     /// <summary>Ürünün hedef satırları veritabanından, numaraya göre: (eksen adı, ham değer, numara).</summary>
