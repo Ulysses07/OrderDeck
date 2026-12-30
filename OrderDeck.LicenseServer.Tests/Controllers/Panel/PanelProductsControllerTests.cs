@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -1318,6 +1319,42 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
             "/api/panel/products/axis-values?name=Beden");
 
         resp!.Values.Should().BeEquivalentTo(new[] { "M" });
+    }
+
+    [Fact]
+    public async Task Varyantlar_BedenSirasinda_KartVeStokGorunumu()
+    {
+        var (client, _) = await SeedAsync();
+        var product = await CreateProductAsync(client, "Örnek Elbise", axis1Name: "Beden", axis1Role: 2);
+        var items = new[] { "XL", "10", "M", "4", "S", "L" }.Select(v => new { axis1Value = v, isActive = true });
+        (await client.PostAsJsonAsync($"/api/panel/products/{product.Id}/variants/bulk", new { items }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        string[] beklenen = ["S", "M", "L", "XL", "4", "10"];
+
+        (await client.GetFromJsonAsync<ProductDto>($"/api/panel/products/{product.Id}"))!
+            .Variants.Select(v => v.Axis1Value).Should().Equal(beklenen);
+        (await client.GetFromJsonAsync<JsonElement>($"/api/panel/products/{product.Id}?view=stock"))
+            .GetProperty("variants").EnumerateArray().Select(v => v.GetProperty("axis1Value").GetString())
+            .Should().Equal(beklenen);
+    }
+
+    [Fact]
+    public async Task OneriCipleri_BedenSirasiylaKesin()
+    {
+        var (client, _) = await SeedAsync();
+        async Task CardAsync(string name, string axis, int role, params string[] values)
+        {
+            var card = await CreateProductAsync(client, name, axis1Name: axis, axis1Role: role);
+            (await client.PostAsJsonAsync($"/api/panel/products/{card.Id}/variants/bulk",
+                new { items = values.Select(v => new { axis1Value = v, isActive = true }) })).StatusCode.Should().Be(HttpStatusCode.OK);
+        }
+        await CardAsync("Örnek Elbise", "Beden", 2, "XL", "10", "M", "4", "S", "L");
+        await CardAsync("Örnek Şal", "Renk", 1, "Şarap", "Zeytin", "Çivit", "Kırmızı", "Koyu Mavi");
+
+        (await client.GetFromJsonAsync<AxisValues>("/api/panel/products/axis-values?name=Beden"))!.Values
+            .Should().BeEquivalentTo(new[] { "S", "M", "L", "XL", "4", "10" }, o => o.WithStrictOrdering());
+        (await client.GetFromJsonAsync<AxisValues>("/api/panel/products/axis-values?name=Renk"))!.Values
+            .Should().BeEquivalentTo(new[] { "Çivit", "Kırmızı", "Koyu Mavi", "Şarap", "Zeytin" }, o => o.WithStrictOrdering());
     }
 
     [Fact]

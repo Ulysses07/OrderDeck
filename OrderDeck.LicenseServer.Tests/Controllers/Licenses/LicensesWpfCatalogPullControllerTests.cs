@@ -248,6 +248,27 @@ public class LicensesWpfCatalogPullControllerTests : IClassFixture<ApiFactory>
     }
 
     [Fact]
+    public async Task Variants_follow_the_size_ladder()
+    {
+        var (client, licenseId) = await SeedAsync(0);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            var product = new Product { Id = Guid.NewGuid(), LicenseId = licenseId, Code = "BED1", Name = "Örnek Elbise",
+                DefaultPrice = 50m, Axis1Name = "Beden", Axis1Role = AxisRole.Viewer, CreatedAt = now, UpdatedAt = now };
+            db.Products.Add(product);
+            foreach (var value in new[] { "XL", "10", "M", "4", "S", "L" })
+                db.ProductVariants.Add(new ProductVariant { Id = Guid.NewGuid(), LicenseId = licenseId, ProductId = product.Id,
+                    Axis1Value = value, Barcode = $"b-{Guid.NewGuid():N}", CreatedAt = now, UpdatedAt = now });
+            await db.SaveChangesAsync();
+        }
+        var rows = await client.GetFromJsonAsync<List<JsonElement>>($"/api/v1/licenses/{licenseId}/catalog/products");
+        rows!.Single(r => r.GetProperty("code").GetString() == "BED1").GetProperty("variants").EnumerateArray()
+            .Select(v => v.GetProperty("axis1Value").GetString()).Should().Equal("S", "M", "L", "XL", "4", "10");
+    }
+
+    [Fact]
     public async Task Archived_products_are_excluded()
     {
         var (client, licenseId) = await SeedAsync(2, archiveFirst: true);
