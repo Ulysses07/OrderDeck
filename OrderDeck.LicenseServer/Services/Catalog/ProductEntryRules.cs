@@ -82,8 +82,8 @@ public static class ProductEntryRules
         new(409, "product-create-busy", "Aynı anda başka bir işlem yapıldı; bu ürün kaydedilmedi. Kaydet'e yeniden bas.");
 
     /// <summary>
-    /// Benzersiz indeks iki bedeni aynı saydı, ama hangi ikisi olduğu bulunamadı (yalnız veritabanı harmanlaması
-    /// ayırıyor). Öğe yolu yazılamadığı için alan liste düzeyinde.
+    /// Benzersiz indeks iki bedeni aynı saydı, ama hangi ikisi olduğu bulunamadı (uygulamanın karşılaştırması
+    /// ayırıyor, yalnız veritabanı harmanlaması aynı sayıyor). Öğe yolu yazılamadığı için alan liste düzeyinde.
     /// </summary>
     public static readonly ProductEntryRejection DuplicateSizeUnlocated =
         new(400, "duplicate-size", "İki beden aynı sayılıyor. Bedenleri kontrol edip birini çıkar.", "sizes");
@@ -121,7 +121,10 @@ public static class ProductEntryRules
     private static ProductEntryRejection InvalidQuantity(string field) =>
         new(400, "invalid-quantity", "Adet 0 ile 100.000 arasında bir tam sayı olmalı.", field);
 
-    /// <summary>Fotoğraf bu ürünün önekinde değil, istekte tekrar ediyor ya da boş. Sıra numarası <paramref name="index"/> + 1.</summary>
+    /// <summary>
+    /// Fotoğraf bu ürünün önekinde değil, istekte tekrar ediyor, boş ya da anahtar 512'den uzun; eşzamanlı bir
+    /// yazım aynı anahtarı aldıysa da. Sıra numarası <paramref name="index"/> + 1.
+    /// </summary>
     public static ProductEntryRejection PhotoKeyInvalid(int index) =>
         new(400, "invalid-photo-key", $"{index + 1}. fotoğraf bu ürüne ait değil. Çıkarıp yeniden ekle.", $"photos[{index}]");
 
@@ -287,9 +290,11 @@ public static class ProductEntryRules
             ? req.Sizes?.Count(s => s?.Quantity >= 1) ?? 0
             : req.Quantity >= 1 ? 1 : 0;
 
-    /// <summary>Kırpar; boş ya da yalnız boşluksa <c>null</c>.</summary>
-    public static string? Clean(string? value)
-        => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    /// <summary>
+    /// Kırpar; boş ya da yalnız boşluksa <c>null</c>. Kuralın tek tanımı <see cref="VariantValues.Trim"/>: beden
+    /// değeri eski uçlarla aynı kırpılır (§6.1.12).
+    /// </summary>
+    public static string? Clean(string? value) => VariantValues.Trim(value);
 
     /// <summary>
     /// Tekrar özeti: kanonik içeriğin SHA-256'sı (32 bayt). Anlamı aynı iki gövde aynı baytı verir: metinler

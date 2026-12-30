@@ -17,7 +17,8 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <summary>
 /// Tek ekrandan ürün girişi (tasarım §6.1): yeni kartın kaydı ve kart doğmadan fotoğraf yükleme adresi. İki eylem de
 /// bu denetleyicide: yol sabit (<c>api/panel/products/complete…</c>), kayıt ucuyla aynı yerde durur. Yeni uçların
-/// retleri <see cref="ProductEntryRules"/> kataloğundan, ProblemDetails biçiminde döner (§6.1.11).
+/// retleri <see cref="ProductEntryRules"/> kataloğundan, ProblemDetails biçiminde döner (§6.1.11); fotoğraf adresinin
+/// tür ve boyut retleri bugünkü <see cref="ProductPhotoRules"/> başlık ve metinleriyle.
 /// </summary>
 public sealed partial class PanelProductsController
 {
@@ -59,8 +60,9 @@ public sealed partial class PanelProductsController
     /// <summary>
     /// Kart henüz doğmadan fotoğraf için imzalı yükleme adresi (§6.1.10). Sıra: lisans, kimlik, bu lisansta kart
     /// (başka lisansa bakılmaz: kimliğin varlığı sızmasın), tür, boyut. Anahtar bugünkü önekte
-    /// (<c>{licenseId:N}/products/{productId:N}/{guid:N}.img</c>); ürün silme, gece yetim temizliği ve lisans silme
-    /// onu değişmeden süpürür. Veritabanına yazılmaz.
+    /// (<c>{licenseId:N}/products/{productId:N}/{guid:N}.img</c>): karta bağlanırsa ürün silmesiyle birlikte silinir;
+    /// hiç bağlanmazsa gece yetim temizliği (24 saat sonra) ya da lisans silme onu değişmeden süpürür. Veritabanına
+    /// yazılmaz.
     /// </summary>
     [PanelAccess(PanelSection.Catalog)]
     [HttpPost("complete/photo-upload-url")]
@@ -101,7 +103,8 @@ public sealed partial class PanelProductsController
         if (req.ProductId is not { } productId || productId == Guid.Empty)
             return Reject(ProductEntryRules.InvalidProductId);
 
-        // Tekrar özeti (§6.1.5): yalnız hesap, doğrulanmamış istekle de çalışır; günlük satırına yazılır.
+        // Tekrar özeti (§6.1.5): yalnız hesap, doğrulanmamış istekle de çalışır; istek günlüğü satırına
+        // (SalesCommandLog.RequestHash) yazılır.
         var digest = ProductEntryRules.Digest(req);
 
         // Tekrar araması bütün doğrulamalardan önce (§6.1.4 adım 6): ilk denemesi yazılmış bir tekrar ne kendi kodu
@@ -143,8 +146,9 @@ public sealed partial class PanelProductsController
         if (photoRejection is not null) return Reject(photoRejection);
 
         // Deneme döngüsü (§6.1.7): beklemesiz; her deneme yeni işlem, yeni now, temiz izleyici. Hiçbir şey taahhüt
-        // edilmediği için güvenli. Yarışlar (SK, sayaç, barkod, kilitlenme) baştan denenir; kod, beden ve fotoğraf
-        // indeksleri denenmez, sahibin diliyle reddedilir; başka her hata yeniden fırlar (500).
+        // edilmediği için güvenli. Yarışlar (SK, sayaç, barkod, kilitlenme) baştan denenir; kod indeksi sahibi
+        // okunursa reddedilir, okunamazsa baştan denenir; beden ve fotoğraf indeksleri denenmez, sahibin diliyle
+        // reddedilir; başka her hata yeniden fırlar (500).
         for (var attempt = 1; ; attempt++)
         {
             try

@@ -1,6 +1,10 @@
 namespace OrderDeck.LicenseServer.Services.Catalog;
 
-/// <summary>Yeni kartın numaraları, istek başına tek ayırmadan (§6.1.8). Barkod işi ürün barkodunu buraya ekler.</summary>
+/// <summary>
+/// Yeni kartın numaraları, istek başına tek ayırmadan (§6.1.8). Barkod işi ürün barkodunu buraya ekler.
+/// Eski kayıt ve düzenleme yolu da (<c>PanelProductsController.SaveProductAsync</c>, eksensiz kartın otomatik
+/// satırı) bunu çağırır: genişletme o çağrıda bugün olduğu gibi tek numara ayırmalı, eski uçlar bayt bayt aynı kalsın.
+/// </summary>
 public sealed record NewProductNumbers(IReadOnlyList<string> VariantBarcodes)
 {
     /// <summary>

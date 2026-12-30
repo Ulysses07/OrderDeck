@@ -55,7 +55,7 @@ public sealed record CancellableOrderDto(
 /// </summary>
 /// <param name="Price">Katalog fiyatı (<see cref="Product.DefaultPrice"/>); öneridir, satırda değiştirilebilir.</param>
 /// <param name="CoverUrl">Katalog listesindekiyle aynı kapak adresi; fotoğrafsız üründe null.</param>
-/// <param name="Variants">Etkin varyantlar, eksen değerine göre sıralı; eksensiz üründe boş.</param>
+/// <param name="Variants">Etkin varyantlar, beden sırasıyla (<c>SizeOrder</c>); eksensiz üründe boş.</param>
 /// <param name="MatchedVariantId">Sorgu bu varyantın barkoduna tam eşit; değilse null.</param>
 public sealed record SaleProductDto(
     Guid Id,
@@ -280,9 +280,7 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
             ? []
             : await _db.ProductVariants.AsNoTracking()
                 .Where(v => v.LicenseId == licenseId && withAxes.Contains(v.ProductId) && v.IsActive)
-                .Select(v => new SaleVariantRow(
-                    v.Id, v.ProductId, v.Axis1Value, v.Axis2Value, v.Axis1ValueNorm, v.Axis2ValueNorm,
-                    v.Barcode == term))
+                .Select(v => new SaleVariantRow(v.Id, v.ProductId, v.Axis1Value, v.Axis2Value, v.Barcode == term))
                 .ToListAsync(ct);
         var byProduct = variants.ToLookup(v => v.ProductId);
 
@@ -440,6 +438,5 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
 
     /// <summary>Satış aramasının okuduğu varyant alanları; barkodun kendisi okunmaz, yalnız sorguya eşitliği.</summary>
     private sealed record SaleVariantRow(
-        Guid Id, Guid ProductId, string? Axis1Value, string? Axis2Value, string Axis1Norm, string Axis2Norm,
-        bool Scanned);
+        Guid Id, Guid ProductId, string? Axis1Value, string? Axis2Value, bool Scanned);
 }

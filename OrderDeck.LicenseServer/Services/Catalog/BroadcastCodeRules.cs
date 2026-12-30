@@ -94,12 +94,16 @@ public static class BroadcastCodeRules
 
     /// <summary>
     /// Kodu tutan ürünün etiketi: stok kodu ve adı ("SK00012 Örnek Elbise Lila").
-    /// Ürün bulunamazsa <c>null</c>.
+    /// Ürün bulunamazsa <c>null</c>. Ön koşul: <paramref name="holder"/>
+    /// arayanın lisansıyla <see cref="Holding"/>'den gelmiş olmalı.
     /// </summary>
     /// <remarks>
-    /// LicenseId süzgeci kiracı güvenliği için gereksiz (sahip satırı zaten
-    /// arayanın lisansından süzülerek bulundu) ama depo kuralı: yayın kodu
-    /// yolundaki sorgular istisnasız kiracıyla süzülüyor.
+    /// Süzgeç arayanın değil, satırın lisansıyla (<c>holder.LicenseId</c>):
+    /// kiracı yalıtımını bu yardımcı tek başına sağlamaz, ön koşul sağlar.
+    /// İki çağıran da (<c>PUT broadcast-codes</c> ve tek ekran kaydı) satırı
+    /// <c>Holding(…, arayanın lisansı, …)</c> ile buluyor. Süzgeç yine de
+    /// duruyor, depo kuralı: yayın kodu yolundaki sorgular istisnasız
+    /// kiracıyla süzülüyor.
     /// </remarks>
     public static Task<string?> OwnerLabelAsync(
         LicenseDbContext db, ProductBroadcastCode holder, CancellationToken ct)
