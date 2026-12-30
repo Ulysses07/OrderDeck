@@ -36,10 +36,12 @@ public class SizeOrderTests
 
     [Fact] public void ToplamSira_BirinciSonraIkinciEksenSonraKimlik()
     {
-        var (a, b, c, d) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
-        Satir[] rows = [new("M", "Mavi", a), new("M", "Kırmızı", b), new("S", null, c), new("M", "Mavi", d)];
+        // Kimlikler artan sırada (g[0] < g[1] < g[2] < g[3]) ve satırlara karışık verilir: kimlik ya da 2. eksen
+        // kuralı düşerse sonuç her koşumda değişir (OrderBy kararlı olduğu için rastgele kimlik bunu yalnız bazen yakalardı).
+        var g = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.Order().ToArray();
+        Satir[] rows = [new("M", "Mavi", g[2]), new("M", "Kırmızı", g[3]), new("S", null, g[0]), new("M", "Mavi", g[1])];
         SizeOrder.Sort(rows, r => r.Bir, r => r.Iki, r => r.Id).Select(r => r.Id)
-            .Should().Equal(new[] { c, b }.Concat(new[] { a, d }.Order()));
+            .Should().Equal(g[0], g[3], g[1], g[2]);
     }
 
     [Fact] public void Kultur_TrTrSirayiDegistirmez()
@@ -49,6 +51,9 @@ public class SizeOrderTests
         {
             CultureInfo.CurrentCulture = new CultureInfo("tr-TR");
             Sirala("Irmak", "ipek", "İnci", "ılık", "M", "S").Should().Equal("S", "M", "ılık", "İnci", "ipek", "Irmak");
+            // tr-TR'de ondalık ayırıcı virgül: sayı kültürle okunsaydı "38.5" ve "38,5" "diğer" sınıfına düşerdi.
+            // Değerleri eşit, eşitlikte normalize yazı ordinal (',' < '.').
+            Sirala("40", "38.5", "4", "38,5", "M").Should().Equal("M", "4", "38,5", "38.5", "40");
         }
         finally { CultureInfo.CurrentCulture = onceki; }
     }
