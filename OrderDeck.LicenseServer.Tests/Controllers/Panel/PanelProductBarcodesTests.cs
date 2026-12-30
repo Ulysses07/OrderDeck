@@ -154,10 +154,97 @@ public sealed class PanelProductBarcodesTests(ProductBarcodesApiFactory factory)
         (await NextAsync(shop.LicenseId)).Should().Be(7);
     }
 
+    [Fact]
+    public async Task KatalogYaniti_YalnizCanliHedefler_NormSirasi_HamYazim()
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        var card = await CreateAsync(shop.Owner, "Örnek Elbise", "Renk", 1, "Beden", 2);
+        (await BulkAsync(shop.Owner, Id(card), ("kırmızı", "S", null), ("Mavi", "S", null), ("Çivit", "M", null))).EnsureSuccessStatusCode();
+        await SeedRowsAsync(shop.LicenseId, Id(card), ("Model", "Kırmızı", 90), ("Renk", "Yeşil", 91), ("", null, 92));   // uyuyan, yetim, uyuyan
+        var got = await GetAsync(shop.Owner, Id(card));
+        got.EnumerateObject().Last().Name.Should().Be("productBarcodes");
+        got.GetProperty("productBarcodes").EnumerateArray().Should().OnlyContain(b => b.EnumerateObject().Select(p => p.Name).SequenceEqual(new[] { "sellerAxisValue", "barcode" }));
+        BarcodesOf(got).Should().Equal(("Çivit", BarcodeAllocator.Format(6)), ("kırmızı", BarcodeAllocator.Format(4)), ("Mavi", BarcodeAllocator.Format(5)));
+    }
+
+    [Fact]
+    public async Task KatalogYaniti_SaticiEkseniYoksaTekSatir_VaryantsizSaticiEksenliBosDizi_TekEkranKaydiDahil()
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        BarcodesOf(await CreateAsync(shop.Owner, "Örnek Şal")).Should().Equal(((string?)null, BarcodeAllocator.Format(2)));
+        BarcodesOf(await CreateAsync(shop.Owner, "Örnek Etek", "Renk", 1)).Should().BeEmpty();
+        var complete = await shop.Owner.PostAsJsonAsync(PanelProductCompleteTests.Complete, PanelProductCompleteTests.Bedenli(Guid.NewGuid(), ("S", null), ("M", null)));
+        complete.StatusCode.Should().Be(HttpStatusCode.Created);
+        BarcodesOf(await complete.Content.ReadFromJsonAsync<JsonElement>()).Should().Equal(((string?)null, BarcodeAllocator.Format(5)));
+    }
+
+    [Fact]
+    public async Task YasamDongusu_ArsivGeriCikarmaDuzenlemeYeniKod_NumaraAyniKalir()
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        var card = await CreateAsync(shop.Owner, "Örnek Şal");
+        var id = Id(card);
+        (string?, string)[] same = [(null, BarcodeAllocator.Format(2))];
+        async Task<JsonElement> BodyAsync(Task<HttpResponseMessage> call) => await (await call).Content.ReadFromJsonAsync<JsonElement>();
+        BarcodesOf(await BodyAsync(shop.Owner.PostAsync($"/api/panel/products/{id}/archive", null))).Should().Equal(same);    // arşivde de görünür
+        BarcodesOf(await BodyAsync(shop.Owner.PostAsync($"/api/panel/products/{id}/unarchive", null))).Should().Equal(same);
+        BarcodesOf(await BodyAsync(PutAxesAsync(shop.Owner, card, null, null))).Should().Equal(same);
+        (await shop.Owner.PutAsJsonAsync($"/api/panel/products/{id}/broadcast-codes", new { sellerAxisValue = (string?)null, code = "NAR" })).EnsureSuccessStatusCode();
+        BarcodesOf(await GetAsync(shop.Owner, id)).Should().Equal(same);
+        (await NextAsync(shop.LicenseId)).Should().Be(3);
+    }
+
+    [Fact]
+    public async Task EksenDegisimi_SatirSilinmez_UyurVeAyniNumaraylaCanlanir()
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        var id = Id(await CreateAsync(shop.Owner, "Örnek Elbise", "Beden", 2));                 // '' 1
+        async Task<JsonElement> AxisAsync(string axis, int role)
+        {
+            var put = await PutAxesAsync(shop.Owner, await GetAsync(shop.Owner, id), axis, role);
+            put.StatusCode.Should().Be(HttpStatusCode.OK);
+            return await put.Content.ReadFromJsonAsync<JsonElement>();
+        }
+        async Task RedAsync((string?, string) expected)
+        {
+            var red = Id(await (await AddAsync(shop.Owner, id, "Kırmızı")).Content.ReadFromJsonAsync<JsonElement>());
+            BarcodesOf(await GetAsync(shop.Owner, id)).Should().Equal(expected);
+            (await shop.Owner.DeleteAsync($"/api/panel/products/{id}/variants/{red}")).EnsureSuccessStatusCode();
+        }
+        BarcodesOf(await AxisAsync("Renk", 1)).Should().BeEmpty();                                // '' uyur
+        await RedAsync(("Kırmızı", BarcodeAllocator.Format(3)));                                // beden 2, Renk/Kırmızı 3
+        await AxisAsync("Model", 1);
+        await RedAsync(("Kırmızı", BarcodeAllocator.Format(5)));                                // aynı değer yeni ad altında yeni numara
+        await AxisAsync("Renk", 1);
+        await RedAsync(("Kırmızı", BarcodeAllocator.Format(3)));                                // aynı ad geri geldi: canlandı
+        BarcodesOf(await AxisAsync("Beden", 2)).Should().Equal(((string?)null, BarcodeAllocator.Format(1)));
+        (await RowsAsync(id)).Should().HaveCount(3);
+        (await NextAsync(shop.LicenseId)).Should().Be(7);
+    }
+
+    [Fact]
+    public async Task StokGorunumu_BayrakAcikkenDe_UrunBarkoduTasimaz()
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        var card = await CreateAsync(shop.Owner, "Örnek Şal");
+        using var resp = await shop.Owner.GetAsync($"/api/panel/products/{Id(card)}?view=stock");
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        JsonSerializer.Deserialize<JsonElement>(raw).EnumerateObject().Select(p => p.Name)
+            .Should().Equal("id", "code", "name", "isArchived", "axis1Name", "axis1Role", "axis2Name", "axis2Role", "variants");
+        raw.Should().NotContain("productBarcodes").And.NotContain("\"barcode\"");
+    }
+
     // ---- dosyaya özel yardımcılar (HTTP olanlar sahip istemcisiyle; beden ekleme isActive = true) ----
 
     /// <summary>Yanıt gövdesinin <c>id</c> alanı (kart ya da beden).</summary>
     private static Guid Id(JsonElement body) => body.GetProperty("id").GetGuid();
+
+    /// <summary>Kart gövdesinin <c>productBarcodes</c> dizisi, teldeki sırayla: (satıcı ekseni değeri, numara).</summary>
+    private static (string? Value, string Barcode)[] BarcodesOf(JsonElement card) =>
+        card.GetProperty("productBarcodes").EnumerateArray()
+            .Select(b => (b.GetProperty("sellerAxisValue").GetString(), b.GetProperty("barcode").GetString()!))
+            .ToArray();
 
     /// <summary>Kart açar ve 201 bekler; gövdeyi döner. Rol sayıyla: 1 satıcı, 2 izleyici.</summary>
     private static async Task<JsonElement> CreateAsync(
