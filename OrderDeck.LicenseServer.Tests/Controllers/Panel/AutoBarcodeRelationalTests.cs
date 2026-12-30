@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
@@ -277,6 +278,73 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
             .Should().Equal(new { SellerAxisName = "Renk", Barcode = BarcodeAllocator.Format(2) }, new { SellerAxisName = "renk", Barcode = BarcodeAllocator.Format(4) });
     }
 
+    // Elle yazılan 10 haneli beden barkodu yineleme denetimini geçer; kaydından önce aynı numara başka kartın yeni
+    // rengine verilir. Sayaç satırı denetimden ÖNCE okunduğu için elle değerli kayıt sayaçta çakışır, numara iki
+    // tabloda doğmaz (tasarım §5.13). Sıra zorlanır, kaybeden hep dokunan taraftır: dokunuş silinse ya da denetimden
+    // sonraya kaysa elle değerli kayıt geçer; yakalama otomatik yola daralsa 500 olur.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ElleOnHaneliBedenBarkodu_DenetimdenSonraHedefeVerilir_SayacMesgul(bool bulk)
+    {
+        var colored = await CreateAsync("Örnek Etek", withAxis: true);                      // Renk satıcı, numara almaz
+        var sized = await CreateAsync("Örnek Elbise", withAxis: true, viewer: true);       // '' hedefi 1; sıradaki 2
+        var contested = BarcodeAllocator.Format(2);
+
+        Task<HttpResponseMessage> SendAsync(Guid productId, string axis1Value, string barcode)
+        {
+            var path = $"{Products}/{productId}/variants";
+            var item = new { axis1Value, isActive = true, barcode };
+            return bulk ? _client.PostAsJsonAsync($"{path}/bulk", new { items = new[] { item } })
+                        : _client.PostAsJsonAsync(path, item);
+        }
+
+        var writes = new ConcurrentQueue<PendingWrite>();
+        var checkedValue = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _factory.Probe.BeforeWrite = write => { writes.Enqueue(write); return Task.CompletedTask; };
+        _factory.Probe.AfterRead = async command =>
+        {
+            // Elle değerin ürün barkodu denetimi: bu istekte o değerle ProductTargetBarcodes'a giden tek sorgu.
+            if (!command.CommandText.Contains("[ProductTargetBarcodes]", StringComparison.Ordinal)
+                || !command.Parameters.Cast<DbParameter>().Any(p => contested.Equals(p.Value)))
+                return;
+            _factory.Probe.AfterRead = null;
+            checkedValue.SetResult();
+            await release.Task.WaitAsync(Limit);
+        };
+
+        var manual = SendAsync(sized.Id, "S", contested);
+        try
+        {
+            await checkedValue.Task.WaitAsync(Limit);
+            // Denetim geçti, kayıt bekliyor: yeni renk sayaçtan sıradaki numarayı alır ve kaydedilir.
+            var color = await SendAsync(colored.Id, "Siyah", $"EL-{Guid.NewGuid():N}"[..14]);
+            color.StatusCode.Should().Be(bulk ? HttpStatusCode.OK : HttpStatusCode.Created, await color.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            _factory.Probe.AfterRead = null;
+            release.TrySetResult();
+        }
+
+        var resp = await manual.WaitAsync(Limit);
+        _factory.Probe.BeforeWrite = null;
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict, await resp.Content.ReadAsStringAsync());
+        (await resp.Content.ReadFromJsonAsync<ProblemDetails>())!.Title.Should().Be("barcode-counter-busy");
+        writes.Select(w => w.ProductId).Should().Equal(colored.Id, sized.Id);
+        writes.Select(w => w.CounterState).Should().Equal(EntityState.Modified, EntityState.Modified);
+        writes.Select(w => w.Next).Should().Equal(3, 2);                                     // elle değerli kayıt ayırmadı, dokundu
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.ProductTargetBarcodes.SingleAsync(t => t.ProductId == colored.Id)).Barcode.Should().Be(contested);
+        (await db.ProductVariants.AnyAsync(v => v.ProductId == sized.Id)).Should().BeFalse();
+        var all = (await db.ProductVariants.Where(v => v.LicenseId == _licenseId).Select(v => v.Barcode).ToListAsync())
+            .Concat(await db.ProductTargetBarcodes.Where(t => t.LicenseId == _licenseId).Select(t => t.Barcode).ToListAsync()).ToList();
+        all.Should().OnlyHaveUniqueItems().And.ContainSingle(b => b == contested);
+        (await CounterAsync(db)).Next.Should().Be(3);
+    }
+
     private sealed record VariantRow(Guid Id, string Barcode);
     private sealed record ProductRow(Guid Id, string Code, VariantRow[] Variants);
 
@@ -362,6 +430,18 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
     private sealed class WriteProbe : DbCommandInterceptor
     {
         public Func<PendingWrite, Task>? BeforeWrite;
+
+        /// <summary>Kayıt dışındaki bir sorgu SQL'de çalıştıktan sonra, sonucu okunmadan önce.</summary>
+        public Func<DbCommand, Task>? AfterRead;
+
+        public override async ValueTask<DbDataReader> ReaderExecutedAsync(
+            DbCommand command, CommandExecutedEventData eventData, DbDataReader result,
+            CancellationToken ct = default)
+        {
+            if (eventData.CommandSource != CommandSource.SaveChanges && AfterRead is { } after)
+                await after(command);
+            return result;
+        }
 
         public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
             DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,

@@ -306,6 +306,59 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         (await TitleAsync(resp)).Should().Be("barcode-counter-busy");
     }
 
+    // Elle yazılan 10 haneli beden barkodu, hedefi zaten olan renkte: istek numara ayırmaz, sayaca tek yazımı dokunuştur
+    // (tasarım §5.13). Dokunuş silinirse kayıt sayaçsız geçer (201/200); yakalama otomatik yola daralırsa hata 500 olur.
+    [Theory]
+    [InlineData("tekli")]
+    [InlineData("toplu")]
+    public async Task ElleOnHaneliBarkod_YalnizSayacDokunusu_SayacCakismasi_SayacMesgul(string path)
+    {
+        await using var factory = new CounterFaultFactory();
+        var (client, licenseId) = await SeedAsync(factory);
+        var card = await CreateProductAsync(client, "Örnek Elbise",
+            axis1Name: "Renk", axis1Role: 1, axis2Name: "Beden", axis2Role: 2);
+        await PostVariantAsync(client, card.Id, "Siyah", "S");                              // beden 1, Siyah hedefi 2
+        var item = new { axis1Value = "Siyah", axis2Value = "M", isActive = true, barcode = BarcodeAllocator.Format(9) };
+        var variants = $"/api/panel/products/{card.Id}/variants";
+        Task<HttpResponseMessage> SendAsync() => path == "tekli"
+            ? client.PostAsJsonAsync(variants, item)
+            : client.PostAsJsonAsync($"{variants}/bulk", new { items = new[] { item } });
+
+        factory.Fault.BeforeFailure = () => Task.CompletedTask;
+        var resp = await SendAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await TitleAsync(resp)).Should().Be("barcode-counter-busy");
+
+        // Hata tek seferlik: tekrar yazılır, sıradaki numara yerinde kalır (istek numara ayırmadı).
+        (await SendAsync()).StatusCode.Should().Be(path == "tekli" ? HttpStatusCode.Created : HttpStatusCode.OK);
+        using var scope = factory.Services.CreateScope();
+        (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().BarcodeCounters
+            .SingleAsync(c => c.LicenseId == licenseId)).Next.Should().Be(3);
+    }
+
+    // Yeni rengin hedef satırı yazılırken ürün barkodu tablosunun tekil indeksi çakışır (aynı numara ya da aynı hedef
+    // eşzamanlı bir yazıcıda kaydedildi): varyant uçları da tekrar dene der (tasarım §5.3 Yarışlar).
+    [Theory]
+    [InlineData("tekli", ProductTargetBarcode.BarcodeIndex)]
+    [InlineData("tekli", ProductTargetBarcode.TargetIndex)]
+    [InlineData("toplu", ProductTargetBarcode.BarcodeIndex)]
+    [InlineData("toplu", ProductTargetBarcode.TargetIndex)]
+    public async Task VaryantEkleme_UrunBarkoduIndeksIhlali_SayacMesgul(string path, string index)
+    {
+        await using var factory = new CounterFaultFactory();
+        var (client, _) = await SeedAsync(factory);
+        var card = await CreateProductAsync(client, "Örnek Etek", axis1Name: "Renk", axis1Role: 1);
+        factory.Fault.Index = index;
+        factory.Fault.BeforeFailure = () => Task.CompletedTask;
+        var item = new { axis1Value = "Siyah", isActive = true };                           // beden ve Siyah hedefi numara alır
+        var variants = $"/api/panel/products/{card.Id}/variants";
+        var resp = await (path == "tekli"
+            ? client.PostAsJsonAsync(variants, item)
+            : client.PostAsJsonAsync($"{variants}/bulk", new { items = new[] { item } }));
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await TitleAsync(resp)).Should().Be("barcode-counter-busy");
+    }
+
     private sealed class CounterFaultFactory : ApiFactory
     {
         public CounterFault Fault { get; } = new();
