@@ -70,7 +70,12 @@
 
             <!-- ── D: kod katalogda yok ─────────────────────────────────── -->
             <!-- "Ürün Tanımla" butonu KALDIRILDI: katalogun sahibi panel.
-                 Operatöre ne yapacağı söyleniyor, akış kesilmiyor. -->
+                 Operatöre ne yapacağı söyleniyor, akış kesilmiyor. İlk iki
+                 satır kartın sebebini söyler: "katalogda yok / Ürünü panelden
+                 ekleyin" ya da tanınan barkodun hedefi kodsuzsa "yayın kodu
+                 yok / Panelden yayın kodu verin" (UnknownTitle, UnknownHint).
+                 İlk satır kesilmez, sarar: uzun bir satıcı değerinde "yayın
+                 kodu yok" sözü kaybolmasın. -->
             <DockPanel VerticalAlignment="Center"
                        Visibility="{Binding IsUnknown,
                                     Converter={StaticResource BoolToVisibleConverter}}">
@@ -81,11 +86,9 @@
                         Command="{Binding DataContext.RefreshCatalogCommand,
                                           RelativeSource={RelativeSource AncestorType=UserControl}}"/>
                 <StackPanel Margin="{StaticResource OD.Pad.Right3}">
-                    <TextBlock Style="{StaticResource OD.Text.Micro}" TextTrimming="CharacterEllipsis">
-                        <Run Text="{Binding Code, Mode=OneWay}"/>
-                        <Run Text="katalogda yok"/>
-                    </TextBlock>
-                    <TextBlock Text="Ürünü panelden ekleyin" Style="{StaticResource OD.Text.Micro}"/>
+                    <TextBlock Text="{Binding UnknownTitle}" Style="{StaticResource OD.Text.Micro}"
+                               TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding UnknownHint}" Style="{StaticResource OD.Text.Micro}"/>
                     <TextBlock Text="Bu satış stoktan düşmeyecek" Style="{StaticResource OD.Text.Micro}"
                                Foreground="{StaticResource OD.Brush.Amber}" TextWrapping="Wrap"/>
                 </StackPanel>

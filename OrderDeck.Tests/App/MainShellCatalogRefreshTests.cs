@@ -670,6 +670,37 @@ public class MainShellCatalogRefreshTests
         Assert.True(error is null, error);
     }
 
+    [Fact]
+    public void UrunBarkoduKodsuzOkutulur_KodGelinceKartKendiligindenAcilir()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            using var h = Build();
+            var numara = 7702.ToString("D10");
+            var a = Product(150, "A12") with { Name = "Örnek Elbise", ProductBarcodes = [new("Siyah", numara)] };
+            a.Variants[0] = a.Variants[0] with { Barcode = 7703.ToString("D10") };
+            _products = [a with { BroadcastCodes = [] }];
+            h.Vm.RefreshCatalogCommand.Execute(null);
+            ThemeTestHost.Pump();
+            h.Vm.ActiveCode = numara;
+            h.Vm.ProductCard.HasProduct.Should().BeFalse();
+            h.Vm.ProductCard.UnknownTitle.Should().Be($"{numara}: Siyah için yayın kodu yok");
+
+            _products = [a];
+            h.Vm.RefreshCatalogCommand.Execute(null);
+            ThemeTestHost.Pump();
+
+            h.Vm.ActiveCode.Should().Be(numara, "operatör yeniden okutmadı");
+            h.Vm.ProductCard.Code.Should().Be("A12");
+            var print = new BarcodeLabelViewModel();
+            print.Load(h.Vm.ProductCard.Resolution);
+            print.Rows.Should().HaveCount(2);
+            print.Rows[0].Should().BeEquivalentTo(new { Barcode = numara, Display = "Ürün etiketi · Siyah", IsSelected = true, BroadcastCode = "A12" });
+            print.Rows[1].IsSelected.Should().BeFalse();
+        });
+        Assert.True(error is null, error);
+    }
+
     private static IEnumerable<DependencyObject> Visible(DependencyObject root)
     {
         if (root is UIElement { Visibility: not Visibility.Visible }) yield break;

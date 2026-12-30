@@ -31,6 +31,7 @@ public class MainShellBarcodeScanFlowTests
         "Renk", 1, "Beden", 2, null, 0);
 
     private const string BarkodM = "0000000042";
+    private static readonly string UrunBarkodu = 7701.ToString("D10");
 
     private static MainShellTestHarness.Harness Seed()
     {
@@ -49,7 +50,8 @@ public class MainShellBarcodeScanFlowTests
             {
                 new CatalogBroadcastCode(
                     "p1", "Siyah", "Ateş", SearchNormalizer.Normalize("Ateş"), 0, 0),
-            });
+            },
+            new[] { new CatalogProductBarcode("p1", "Siyah", UrunBarkodu) });
 
         h.Vm.ActivePriceText = "100";
         return h;
@@ -62,12 +64,14 @@ public class MainShellBarcodeScanFlowTests
         using var h = MainShellTestHarness.Build(drawers.Object, licensed: false);
         var pid = Guid.NewGuid().ToString("N");
         var vid = Guid.NewGuid().ToString("N");
-        var barcode = Random.Shared.Next(1, int.MaxValue).ToString("D10");
+        var barcode = 7704.ToString("D10");
+        var urunBarkodu = 7705.ToString("D10");
         new CatalogReplicaRepository(h.Db).Replace(
-            [new CatalogProduct(pid, null, "SK00002", "SK00002", "Kolye", 50m, null,
+            [new CatalogProduct(pid, null, "SK00002", "SK00002", "Örnek Kolye", 50m, null,
                                 null, null, null, null, null, 0)],
             [new CatalogVariant(vid, pid, null, null, barcode, true, 0)],
-            [], [new CatalogBroadcastCode(pid, null, "Buz", "BUZ", 0, 0)]);
+            [], [new CatalogBroadcastCode(pid, null, "Buz", "BUZ", 0, 0)],
+            [new CatalogProductBarcode(pid, null, urunBarkodu)]);
         new StockBalanceRepository(h.Db).ApplyPage(
             [new CatalogStockBalance(pid, vid, 10), new CatalogStockBalance(pid, null, -3)],
             new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid()));
@@ -80,7 +84,8 @@ public class MainShellBarcodeScanFlowTests
         card.Variants.Should().BeEmpty();
         var print = new BarcodeLabelViewModel();
         print.Load(card.Resolution);
-        print.BuildLabels().Should().ContainSingle().Which.Barcode.Should().Be(barcode);
+        print.Rows.Should().ContainSingle().Which.Should().BeEquivalentTo(new { Barcode = urunBarkodu, Display = "Ürün etiketi", IsSelected = true });
+        print.BuildLabels().Should().ContainSingle().Which.Should().BeEquivalentTo(new { Barcode = urunBarkodu, VariantName = "", BroadcastCode = "BUZ" });
 
         await h.Vm.AddChatToQueueAsync(MainShellTestHarness.ChatVm($"izleyici-{Guid.NewGuid():N}", "buz"));
 
@@ -142,6 +147,27 @@ public class MainShellBarcodeScanFlowTests
         h.Vm.RefreshHeroStats();
 
         h.Vm.ProductOrderCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Urun_barkodu_okutulunca_siparise_suzgece_ve_sayaca_YAYIN_KODU_gider()
+    {
+        using var h = Seed();
+        var alici = $"izleyici-{Guid.NewGuid():N}";
+        var yazan = $"izleyici-{Guid.NewGuid():N}";
+        h.Vm.ActiveCode = "ateş";
+        await h.Vm.AddChatToQueueAsync(MainShellTestHarness.ChatVm(alici, "ateş m"));
+        h.Vm.ChatMessages.Add(MainShellTestHarness.ChatVm(yazan, "ateş alıyorum"));
+        h.Vm.ChatMessages.Add(MainShellTestHarness.ChatVm($"izleyici-{Guid.NewGuid():N}", "başka bir şey"));
+
+        h.Vm.ActiveCode = UrunBarkodu;
+        h.Vm.ProductCard.Code.Should().Be("Ateş");
+        h.Vm.RefreshHeroStats();
+        h.Vm.ProductOrderCount.Should().Be(1, "ürün sayacı sıfırlanmaz");
+        h.Vm.OnlyActiveCode = true;
+        h.Vm.ChatView.Cast<ChatMessageViewModel>().Should().ContainSingle().Which.Username.Should().Be(yazan);
+        await h.Vm.AddChatToQueueAsync(MainShellTestHarness.ChatVm(alici, "ateş l"));
+        h.Vm.PrintQueue.Select(l => l.Label.Code).Should().Equal("Ateş", "Ateş");
     }
 
     [Fact]

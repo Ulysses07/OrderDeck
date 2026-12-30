@@ -22,7 +22,9 @@ namespace OrderDeck.App.ViewModels;
 /// Üç durum: kod yok (boş kart) · kod çözülemedi
 /// (<see cref="IsUnknown"/>) · kod çözüldü (<see cref="HasProduct"/>).
 /// Bilinmeyen kod bir <b>hata değil</b>: operatör kodu yazarken her ara tuş
-/// vuruşu tanınmayan bir koddur, akış kesilmez.
+/// vuruşu tanınmayan bir koddur, akış kesilmez. Çözülemeyen kodun iletisi
+/// <see cref="UnknownTitle"/> ve <see cref="UnknownHint"/>: metin katalogda
+/// yoksa "katalogda yok", tanınan barkodun hedefi kodsuzsa "yayın kodu yok".
 /// </summary>
 public sealed partial class ProductCardViewModel : ObservableObject
 {
@@ -139,10 +141,11 @@ public sealed partial class ProductCardViewModel : ObservableObject
     private static readonly System.Globalization.CultureInfo TrCulture =
         System.Globalization.CultureInfo.GetCultureInfo("tr-TR");
 
-    // IsUnknown Code'u okuyor: doğrudan bir Code ataması haber vermeseydi
-    // "katalogda yok" bloğunun görünürlüğü bayat kalırdı.
+    // IsUnknown ve UnknownTitle Code'u okuyor: doğrudan bir Code ataması haber
+    // vermeseydi "katalogda yok" bloğunun görünürlüğü ve ilk satırı bayat kalırdı.
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsUnknown))]
+    [NotifyPropertyChangedFor(nameof(UnknownTitle))]
     private string _code = string.Empty;
 
     [ObservableProperty]
@@ -152,6 +155,23 @@ public sealed partial class ProductCardViewModel : ObservableObject
     // türüyor, birbirinden ya da çözümlemeden ayrışmaları imkânsız.
     public bool HasProduct => _resolution is not null;
     public bool IsUnknown => Code.Length > 0 && _resolution is null;
+
+    /// <summary>
+    /// "Katalogda yok" bloğunun ilk satırı. Tanınan barkodun hedefi kodsuzsa
+    /// (<see cref="CatalogSaleTarget.Uncoded"/>) "yayın kodu yok" der, satıcı
+    /// ekseni değeri varsa onu da adlandırır (tasarım 2026-12-28-urun-barkodu
+    /// §5.8); metin hiç tanınmadıysa ya da pasif beden barkoduysa bugünkü
+    /// "katalogda yok" kalır.
+    /// </summary>
+    public string UnknownTitle => SaleTarget.Uncoded switch
+    {
+        null => $"{Code} katalogda yok",
+        { SellerAxisValue: var value } when string.IsNullOrWhiteSpace(value) => $"{Code}: bu ürünün yayın kodu yok",
+        { SellerAxisValue: var value } => $"{Code}: {value!.Trim()} için yayın kodu yok",
+    };
+
+    /// <summary>"Katalogda yok" bloğunun ikinci satırı: operatöre panelde ne yapacağını söyler.</summary>
+    public string UnknownHint => SaleTarget.Uncoded is null ? "Ürünü panelden ekleyin" : "Panelden yayın kodu verin";
 
     /// <summary>Katalogdaki satış fiyatı ("250,00 TL"); ürün yoksa ya da katalogda fiyat girilmemişse
     /// boş. Kod değişince FİYAT kutusu bununla dolar (K8) — kartta da görünür ki operatör kutudakinin
@@ -288,6 +308,10 @@ public sealed partial class ProductCardViewModel : ObservableObject
 
         OnPropertyChanged(nameof(HasProduct));
         OnPropertyChanged(nameof(IsUnknown));
+        // Code aynı kalsa da sebep değişebilir: aynı ham metin bir katalog
+        // turundan sonra "katalogda yok"tan "yayın kodu yok"a geçer.
+        OnPropertyChanged(nameof(UnknownTitle));
+        OnPropertyChanged(nameof(UnknownHint));
         OnPropertyChanged(nameof(HasVisibleVariants));
         OnPropertyChanged(nameof(ProductLevelLabel));
         OnPropertyChanged(nameof(HasProductLevelQuantity));
