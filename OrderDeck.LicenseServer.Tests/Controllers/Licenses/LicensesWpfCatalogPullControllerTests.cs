@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Catalog;
 using OrderDeck.LicenseServer.Tests.Controllers.Panel;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -127,6 +128,29 @@ public class LicensesWpfCatalogPullControllerTests : IClassFixture<ApiFactory>
         {
             Id = Guid.NewGuid(), LicenseId = licenseId, ProductId = productId,
             SellerAxisValue = sellerAxisValue, Code = code, CreatedAt = createdAt
+        });
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// Ürün barkodu satırını doğrudan yazar; lisans üründen okunur, numara
+    /// <see cref="BarcodeAllocator.Format"/>(<paramref name="n"/>). <c>SellerAxisValueNorm</c>
+    /// BİLEREK verilmiyor: türetilmiş kolonu <c>LicenseDbContext.SyncDerivedColumns</c> dolduruyor.
+    /// </summary>
+    private static async Task AddProductBarcodeAsync(ApiFactory f, Guid productId, string name, string? value, int n)
+    {
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+
+        var licenseId = db.Products
+            .Where(p => p.Id == productId)
+            .Select(p => p.LicenseId)
+            .Single();
+
+        db.ProductTargetBarcodes.Add(new ProductTargetBarcode
+        {
+            LicenseId = licenseId, ProductId = productId, SellerAxisName = name, SellerAxisValue = value,
+            Barcode = BarcodeAllocator.Format(n), CreatedAt = DateTimeOffset.UtcNow
         });
         await db.SaveChangesAsync();
     }
@@ -294,6 +318,76 @@ public class LicensesWpfCatalogPullControllerTests : IClassFixture<ApiFactory>
             .Should().Equal(("NAR", JsonValueKind.Null));
         rows.Single(r => r.GetProperty("id").GetGuid() == plain).GetProperty("variants").EnumerateArray()
             .Should().ContainSingle().Which.GetProperty("axis1Value").ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
+    /// <summary>
+    /// Bayrak kapalıyken (varsayılan) ürün barkodu satırı olsa da alan telde yoktur (tasarım §5.5): masaüstü bugünkü
+    /// gibi davranır.
+    /// </summary>
+    [Fact]
+    public async Task Product_barcodes_are_absent_while_the_flag_is_off()
+    {
+        var (client, licenseId, productId) = await NewLicenseWithProductAsync();
+        await AddProductBarcodeAsync(_factory, productId, "", null, 1);
+        (await client.GetStringAsync($"/api/v1/licenses/{licenseId}/catalog/products")).Should().NotContain("productBarcodes");
+    }
+
+    /// <summary>
+    /// Bayrak açıkken ürün barkodları ürün düzeyinde ve en sonda gelir, <c>variants</c>'a asla girmez: eski masaüstü
+    /// oraya giren her satırı gerçek beden sayar (tasarım §5.6). Yalnız canlı satırlar gider (uyuyan ve yetim düşer),
+    /// sıra normalize değere göre ordinal; satırsız satıcı eksenli üründe boş dizi.
+    /// </summary>
+    [Fact]
+    public async Task Product_barcodes_ride_on_the_product_and_never_inside_variants()
+    {
+        await using var on = new ProductBarcodesApiFactory();
+        var (client, licenseId) = await SeedAsync(0, overrideFactory: on);
+        // Doğrudan yaz: colored ("RNK1", Renk satıcı + Beden izleyici; Kırmızı/S, Kırmızı/M pasif, Mavi/S), plain ("TEK1", eksensiz, otomatik satır),
+        // bare ("BOS1", Renk satıcı, Siyah, satırsız). Satırlar: colored (Renk,Kırmızı,11), (Renk,Mavi,12), (Renk,Yeşil,13) yetim,
+        // (Model,Kırmızı,14) ve ("",null,15) uyuyan; plain ("",null,16).
+        var (colored, plain, bare) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        using (var scope = on.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            db.Products.AddRange(
+                new Product { Id = colored, LicenseId = licenseId, Code = "RNK1", Name = "Örnek Renkli Elbise", DefaultPrice = 50m,
+                    Axis1Name = "Renk", Axis1Role = AxisRole.Seller, Axis2Name = "Beden", Axis2Role = AxisRole.Viewer,
+                    CreatedAt = now, UpdatedAt = now },
+                new Product { Id = plain, LicenseId = licenseId, Code = "TEK1", Name = "Örnek Tek Ürün", DefaultPrice = 50m,
+                    CreatedAt = now, UpdatedAt = now },
+                new Product { Id = bare, LicenseId = licenseId, Code = "BOS1", Name = "Örnek Satırsız Ürün", DefaultPrice = 50m,
+                    Axis1Name = "Renk", Axis1Role = AxisRole.Seller, CreatedAt = now, UpdatedAt = now });
+            foreach (var (productId, axis1, axis2, active) in new (Guid, string?, string?, bool)[]
+                     {
+                         (colored, "Kırmızı", "S", true), (colored, "Kırmızı", "M", false), (colored, "Mavi", "S", true),
+                         (plain, null, null, true), (bare, "Siyah", null, true),
+                     })
+                db.ProductVariants.Add(new ProductVariant { Id = Guid.NewGuid(), LicenseId = licenseId, ProductId = productId,
+                    Axis1Value = axis1, Axis2Value = axis2, IsActive = active, CreatedAt = now, UpdatedAt = now });
+            await db.SaveChangesAsync();
+        }
+        foreach (var (productId, name, value, n) in new (Guid, string, string?, int)[]
+                 {
+                     (colored, "Renk", "Kırmızı", 11), (colored, "Renk", "Mavi", 12), (colored, "Renk", "Yeşil", 13),
+                     (colored, "Model", "Kırmızı", 14), (colored, "", null, 15), (plain, "", null, 16),
+                 })
+            await AddProductBarcodeAsync(on, productId, name, value, n);
+
+        var rows = await client.GetFromJsonAsync<List<JsonElement>>($"/api/v1/licenses/{licenseId}/catalog/products");
+        JsonElement Card(Guid id) => rows!.Single(r => r.GetProperty("id").GetGuid() == id);
+        static (string?, string)[] Of(JsonElement card) => card.GetProperty("productBarcodes").EnumerateArray()
+            .Select(b => (b.GetProperty("sellerAxisValue").GetString(), b.GetProperty("barcode").GetString()!)).ToArray();
+        Card(colored).EnumerateObject().Select(p => p.Name).Should().Equal("id", "categoryId", "code", "name", "nameSearch", "defaultPrice",
+            "shelfLocation", "axis1Name", "axis1Role", "axis2Name", "axis2Role", "updatedAt", "coverPhotoKey", "coverPhotoUrl", "variants",
+            "broadcastCodes", "productBarcodes");
+        foreach (var id in new[] { colored, plain, bare })
+            Card(id).GetProperty("variants").EnumerateArray().Should().OnlyContain(v => v.EnumerateObject().Select(p => p.Name)
+                .SequenceEqual(new[] { "id", "axis1Value", "axis2Value", "barcode", "isActive" }));
+        Card(colored).GetProperty("variants").GetArrayLength().Should().Be(3);
+        Of(Card(colored)).Should().Equal(("Kırmızı", BarcodeAllocator.Format(11)), ("Mavi", BarcodeAllocator.Format(12)));
+        Of(Card(plain)).Should().Equal(((string?)null, BarcodeAllocator.Format(16)));
+        Of(Card(bare)).Should().BeEmpty();
     }
 
     [Fact]
