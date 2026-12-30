@@ -24,7 +24,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 [ApiController]
 [Route("api/panel/products")]
 [Authorize(AuthenticationSchemes = "Bearer-Customer")]
-public sealed class PanelProductsController : ControllerBase
+public sealed partial class PanelProductsController : ControllerBase
 {
     private const int DefaultPageSize = 50;
     private const int MaxPageSize = 200;
