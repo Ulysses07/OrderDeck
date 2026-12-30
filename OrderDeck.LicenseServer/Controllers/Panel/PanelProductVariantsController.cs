@@ -692,6 +692,12 @@ internal static class CatalogWriteConflict
     public static bool Variant(DbUpdateException ex) =>
         Barcode(ex) || Violates(ex, "IX_ProductVariants_ProductId_Axis1ValueNorm_Axis2ValueNorm");
 
+    /// <summary>Kart kimliği alınmış: aynı kimlikle eşzamanlı ya da başka lisansta yazılmış bir kart (tek ekran kaydı).</summary>
+    public static bool ProductKey(DbUpdateException ex) => Violates(ex, "PK_Products");
+
+    /// <summary>İstek günlüğünde aynı <c>CommandId</c> alınmış (tek ekran kaydının kimliği).</summary>
+    public static bool CommandLogKey(DbUpdateException ex) => Violates(ex, "PK_SalesCommandLogs");
+
     private static bool Violates(DbUpdateException ex, string index) =>
         ex.InnerException is Microsoft.Data.SqlClient.SqlException { Number: 2601 or 2627 } sql
         && sql.Message.Contains($"'{index}'", StringComparison.Ordinal);

@@ -87,9 +87,10 @@ public sealed partial class PanelProductsController
     }
 
     /// <summary>
-    /// Kayıt ucunun lisanstan sonraki denetim sırası (§6.1.4, bağlayıcı): kimlik → özet → alan yetkisi (önce maliyet,
-    /// sonra stok alanları) → saf denetimler → veritabanı ön denetimleri (kategori → kod verilmiş mi → kod bir barkodu
-    /// gölgeliyor mu) → fotoğraf yoklaması (işlemden önce) → yazım → yanıt. İlk ret döner.
+    /// Kayıt ucunun lisanstan sonraki denetim sırası (§6.1.4, bağlayıcı): kimlik → özet → tekrar araması (kart, sonra
+    /// günlük) → alan yetkisi (önce maliyet, sonra stok alanları) → saf denetimler → veritabanı ön denetimleri (kategori →
+    /// kod verilmiş mi → kod bir barkodu gölgeliyor mu) → fotoğraf yoklaması (işlemden önce) → yazım → yanıt. İlk ret
+    /// döner. Yazım düşerse izleyici temizlenir ve önce günlük yeniden okunur (§6.1.7).
     /// </summary>
     private async Task<IActionResult> CompleteAsync(CompleteProductRequest req, Guid licenseId, CancellationToken ct)
     {
@@ -98,6 +99,15 @@ public sealed partial class PanelProductsController
 
         // Tekrar özeti (§6.1.5): yalnız hesap, doğrulanmamış istekle de çalışır; günlük satırına yazılır.
         var digest = ProductEntryRules.Digest(req);
+
+        // Tekrar araması bütün doğrulamalardan önce (§6.1.4 adım 6): ilk denemesi yazılmış bir tekrar ne kendi kodu
+        // yüzünden "verilmiş" reddi ne de sonradan kapanan izin yüzünden 403 alır; fotoğraf yoklaması da yapılmaz. Önce
+        // kart (lisans süzgeçsiz), sonra günlük: ikisi aynı işlemde yazıldığı için kartı gören okuma günlüğü de görür,
+        // arada yazan kazanan çift dokunuşta yanlış "daha önce kaydedilmiş" doğurmaz.
+        var owner = await _db.Products.AsNoTracking().Where(p => p.Id == productId).Select(p => (Guid?)p.LicenseId).FirstOrDefaultAsync(ct);
+        if (await ReplayAsync(licenseId, productId, digest, ct) is { } replay) return replay;
+        if (owner == licenseId) return Reject(ProductEntryRules.CreateConflict, productId);
+        if (owner is not null) return Reject(ProductEntryRules.IdConflict);
 
         // Alan yetkisi alanın varlığına bakar (null ve 0 dahil), değerine değil; erişim istekte veritabanından okundu.
         var access = PanelAccess.Current(HttpContext);
@@ -113,7 +123,12 @@ public sealed partial class PanelProductsController
             return Reject(ProductEntryRules.CategoryNotFound);
         if (ProductEntryRules.Clean(req.BroadcastCode) is { } code)
         {
-            if (await CodeTakenAsync(code, licenseId, ct) is { } taken) return Reject(taken.Rejection);
+            // Kodu tutan bu kimlikse tekrar aramasından sonra kazanan yazmıştır: kod satırı kartla aynı işlemde yazıldığı
+            // için kart ve günlük de vardır. Kendi ilk denemesinin koduna "verilmiş" denmez.
+            if (await CodeTakenAsync(code, licenseId, ct) is { } taken)
+                return taken.HolderProductId == productId
+                    ? await ReplayAsync(licenseId, productId, digest, ct) ?? Reject(ProductEntryRules.CreateConflict, productId)
+                    : Reject(taken.Rejection);
             if (await BroadcastCodeRules.ShadowsBarcodeAsync(_db, licenseId, SearchNormalizer.Normalize(code), ct))
                 return Reject(ProductEntryRules.CodeShadowsBarcode);
         }
@@ -123,8 +138,22 @@ public sealed partial class PanelProductsController
             _storage, req.Photos?.Select(p => p!).ToList() ?? [], DateTimeOffset.UtcNow, _log, ct);
         if (photoRejection is not null) return Reject(photoRejection);
 
-        if (!await TryWriteAsync(req, licenseId, productId, digest, photos, ct))
-            return Reject(ProductEntryRules.CreateInProgress);
+        bool written;
+        try
+        {
+            written = await TryWriteAsync(req, licenseId, productId, digest, photos, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            // İşlem await using ile zaten geri alındı; izleyicide yarım kart kalmasın. Önce günlük (§6.1.7): aynı kimliğin
+            // kazananı varsa §6.1.5; yoksa kart ya da günlük birincil anahtarı ihlali kimliğin başkasında olduğunu söyler.
+            _db.ChangeTracker.Clear();
+            if (await ReplayAsync(licenseId, productId, digest, ct) is { } winner) return winner;
+            if (ex is DbUpdateException u && (CatalogWriteConflict.ProductKey(u) || CatalogWriteConflict.CommandLogKey(u)))
+                return Reject(ProductEntryRules.IdConflict);
+            throw;
+        }
+        if (!written) return Reject(ProductEntryRules.CreateInProgress);
 
         var saved = await LoadAsync(productId, licenseId, ct);
         return Created($"/api/panel/products/{productId}", await ToDtoAsync(saved!, ct));
@@ -257,6 +286,27 @@ public sealed partial class PanelProductsController
         await _db.SaveChangesAsync(ct);
         if (transaction is not null) await transaction.CommitAsync(ct);
         return true;
+    }
+
+    /// <summary>
+    /// Kimliğin istek günlüğündeki karşılığı (§6.1.5 tablosu). Satır yoksa <c>null</c>: istek ilk gönderim sayılır.
+    /// Başka lisansın ya da başka türün satırı <c>product-id-conflict</c> (kimlik bilgisi sızdırılmaz); kart silinmişse
+    /// <c>product-create-gone</c>; özet bayt bayt aynıysa 200 ve kartın güncel hâli (maliyet maskesi bu isteğin
+    /// erişimiyle), değilse <c>product-create-conflict</c> ve kimlik. Hiçbir şey yazmaz.
+    /// </summary>
+    private async Task<IActionResult?> ReplayAsync(Guid licenseId, Guid productId, byte[] digest, CancellationToken ct)
+    {
+        var logged = await _db.SalesCommandLogs.AsNoTracking().SingleOrDefaultAsync(c => c.CommandId == productId, ct);
+        if (logged is null) return null;
+        if (logged.LicenseId != licenseId || logged.Kind != ProductEntryRules.LogKind)
+            return Reject(ProductEntryRules.IdConflict);
+
+        var product = await LoadAsync(productId, licenseId, ct);
+        if (product is null) return Reject(ProductEntryRules.CreateGone);
+
+        return logged.RequestHash.AsSpan().SequenceEqual(digest)
+            ? Ok(await ToDtoAsync(product, ct))
+            : Reject(ProductEntryRules.CreateConflict, productId);
     }
 
     /// <summary>

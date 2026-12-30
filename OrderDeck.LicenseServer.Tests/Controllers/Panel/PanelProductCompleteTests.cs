@@ -352,6 +352,99 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
                 "products/complete: invalid-size-shape", "products/complete: invalid-size-shape", "products/complete: invalid-photo-key");
     }
 
+    [Fact]
+    public async Task Tekrar_AyniGovde200_FarkliGovde409_SilinceGone()
+    {
+        var shop = await OpenShopAsync(factory);
+        var productId = Guid.NewGuid();
+        var body = With(Bedenli(productId, ("S", null), ("M", null)), "broadcastCode", "NAR");
+        (await shop.Owner.PostAsJsonAsync(Complete, body)).StatusCode.Should().Be(HttpStatusCode.Created);
+        var before = await CountsAsync(factory, productId);
+        var again = await shop.Owner.PostAsJsonAsync(Complete, body);                  // kod kendisinde: arama doğrulamadan önce
+        again.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await again.Content.ReadFromJsonAsync<JsonElement>(Web)).GetProperty("id").GetGuid().Should().Be(productId);
+        (await CountsAsync(factory, productId)).Should().Be(before);
+        var changed = await shop.Owner.PostAsJsonAsync(Complete, With(body, "defaultPrice", 500m));
+        await ExpectAsync(changed, new(HttpStatusCode.Conflict, "product-create-conflict", null,
+            "Bu ürün daha önce kaydedilmiş. Son hâlini ürün sayfasında görüyorsun; değiştirmek istediğin bir şey varsa orada düzelt."));
+        (await changed.Content.ReadFromJsonAsync<JsonElement>(Web)).GetProperty("productId").GetGuid().Should().Be(productId);
+        (await shop.Owner.DeleteAsync($"/api/panel/products/{productId}")).StatusCode.Should().Be(HttpStatusCode.NoContent);
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, body), new(HttpStatusCode.Conflict, "product-create-gone", null,
+            "Bu ürün kaydedilmiş, sonra silinmiş. Yeniden girmek istersen “Yeniden gir”e bas."));
+    }
+
+    [Fact]
+    public async Task Tekrar_KimlikBaskaLisanstaYaDaBaskaTurde_409()
+    {
+        var shop = await OpenShopAsync(factory);
+        var other = await OpenShopAsync(factory);
+        var idConflict = new Expected(HttpStatusCode.Conflict, "product-id-conflict", null, "Bu kayıt yapılamadı. Kaydet'e yeniden bas.");
+        var theirs = Guid.NewGuid();
+        (await other.Owner.PostAsJsonAsync(Complete, With(Bedenli(theirs, ("S", null)), "name", "Örnek Gizli Ürün"))).StatusCode.Should().Be(HttpStatusCode.Created);
+        var leak = await shop.Owner.PostAsJsonAsync(Complete, Bedenli(theirs, ("S", null)));
+        await ExpectAsync(leak, idConflict);
+        (await leak.Content.ReadAsStringAsync()).Should().NotContain("Örnek Gizli Ürün").And.NotContain("\"productId\"").And.NotContain("SK0");
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, Bedenli(await SeedProductAsync(factory, other.LicenseId, "Örnek Şal"), ("S", null))), idConflict);
+        var salesId = Guid.NewGuid();
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.SalesCommandLogs.Add(new SalesCommandLog { CommandId = salesId, LicenseId = shop.LicenseId, ReplicaId = Guid.NewGuid(), Kind = "cancel",
+                RequestHash = Guid.NewGuid().ToByteArray().Concat(Guid.NewGuid().ToByteArray()).ToArray(), Status = SalesCommandLog.StatusApplied,
+                ResultJson = "{}", CreatedAt = DateTimeOffset.UtcNow });
+            await db.SaveChangesAsync();
+        }
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, Bedenli(salesId, ("S", null))), idConflict);
+        var orphan = await SeedProductAsync(factory, shop.LicenseId, "Örnek Etek");      // günlüğü 90 günde silinmiş kart
+        var conflict = await shop.Owner.PostAsJsonAsync(Complete, Bedenli(orphan, ("S", null)));
+        await ExpectAsync(conflict, new(HttpStatusCode.Conflict, "product-create-conflict", null,
+            "Bu ürün daha önce kaydedilmiş. Son hâlini ürün sayfasında görüyorsun; değiştirmek istediğin bir şey varsa orada düzelt."));
+        (await conflict.Content.ReadFromJsonAsync<JsonElement>(Web)).GetProperty("productId").GetGuid().Should().Be(orphan);
+    }
+
+    [Fact]
+    public async Task Ret_HicbirSeyYazmaz_AyniKimlikleDuzeltilen201()
+    {
+        var shop = await OpenShopAsync(factory);
+        var productId = Guid.NewGuid();
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(productId, ("S", null)), "name", " ")),
+            new(HttpStatusCode.BadRequest, "missing-name", "name", "Ürün adını yaz."));
+        await NothingWrittenAsync(factory, productId);
+        (await shop.Owner.PostAsJsonAsync(Complete, Bedenli(productId, ("S", null)))).StatusCode.Should().Be(HttpStatusCode.Created);
+    }
+
+    [Fact]
+    public async Task Tekrar_IzinKapandiktanSonra_200()
+    {
+        var shop = await OpenShopAsync(factory);
+        var all = PanelSection.Catalog | PanelSection.Stock | PanelSection.Reports;
+        var member = await PanelMediaAccessTests.InviteAsync(factory, shop.Owner, all);
+        var productId = Guid.NewGuid();
+        var body = With(With(Bedenli(productId, ("S", 2)), "cost", 120m), "broadcastCode", "NAR");
+        (await member.Client.PostAsJsonAsync(Complete, body)).StatusCode.Should().Be(HttpStatusCode.Created);
+        var before = await CountsAsync(factory, productId);
+        await PanelMediaAccessTests.SetPermissionsAsync(shop.Owner, member.Id, all, PanelSection.Catalog);
+        var again = await member.Client.PostAsJsonAsync(Complete, body);
+        again.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await again.Content.ReadFromJsonAsync<JsonElement>(Web)).GetProperty("cost").ValueKind.Should().Be(JsonValueKind.Null);
+        (await CountsAsync(factory, productId)).Should().Be(before);
+        await ExpectAsync(await member.Client.PostAsJsonAsync(Complete, With(body, "productId", Guid.NewGuid())), Maliyet);   // yazılmamış kayıtta izin geçerli
+    }
+
+    [Fact]
+    public async Task Tekrar_FotografDeposuUlasilamazken_200()
+    {
+        var shop = await OpenShopAsync(factory);
+        var productId = Guid.NewGuid();
+        var key = $"{BroadcastMediaKeys.ProductPhotoPrefix(shop.LicenseId, productId)}{Guid.NewGuid():N}.img";
+        factory.BroadcastMedia.Seed(key, 2048, "image/jpeg");
+        var body = With(Bedenli(productId, ("S", null)), "photos", new JsonArray(Foto(key, 800, 600)));
+        (await shop.Owner.PostAsJsonAsync(Complete, body)).StatusCode.Should().Be(HttpStatusCode.Created);
+        factory.BroadcastMedia.UnreachableKeys[key] = 0;
+        try { (await shop.Owner.PostAsJsonAsync(Complete, body)).StatusCode.Should().Be(HttpStatusCode.OK); }
+        finally { factory.BroadcastMedia.UnreachableKeys.TryRemove(key, out _); }
+    }
+
     // ---- ortak yardımcılar (ilişkisel testler de kullanır) ----
 
     /// <summary>
@@ -365,22 +458,22 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         return new Shop(owner, customerId, licenseId);
     }
 
-    /// <summary>Durum, <c>title</c> ve <c>detail</c> eşit; <c>field</c> uzantısı verilmişse eşit, verilmemişse yok.</summary>
+    /// <summary>
+    /// Durum, <c>title</c> ve <c>detail</c> eşit; <c>field</c> uzantısı verilmişse eşit, verilmemişse yok. Yanıt
+    /// kapatılmaz: gövde arabelleğe alındı, çağıran ayrıca okuyabilir (ör. <c>productId</c> uzantısı).
+    /// </summary>
     internal static async Task ExpectAsync(HttpResponseMessage resp, Expected e)
     {
-        using (resp)
-        {
-            var raw = await resp.Content.ReadAsStringAsync();
-            resp.StatusCode.Should().Be(e.Status, raw);
-            using var doc = JsonDocument.Parse(raw);
-            var root = doc.RootElement;
-            root.GetProperty("title").GetString().Should().Be(e.Title, raw);
-            root.GetProperty("detail").GetString().Should().Be(e.Detail, raw);
-            if (e.Field is null)
-                root.TryGetProperty("field", out _).Should().BeFalse(raw);
-            else
-                root.GetProperty("field").GetString().Should().Be(e.Field, raw);
-        }
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(e.Status, raw);
+        using var doc = JsonDocument.Parse(raw);
+        var root = doc.RootElement;
+        root.GetProperty("title").GetString().Should().Be(e.Title, raw);
+        root.GetProperty("detail").GetString().Should().Be(e.Detail, raw);
+        if (e.Field is null)
+            root.TryGetProperty("field", out _).Should().BeFalse(raw);
+        else
+            root.GetProperty("field").GetString().Should().Be(e.Field, raw);
     }
 
     /// <summary>
