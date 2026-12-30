@@ -1,5 +1,6 @@
 using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
@@ -49,14 +50,17 @@ public sealed class ReturnQueries
     private readonly CustomerIdResolver _resolver;
     private readonly PersonScopeReader _people;
     private readonly IBroadcastMediaStorage _storage;
+    private readonly bool _productBarcodes;
 
     public ReturnQueries(
-        LicenseDbContext db, CustomerIdResolver resolver, PersonScopeReader people, IBroadcastMediaStorage storage)
+        LicenseDbContext db, CustomerIdResolver resolver, PersonScopeReader people, IBroadcastMediaStorage storage,
+        IOptions<ProductBarcodeOptions> productBarcodes)
     {
         _db = db;
         _resolver = resolver;
         _people = people;
         _storage = storage;
+        _productBarcodes = productBarcodes.Value.Enabled;
     }
 
     /// <summary>
@@ -376,13 +380,15 @@ public sealed class ReturnQueries
             .ToDictionary(x => x.Backup.Id, x => x.Parent);
     }
 
-    /// <summary>Ürünler (lisansta olanlar), eksensizlikleri (<see cref="StockKeyPolicy"/>), pasifler dahil bütün varyantları
-    /// ve kapak adresleri (<see cref="ProductSearch.CoverUrlsAsync"/>: en küçük fotoğraf sırası).</summary>
+    /// <summary>Ürünler (lisansta olanlar), eksensizlikleri (<see cref="StockKeyPolicy"/>), pasifler dahil bütün varyantları,
+    /// kapak adresleri (<see cref="ProductSearch.CoverUrlsAsync"/>: en küçük fotoğraf sırası) ve ürün barkodu bayrağı
+    /// açıksa ürünlerin bütün hedef satırları (canlılık <see cref="ToDto"/>'da süzülür; kapalıyken okunmaz).</summary>
     private async Task<CatalogView> CatalogAsync(Guid licenseId, List<Guid> productIds, CancellationToken ct)
     {
         var products = new Dictionary<Guid, ProductRow>();
         var axisless = new Dictionary<Guid, bool>();
         var variants = new List<VariantRow>();
+        var targets = _productBarcodes ? new List<ProductTargetBarcode>() : null;
         foreach (var chunk in productIds.Chunk(LoadChunk))
         {
             var owned = _db.Products.AsNoTracking().Where(p => p.LicenseId == licenseId && chunk.Contains(p.Id));
@@ -399,10 +405,15 @@ public sealed class ReturnQueries
                     v.Id, v.ProductId, v.Axis1Value, v.Axis2Value, v.Axis1ValueNorm, v.Axis2ValueNorm, v.Barcode,
                     v.IsActive))
                 .ToListAsync(ct));
+            if (targets is not null)
+                targets.AddRange(await _db.ProductTargetBarcodes.AsNoTracking()
+                    .Where(t => t.LicenseId == licenseId && chunk.Contains(t.ProductId))
+                    .ToListAsync(ct));
         }
 
         var covers = await ProductSearch.CoverUrlsAsync(_db, _storage, products.Keys.ToList(), ct);
-        return new CatalogView(products, axisless, variants.ToLookup(v => v.ProductId), covers);
+        return new CatalogView(
+            products, axisless, variants.ToLookup(v => v.ProductId), covers, targets?.ToLookup(t => t.ProductId));
     }
 
     /// <summary>
@@ -410,16 +421,28 @@ public sealed class ReturnQueries
     /// bağı yoksa ya da başka ürüne aitse bunlar boş kalır, bağ tahmin edilmez. Seçenekler yalnız arşivlenmemiş üründe,
     /// etkin ve siparişinkinden farklı varyantlardır. Eksensiz üründe seçenek üretilmez; barkod yalnız aynı ürünün tek
     /// otomatik varyantınınkidir (S07/S08), ürün geneli satır o varyanta bağlanmaz.
+    ///
+    /// <para>Ürün barkodu (bayrak açıkken; ürün barkodu tasarımı §5.6): değer siparişin ürününün ve varyantının satıcı
+    /// değerinin canlı hedefidir (<see cref="ProductBarcodeRules"/>'un <c>Live</c> kuralı; pasif varyantlar ve arşivdeki
+    /// ürün dahil). Satıcı ekseni yoksa ürünün <c>''</c> hedefi; satıcı ekseni varsa
+    /// <paramref name="link"/>'in varyantının satıcı değeri. Varyant bağı yoksa alan yok: <c>order.ProductVariantId</c>
+    /// okunmaz, doğrulanmış kesin yedekte boştur ve bağ asıl satıştan <paramref name="link"/>'e gelir.</para>
     /// </summary>
     private static ReturnOrderDto ToDto(
         Order order, Shipment shipment, CatalogLink link, CatalogView catalog)
     {
-        string? photo = null, size = null, color = null, barcode = null;
+        string? photo = null, size = null, color = null, barcode = null, productBarcode = null;
         VariantOptionDto[] options = [];
         if (link.ProductId is { } productId && catalog.Products.TryGetValue(productId, out var product))
         {
             photo = catalog.Covers.GetValueOrDefault(productId);
             var own = catalog.Variants[productId].ToList();
+            var live = catalog.Targets is { } targets
+                ? ProductBarcodeRules.Live(product.Axis1Name, product.Axis1Role, product.Axis2Name, product.Axis2Role,
+                    own.Select(v => (v.Axis1Value, v.Axis2Value)), targets[productId])
+                : null;
+            var sellerAxis = Product.SellerAxisOf(product.Axis1Name, product.Axis1Role, product.Axis2Name, product.Axis2Role);
+            if (live is not null && sellerAxis == 0) productBarcode = ProductBarcodeRules.BarcodeOf(live, null);
             if (catalog.Axisless.GetValueOrDefault(productId))
             {
                 var autos = own.Where(v => v.Axis1Norm.Length == 0 && v.Axis2Norm.Length == 0).ToList();
@@ -432,6 +455,9 @@ public sealed class ReturnQueries
                 {
                     (size, color) = AxesOf(product, current);
                     barcode = Filled(current.Barcode);
+                    if (live is not null && sellerAxis != 0)
+                        productBarcode = ProductBarcodeRules.BarcodeOf(
+                            live, sellerAxis == 1 ? current.Axis1Value : current.Axis2Value);
                 }
 
                 if (!product.IsArchived)
@@ -450,7 +476,7 @@ public sealed class ReturnQueries
 
         return new ReturnOrderDto(
             order.Id, order.SyncVersion, order.Code, order.Price, shipment.ShippedAt, photo, size, color, barcode,
-            order.CancelledAt is not null, ReturnPricing.EligibleAmount(order), options);
+            order.CancelledAt is not null, ReturnPricing.EligibleAmount(order), options, ProductBarcode: productBarcode);
     }
 
     /// <summary>
@@ -526,9 +552,12 @@ public sealed class ReturnQueries
         Guid Id, Guid ProductId, string? Axis1Value, string? Axis2Value, string Axis1Norm, string Axis2Norm, string Barcode,
         bool IsActive);
 
+    /// <summary><paramref name="Targets"/> ürünlerin bütün ürün barkodu satırları (süzgeçsiz); bayrak kapalıyken
+    /// <c>null</c>.</summary>
     private sealed record CatalogView(
         IReadOnlyDictionary<Guid, ProductRow> Products,
         IReadOnlyDictionary<Guid, bool> Axisless,
         ILookup<Guid, VariantRow> Variants,
-        IReadOnlyDictionary<Guid, string> Covers);
+        IReadOnlyDictionary<Guid, string> Covers,
+        ILookup<Guid, ProductTargetBarcode>? Targets);
 }
