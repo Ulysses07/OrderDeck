@@ -410,7 +410,7 @@ public sealed class CatalogReplicaRepository
     /// <summary>
     /// Müşteri kartının "Ürün ekle" araması (plan 2026-12-18 W06; panelin satış aramasıyla aynı dar alan, D12): SK
     /// kodu ya da ürün adı <see cref="SearchNormalizer.Normalize"/>'dan geçmiş iğneyi içerir, ya da etkin bir varyantın
-    /// barkodu yazılanla birebir aynıdır.
+    /// ya da bir hedefin ürün barkodu yazılanla birebir aynıdır.
     ///
     /// <para>Kod ve ad bellekte süzülür: SQLite'ta Türkçe harf katlaması yok, adın normalleştirilmiş kopyası da
     /// saklanmıyor. Barkod <b>normalize edilmez</b>, yalnız kırpılır (<see cref="FindVariantByBarcode"/> ile aynı
@@ -428,7 +428,10 @@ public sealed class CatalogReplicaRepository
 
         using var conn = _factory.Open();
         var byBarcode = conn.Query<string>(
-            "SELECT DISTINCT ProductId FROM CatalogVariant WHERE IsActive = 1 AND Barcode = @barcode",
+            """
+            SELECT ProductId FROM CatalogVariant WHERE IsActive = 1 AND Barcode = @barcode
+            UNION SELECT ProductId FROM CatalogProductBarcode WHERE Barcode = @barcode
+            """,
             new { barcode }).ToHashSet(StringComparer.Ordinal);
         return conn.Query<ProductRow>($"SELECT {ProductColumns} FROM CatalogProduct")
             .Select(Map)
