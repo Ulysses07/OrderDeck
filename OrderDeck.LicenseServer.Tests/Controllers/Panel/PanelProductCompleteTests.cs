@@ -1,9 +1,12 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using OrderDeck.LicenseServer.Controllers.Panel;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
@@ -32,6 +35,14 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
 
     /// <summary>Beklenen ProblemDetails: durum, <c>title</c>, uzantı <c>field</c> (null: alan yok) ve <c>detail</c>.</summary>
     internal sealed record Expected(HttpStatusCode Status, string Title, string? Field, string Detail);
+
+    /// <summary>Stok alanı (adet ya da yayın kodu) Stok'suz elemandan geldi (Görev 6 metni).</summary>
+    internal static readonly Expected Stok =
+        new(HttpStatusCode.Forbidden, "stock-forbidden", null, "Adet ve yayın kodunu yalnız Stok yetkisi olan girebilir.");
+
+    /// <summary>Maliyet alanı Raporlar'sız elemandan geldi (bugünkü metin).</summary>
+    internal static readonly Expected Maliyet =
+        new(HttpStatusCode.Forbidden, "cost-forbidden", "cost", "Ürün maliyetini yalnız Raporlar yetkisi olan görebilir ve değiştirebilir.");
 
     [Fact]
     public async Task FotografAdresi_KartDogmadanBuLisansinOnekindeYazmadan()
@@ -95,6 +106,249 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         (await catalog.Client.PostAsJsonAsync(UploadUrl, body)).StatusCode.Should().Be(HttpStatusCode.OK);
     }
 
+    [Fact]
+    public async Task Kayit_BedenliKart_TekIslemdeYazilir()
+    {
+        var shop = await OpenShopAsync(factory);
+        var productId = Guid.NewGuid();
+        var body = Bedenli(productId, ("XL", 2), ("S", 3), ("M", 0), ("L", null));
+        body["cost"] = 120m; body["categoryId"] = await CreateCategoryAsync(shop.Owner, "Örnek Kategori");
+        body["shelfLocation"] = " A-3 "; body["broadcastCode"] = "NAR";
+
+        var resp = await shop.Owner.PostAsJsonAsync(Complete, body);
+        resp.StatusCode.Should().Be(HttpStatusCode.Created);
+        resp.Headers.Location!.ToString().Should().Be($"/api/panel/products/{productId}");
+        var card = await resp.Content.ReadFromJsonAsync<JsonElement>(Web);
+        (card.GetProperty("id").GetGuid(), card.GetProperty("name").GetString(), card.GetProperty("code").GetString())
+            .Should().Be((productId, "Örnek Elbise Zümrüt", "SK00001"));
+        (card.GetProperty("defaultPrice").GetDecimal(), card.GetProperty("cost").GetDecimal(), card.GetProperty("shelfLocation").GetString())
+            .Should().Be((450.5m, 120m, "A-3"));
+        (card.GetProperty("axis1Name").GetString(), card.GetProperty("axis1Role").GetInt32()).Should().Be(("Beden", (int)AxisRole.Viewer));
+        card.GetProperty("axis2Name").ValueKind.Should().Be(JsonValueKind.Null);
+        var variants = card.GetProperty("variants").EnumerateArray().ToList();
+        variants.Select(v => v.GetProperty("axis1Value").GetString()).Should().Equal("S", "M", "L", "XL");
+        variants.Select(v => v.GetProperty("barcode").GetString()).Should().Equal(
+            BarcodeAllocator.Format(2), BarcodeAllocator.Format(3), BarcodeAllocator.Format(4), BarcodeAllocator.Format(1));
+        variants.Should().OnlyContain(v => v.GetProperty("isActive").GetBoolean());
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var product = await db.Products.AsNoTracking().SingleAsync(p => p.Id == productId);
+        (product.LicenseId, product.UpdatedAt).Should().Be((shop.LicenseId, product.CreatedAt));
+        (await db.ProductVariants.AsNoTracking().Where(v => v.ProductId == productId).ToListAsync())   // LicenseId'nin yabancı anahtarı yok
+            .Should().OnlyContain(v => v.LicenseId == shop.LicenseId && v.CreatedAt == product.CreatedAt && v.UpdatedAt == product.CreatedAt);
+        var ids = variants.ToDictionary(v => v.GetProperty("axis1Value").GetString()!, v => v.GetProperty("id").GetGuid());
+        var moves = await db.StockMovements.AsNoTracking().Where(m => m.ProductId == productId).ToListAsync();
+        moves.Select(m => (m.ProductVariantId, m.Quantity)).Should().BeEquivalentTo(new[] { ((Guid?)ids["XL"], 2), ((Guid?)ids["S"], 3) });
+        moves.Should().OnlyContain(m => m.Reason == StockMovementReason.Entry && m.Note == null && m.RequestId == null
+            && m.CreatedByOperatorId == null && m.OccurredAt == product.CreatedAt && m.CreatedAt == product.CreatedAt);
+        var code = await db.ProductBroadcastCodes.AsNoTracking().SingleAsync(c => c.ProductId == productId);
+        (code.SellerAxisValue, code.Code, code.CodeNormalized, code.LicenseId, code.CreatedAt)
+            .Should().Be(((string?)null, "NAR", "NAR", shop.LicenseId, product.CreatedAt));
+        var log = await db.SalesCommandLogs.AsNoTracking().SingleAsync(c => c.CommandId == productId);
+        (log.LicenseId, log.ReplicaId, log.Kind, log.Status, log.CreatedAt)
+            .Should().Be((shop.LicenseId, Guid.Empty, "product-create", "applied", product.CreatedAt));
+        log.ResultJson.Should().Be($"{{\"productId\":\"{productId}\"}}");
+        log.RequestHash.Should().Equal(ProductEntryRules.Digest(JsonSerializer.Deserialize<CompleteProductRequest>(body.ToJsonString(), Web)!));
+        (await db.BarcodeCounters.AsNoTracking().SingleAsync(c => c.LicenseId == shop.LicenseId)).Next.Should().Be(5);
+    }
+
+    [Fact]
+    public async Task Kayit_BedensizKart_OtomatikSatirVeUrunGeneliGiris()
+    {
+        var shop = await OpenShopAsync(factory);
+        var (sayili, sifir) = (Guid.NewGuid(), Guid.NewGuid());
+        (await shop.Owner.PostAsJsonAsync(Complete, With(Bedensiz(sayili, 6), "broadcastCode", "GECE"))).StatusCode.Should().Be(HttpStatusCode.Created);
+        (await shop.Owner.PostAsJsonAsync(Complete, Bedensiz(sifir, 0))).StatusCode.Should().Be(HttpStatusCode.Created);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.Products.AsNoTracking().SingleAsync(p => p.Id == sayili)).Axis1Name.Should().BeNull();
+        (await db.ProductVariants.AsNoTracking().Where(v => v.ProductId == sayili || v.ProductId == sifir).OrderBy(v => v.Barcode)
+            .Select(v => new { v.ProductId, v.Axis1Value, v.Barcode, v.IsActive }).ToListAsync()).Should().Equal(
+            new { ProductId = sayili, Axis1Value = (string?)null, Barcode = BarcodeAllocator.Format(1), IsActive = true },
+            new { ProductId = sifir, Axis1Value = (string?)null, Barcode = BarcodeAllocator.Format(2), IsActive = true });
+        (await db.StockMovements.AsNoTracking().Where(m => m.ProductId == sayili || m.ProductId == sifir).ToListAsync())
+            .Should().ContainSingle().Which.Should().BeEquivalentTo(new { ProductId = sayili, ProductVariantId = (Guid?)null, Quantity = 6, Reason = StockMovementReason.Entry });
+    }
+
+    [Fact]
+    public async Task Kayit_EksenAlanlariYokSayilir()
+    {
+        var shop = await OpenShopAsync(factory);
+        var (sized, plain) = (Guid.NewGuid(), Guid.NewGuid());
+        var body = Bedenli(sized, ("S", null));                                             // satıcı ekseni ve ikinci bölüm denemesi
+        body["axis1Name"] = "Renk"; body["axis1Role"] = 1; body["axis2Name"] = "Beden"; body["axis2Role"] = 2;
+        var resp = await shop.Owner.PostAsJsonAsync(Complete, body);
+        resp.StatusCode.Should().Be(HttpStatusCode.Created);
+        var card = await resp.Content.ReadFromJsonAsync<JsonElement>(Web);
+        (card.GetProperty("axis1Name").GetString(), card.GetProperty("axis1Role").GetInt32()).Should().Be(("Beden", (int)AxisRole.Viewer));
+        (card.GetProperty("axis2Name").ValueKind, card.GetProperty("axis2Role").ValueKind).Should().Be((JsonValueKind.Null, JsonValueKind.Null));
+        (await shop.Owner.PostAsJsonAsync(Complete, With(Bedensiz(plain, null), "axis1Name", "Renk"))).StatusCode.Should().Be(HttpStatusCode.Created);
+        using var scope = factory.Services.CreateScope();
+        var rows = await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().Products.AsNoTracking()
+            .Where(p => p.Id == sized || p.Id == plain).ToDictionaryAsync(p => p.Id);
+        (rows[sized].Axis1Name, rows[sized].Axis1Role, rows[sized].Axis2Name, rows[sized].Axis2Role)
+            .Should().Be(("Beden", (AxisRole?)AxisRole.Viewer, (string?)null, (AxisRole?)null));
+        (rows[plain].Axis1Name, rows[plain].Axis1Role).Should().Be(((string?)null, (AxisRole?)null));
+    }
+
+    [Fact]
+    public async Task Kayit_IzinlereGore()
+    {
+        var shop = await OpenShopAsync(factory);
+        var catalog = await PanelMediaAccessTests.InviteAsync(factory, shop.Owner, PanelSection.Catalog);
+        var both = await PanelMediaAccessTests.InviteAsync(factory, shop.Owner, PanelSection.Catalog | PanelSection.Stock);
+        var stockOnly = await PanelMediaAccessTests.InviteAsync(factory, shop.Owner, PanelSection.Stock);
+        var plain = Guid.NewGuid();
+        (await catalog.Client.PostAsJsonAsync(Complete, Bedenli(plain, ("S", null), ("M", null)))).StatusCode.Should().Be(HttpStatusCode.Created);
+        (await CountsAsync(factory, plain)).Should().Be((1, 2, 0, 0, 0, 1));
+        var (sifirAdet, bosKod, bosAdet, maliyetli) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        await ExpectAsync(await catalog.Client.PostAsJsonAsync(Complete, Bedenli(sifirAdet, ("S", 0))), Stok);
+        await ExpectAsync(await catalog.Client.PostAsJsonAsync(Complete, With(Bedenli(bosKod, ("S", null)), "broadcastCode", null)), Stok);
+        await ExpectAsync(await catalog.Client.PostAsJsonAsync(Complete, With(Bedensiz(bosAdet, null), "quantity", null)), Stok);
+        await ExpectAsync(await catalog.Client.PostAsJsonAsync(Complete, With(Bedenli(maliyetli, ("S", null)), "cost", null)), Maliyet);
+        foreach (var id in new[] { sifirAdet, bosKod, bosAdet, maliyetli }) await NothingWrittenAsync(factory, id);
+        var stocked = Guid.NewGuid();
+        var resp = await both.Client.PostAsJsonAsync(Complete, Bedenli(stocked, ("S", 2)));
+        resp.StatusCode.Should().Be(HttpStatusCode.Created);
+        (await resp.Content.ReadFromJsonAsync<JsonElement>(Web)).GetProperty("cost").ValueKind.Should().Be(JsonValueKind.Null);
+        using (var scope = factory.Services.CreateScope())
+            (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().StockMovements.SingleAsync(m => m.ProductId == stocked))
+                .CreatedByOperatorId.Should().Be(both.Id);
+        await ExpectAsync(await stockOnly.Client.PostAsJsonAsync(Complete, Bedenli(Guid.NewGuid(), ("S", null))),
+            new(HttpStatusCode.Forbidden, "section-forbidden", null, "Bu bölüme erişim yetkin yok."));
+    }
+
+    [Fact]
+    public async Task Kayit_DenetimSirasi_YetkiAlandanOnce()
+    {
+        var shop = await OpenShopAsync(factory);
+        var catalog = await PanelMediaAccessTests.InviteAsync(factory, shop.Owner, PanelSection.Catalog);
+        var uzunAd = new string('Ö', 201);
+        await ExpectAsync(await catalog.Client.PostAsJsonAsync(Complete, With(With(Bedenli(Guid.NewGuid(), ("S", 1)), "cost", 5m), "name", uzunAd)), Maliyet);
+        await ExpectAsync(await catalog.Client.PostAsJsonAsync(Complete, With(Bedenli(Guid.NewGuid(), ("S", 1)), "name", uzunAd)), Stok);
+        await ExpectAsync(await catalog.Client.PostAsJsonAsync(Complete, With(Bedenli(Guid.NewGuid(), ("S", null)), "name", uzunAd)),
+            new(HttpStatusCode.BadRequest, "name-too-long", "name", "Ürün adı en fazla 200 harf olabilir."));
+        await ExpectAsync(await catalog.Client.PostAsJsonAsync(Complete, With(Bedenli(Guid.Empty, ("S", 1)), "cost", 5m)),
+            new(HttpStatusCode.BadRequest, "invalid-product-id", "productId", "Kayıt kimliği eksik; ürün kaydedilmedi. Sayfayı yenileyip yeniden dene."));
+        var (unlicensed, _, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        await ExpectAsync(await unlicensed.PostAsJsonAsync(Complete, Bedenli(Guid.Empty, ("S", null))),
+            new(HttpStatusCode.BadRequest, "no-active-license", null, "Etkin lisans bulunamadı; ürün kaydedilmedi."));
+    }
+
+    [Fact]
+    public async Task Kayit_VeritabaniOnDenetimleri_HicbirSeyYazmaz()
+    {
+        var shop = await OpenShopAsync(factory);
+        var old = await OldSellerCardAsync(shop.Owner, "Örnek Şal", "Siyah");
+        var manual = $"KOD-{Guid.NewGuid():N}"[..12];                                   // eski kartın bedenine elle barkod
+        var variantId = (await shop.Owner.GetFromJsonAsync<JsonElement>($"/api/panel/products/{old.Id}")).GetProperty("variants")[0].GetProperty("id").GetGuid();
+        (await shop.Owner.PutAsJsonAsync($"/api/panel/products/{old.Id}/variants/{variantId}", new { axis1Value = "Siyah", isActive = true, barcode = manual }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        var lila = await shop.Owner.PostAsJsonAsync(Complete, With(With(Bedenli(Guid.NewGuid(), ("S", null)), "name", "Örnek Elbise Lila"), "broadcastCode", "NAR"));
+        var lilaCode = (await lila.Content.ReadFromJsonAsync<JsonElement>(Web)).GetProperty("code").GetString();
+        var (kategori, golge, alinmis) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(kategori, ("S", null)), "categoryId", Guid.NewGuid())),
+            new(HttpStatusCode.BadRequest, "category-not-found", "categoryId", "Seçtiğin kategori silinmiş. Başka bir kategori seç."));
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(golge, ("S", null)), "broadcastCode", manual.ToLowerInvariant())),
+            new(HttpStatusCode.Conflict, "code-shadows-barcode", "broadcastCode", "Bu kod bir ürünün barkod numarasıyla aynı. Başka bir kod yaz."));
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(alinmis, ("S", null)), "broadcastCode", "NAR")),
+            new(HttpStatusCode.Conflict, "broadcast-code-taken", "broadcastCode", $"“NAR” kodu daha önce “{lilaCode} Örnek Elbise Lila” ürününe verilmiş. Başka bir kod yaz."));
+        foreach (var id in new[] { kategori, golge, alinmis }) await NothingWrittenAsync(factory, id);
+    }
+
+    [Fact]
+    public async Task Kod_FarkliYazimVeRenk_SahibiniSoyler()
+    {
+        var shop = await OpenShopAsync(factory);
+        var old = await OldSellerCardAsync(shop.Owner, "Örnek Elbise Lila", "Kırmızı");
+        (await shop.Owner.PutAsJsonAsync($"/api/panel/products/{old.Id}/broadcast-codes", new { sellerAxisValue = "Kırmızı", code = "ATEŞ" }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        var productId = Guid.NewGuid();
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(productId, ("S", null)), "broadcastCode", "ATES")),
+            new(HttpStatusCode.Conflict, "broadcast-code-taken", "broadcastCode",
+                $"Yazdığın “ATES”, “ATEŞ” ile aynı sayılıyor; bu kod daha önce “{old.Code} Örnek Elbise Lila” (Kırmızı için) ürününe verilmiş. Başka bir kod yaz."));
+        await NothingWrittenAsync(factory, productId);
+    }
+
+    [Fact]
+    public async Task Kayit_Fotograflar_SiraylaYoklamadan_RetHicbirSeyYazmaz()
+    {
+        var shop = await OpenShopAsync(factory);
+        string Anahtar(Guid id) => $"{BroadcastMediaKeys.ProductPhotoPrefix(shop.LicenseId, id)}{Guid.NewGuid():N}.img";
+        var productId = Guid.NewGuid();
+        var (k1, k2) = (Anahtar(productId), Anahtar(productId));
+        factory.BroadcastMedia.Seed(k1, 2048, "image/webp");
+        factory.BroadcastMedia.Seed(k2, 1024, "image/jpeg");
+        var resp = await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(productId, ("S", null)), "photos", new JsonArray(Foto(k1, 800, 600), Foto(k2, null, null))));
+        resp.StatusCode.Should().Be(HttpStatusCode.Created);
+        (await resp.Content.ReadFromJsonAsync<JsonElement>(Web)).GetProperty("photos").EnumerateArray()
+            .Select(p => p.GetProperty("objectKey").GetString()).Should().Equal(k1, k2);
+        using (var scope = factory.Services.CreateScope())
+            (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().ProductPhotos.AsNoTracking()
+                .Where(p => p.ProductId == productId).OrderBy(p => p.SortOrder).ToListAsync())
+                .Select(p => (p.ObjectKey, p.ContentType, p.SizeBytes, p.Width, p.Height, p.SortOrder, p.LicenseId))
+                .Should().Equal((k1, "image/webp", 2048L, (int?)800, (int?)600, 0, shop.LicenseId), (k2, "image/jpeg", 1024L, (int?)null, (int?)null, 1, shop.LicenseId));
+        async Task RetAsync(Guid id, JsonArray photos, Expected e)                         // her ret: durum, metin ve hiçbir satır yok
+        {
+            await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(id, ("S", null)), "photos", photos)), e);
+            await NothingWrittenAsync(factory, id);
+        }
+        var (missing, foreign, five, stale, down) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        await RetAsync(missing, new JsonArray(Foto(Anahtar(missing), null, null)),
+            new(HttpStatusCode.BadRequest, "photo-missing", "photos[0]", "1. fotoğraf bulunamadı. Çıkarıp yeniden ekle."));
+        await RetAsync(foreign, new JsonArray(Foto(Anahtar(Guid.NewGuid()), null, null)),
+            new(HttpStatusCode.BadRequest, "invalid-photo-key", "photos[0]", "1. fotoğraf bu ürüne ait değil. Çıkarıp yeniden ekle."));
+        await RetAsync(five, new JsonArray(Enumerable.Range(0, 5).Select(_ => (JsonNode?)Foto(Anahtar(five), null, null)).ToArray()),
+            new(HttpStatusCode.BadRequest, "too-many-photos", "photos", "En fazla 4 fotoğraf eklenebilir."));
+        var old = Anahtar(stale);
+        factory.BroadcastMedia.Seed(old, 1024, "image/jpeg", DateTimeOffset.UtcNow.AddHours(-21));
+        await RetAsync(stale, new JsonArray(Foto(old, null, null)),
+            new(HttpStatusCode.BadRequest, "photo-expired", "photos[0]", "1. fotoğrafın yüklemesi eskidi. Çıkarıp yeniden ekle."));
+        var unreachable = Anahtar(down);
+        factory.BroadcastMedia.UnreachableKeys[unreachable] = 0;
+        try
+        {
+            await RetAsync(down, new JsonArray(Foto(unreachable, null, null)), new(HttpStatusCode.ServiceUnavailable, "photo-storage-unavailable", null,
+                "Fotoğraf deposuna şu an ulaşılamıyor; ürün kaydedilmedi. Biraz sonra yeniden dene ya da fotoğrafları çıkarıp kaydet."));
+        }
+        finally { factory.BroadcastMedia.UnreachableKeys.TryRemove(unreachable, out _); }
+    }
+
+    [Fact]
+    public async Task Kayit_GunlukSatiri_AdVeKodYok()
+    {
+        await using var logged = new LogApiFactory();
+        var shop = await OpenShopAsync(logged);
+        var productId = Guid.NewGuid();
+        (await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(productId, ("S", 3), ("M", null), ("L", 1), ("XL", 0)), "broadcastCode", "NAR")))
+            .StatusCode.Should().Be(HttpStatusCode.Created);
+        (await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(Guid.NewGuid(), ("S", null)), "name", " "))).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var lines = logged.Log.Entries.Where(e => e.Category == typeof(PanelProductsController).FullName && e.Message.StartsWith("products/complete:")).ToList();
+        lines.Should().HaveCount(2).And.OnlyContain(e => e.Level == LogLevel.Information);
+        lines[0].Message.Should().StartWith("products/complete: 201 (").And.Contain($"license={shop.LicenseId}").And.Contain($"product={productId}")
+            .And.Contain("beden=4").And.Contain("hareket=2").And.Contain("kod=var").And.Contain("fotoğraf=0")
+            .And.NotContain("Örnek").And.NotContain("NAR");
+        lines[1].Message.Should().StartWith("products/complete: missing-name (");
+    }
+
+    [Fact]
+    public async Task Kayit_BozukSekil_400()
+    {
+        await using var logged = new LogApiFactory();                                     // özet, alan yetkisi ve günlük satırı bozuk şekilde atmasın
+        var shop = await OpenShopAsync(logged);
+        var (diziYok, bosBeden, bosFoto) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var sekil = new Expected(HttpStatusCode.BadRequest, "invalid-size-shape", null, "Kayıt isteği eksik; ürün kaydedilmedi. Sayfayı yenileyip yeniden dene.");
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(diziYok), "sizes", null)), sekil);   // hasSizes: true, dizi yok
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(bosBeden), "sizes", new JsonArray((JsonNode?)null))), sekil);
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(bosFoto, ("S", null)), "photos", new JsonArray((JsonNode?)null))),
+            new(HttpStatusCode.BadRequest, "invalid-photo-key", "photos[0]", "1. fotoğraf bu ürüne ait değil. Çıkarıp yeniden ekle."));
+        foreach (var id in new[] { diziYok, bosBeden, bosFoto }) await NothingWrittenAsync(logged, id);
+        logged.Log.Entries.Where(e => e.Category == typeof(PanelProductsController).FullName && e.Message.StartsWith("products/complete:"))
+            .Select(e => e.Message[..e.Message.IndexOf(" (", StringComparison.Ordinal)]).Should().Equal(
+                "products/complete: invalid-size-shape", "products/complete: invalid-size-shape", "products/complete: invalid-photo-key");
+    }
+
     // ---- ortak yardımcılar (ilişkisel testler de kullanır) ----
 
     /// <summary>
@@ -144,4 +398,98 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         await db.SaveChangesAsync();
         return product.Id;
     }
+
+    /// <summary>
+    /// Bedenli kayıt gövdesi: ad " Örnek Elbise Zümrüt " (kırpılacak), fiyat 450,5, <c>hasSizes: true</c>, bedenler
+    /// verilen sırayla. Adet <c>null</c> ise satırda <c>quantity</c> alanı yok (Stok istemez).
+    /// </summary>
+    internal static JsonObject Bedenli(Guid productId, params (string Value, int? Quantity)[] sizes)
+    {
+        var rows = new JsonArray();
+        foreach (var (value, quantity) in sizes)
+        {
+            var row = new JsonObject { ["value"] = value };
+            if (quantity is { } q) row["quantity"] = q;
+            rows.Add(row);
+        }
+        var body = Base(productId, hasSizes: true);
+        body["sizes"] = rows;
+        return body;
+    }
+
+    /// <summary>Bedensiz kayıt gövdesi; adet <c>null</c> ise <c>quantity</c> alanı yok (Stok istemez).</summary>
+    internal static JsonObject Bedensiz(Guid productId, int? quantity)
+    {
+        var body = Base(productId, hasSizes: false);
+        if (quantity is { } q) body["quantity"] = q;
+        return body;
+    }
+
+    /// <summary>Gövdenin kopyası, <paramref name="name"/> alanı <paramref name="value"/> ile (null: alan var, değeri null).</summary>
+    internal static JsonObject With(JsonObject body, string name, JsonNode? value)
+    {
+        var copy = (JsonObject)body.DeepClone();
+        copy[name] = value?.DeepClone();
+        return copy;
+    }
+
+    /// <summary>Fotoğraf öğesi; ölçü <c>null</c> ise alan yok.</summary>
+    internal static JsonObject Foto(string key, int? width, int? height)
+    {
+        var photo = new JsonObject { ["objectKey"] = key };
+        if (width is { } w) photo["width"] = w;
+        if (height is { } h) photo["height"] = h;
+        return photo;
+    }
+
+    /// <summary>Bu kimlikle yazılmış satırlar: kart, bedenler, hareketler, kodlar, fotoğraflar ve istek günlüğü.</summary>
+    internal static async Task<(int Products, int Variants, int Movements, int Codes, int Photos, int Logs)> CountsAsync(
+        ApiFactory f, Guid productId)
+    {
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        return (await db.Products.CountAsync(p => p.Id == productId),
+            await db.ProductVariants.CountAsync(v => v.ProductId == productId),
+            await db.StockMovements.CountAsync(m => m.ProductId == productId),
+            await db.ProductBroadcastCodes.CountAsync(c => c.ProductId == productId),
+            await db.ProductPhotos.CountAsync(p => p.ProductId == productId),
+            await db.SalesCommandLogs.CountAsync(c => c.CommandId == productId));
+    }
+
+    /// <summary>Ret hiçbir şey yazmadı: altı sayım da 0.</summary>
+    internal static async Task NothingWrittenAsync(ApiFactory f, Guid productId)
+        => (await CountsAsync(f, productId)).Should().Be((0, 0, 0, 0, 0, 0));
+
+    /// <summary>Sahibin kategori ucuyla kök kategori.</summary>
+    internal static async Task<Guid> CreateCategoryAsync(HttpClient owner, string name)
+    {
+        using var resp = await owner.PostAsJsonAsync("/api/panel/categories", new { name, sortOrder = 0 });
+        resp.StatusCode.Should().Be(HttpStatusCode.Created, await resp.Content.ReadAsStringAsync());
+        return (await resp.Content.ReadFromJsonAsync<JsonElement>(Web)).GetProperty("id").GetGuid();
+    }
+
+    /// <summary>
+    /// Eski uçlarla kart: Renk satıcı ekseni ve tek varyant (<paramref name="sellerValue"/>). Bu ucun kuramadığı
+    /// şekil; kod ve barkod çakışmalarının karşı tarafı.
+    /// </summary>
+    internal static async Task<(Guid Id, string Code)> OldSellerCardAsync(HttpClient owner, string name, string sellerValue)
+    {
+        using var created = await owner.PostAsJsonAsync("/api/panel/products",
+            new { name, defaultPrice = 100m, axis1Name = "Renk", axis1Role = 1 });
+        created.StatusCode.Should().Be(HttpStatusCode.Created, await created.Content.ReadAsStringAsync());
+        var card = await created.Content.ReadFromJsonAsync<JsonElement>(Web);
+        var id = card.GetProperty("id").GetGuid();
+        using var variant = await owner.PostAsJsonAsync($"/api/panel/products/{id}/variants",
+            new { axis1Value = sellerValue, isActive = true });
+        variant.StatusCode.Should().Be(HttpStatusCode.Created, await variant.Content.ReadAsStringAsync());
+        return (id, card.GetProperty("code").GetString()!);
+    }
+
+    private static JsonObject Base(Guid productId, bool hasSizes) => new()
+    {
+        ["productId"] = productId,
+        ["name"] = " Örnek Elbise Zümrüt ",
+        ["defaultPrice"] = 450.5m,
+        ["hasSizes"] = hasSizes,
+    };
 }

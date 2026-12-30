@@ -131,6 +131,7 @@ public sealed class PanelEndpointInventoryTests : IClassFixture<PanelProbeApiFac
         new("DELETE", "api/panel/products/{id:guid}", "PanelProductsController.Delete", "catalog"),
         new("POST", "api/panel/products/{id:guid}/archive", "PanelProductsController.Archive", "catalog"),
         new("POST", "api/panel/products/{id:guid}/unarchive", "PanelProductsController.Unarchive", "catalog"),
+        new("POST", "api/panel/products/complete", "PanelProductsController.CreateComplete", "catalog"),
         new("POST", "api/panel/products/complete/photo-upload-url", "PanelProductsController.CreateCompletePhotoUploadUrl", "catalog"),
 
         new("POST", "api/panel/returns/search", "PanelReturnsController.Search", "returns"),
@@ -252,11 +253,11 @@ public sealed class PanelEndpointInventoryTests : IClassFixture<PanelProbeApiFac
         expected.Should().OnlyHaveUniqueItems();
         found.Except(expected).Should().BeEmpty("tabloda olmayan eylem, fiil, rota veya genişlemiş kural");
         expected.Except(found).Should().BeEmpty("tablodaki eylem uygulamada yok ya da kuralı değişmiş");
-        actual.Should().HaveCount(122,
+        actual.Should().HaveCount(123,
             "108 mevcut eylem, Y04 erişim okuması, Y09 seçim kaydı, D10 satış işlemleri okuması, D12 satış araması, "
             + "D13 satış ekleme ile toplu iptal, G22 iade müşteri araması, G23 iade seçenekleri, G27 bekleyen not "
             + "listesi ile kapatma, G29 iade kaydı ile sonuç okuması ve havale araması (25.12) "
-            + "ve tek ekran ürün girişinin fotoğraf adresi (29.12)");
+            + "ve tek ekran ürün girişinin kayıt ucu ve fotoğraf adresi (29.12)");
         actual.Where(r => r.Rule.Contains('|')).Select(r => (r.Verb, r.Action))
             .Should().BeEquivalentTo(SharedReads.Select(a => ("GET", a)), "yalnız beş ortak GET birden çok bölüm kabul eder");
 
