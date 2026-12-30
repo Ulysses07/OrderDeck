@@ -181,6 +181,15 @@ public class BarcodeLabelViewModelTests
             (Numara(7902), "Kırmızı · L", false));
         sut.CanPrint.Should().BeTrue();
         sut.BuildLabels().Should().Equal(new BarcodeLabelDocument.Label(Numara(7903), "Örnek Elbise", "", "ATEŞ"));
+
+        // Kod yalnız ürün satırında: beden satırı elle seçilince beden etiketi
+        // olarak basılır (kod değil beden, 26 mm kapısı).
+        sut.Rows.Select(r => r.BroadcastCode).Should().Equal("ATEŞ", null, null);
+        sut.Rows[0].IsSelected = false;
+        sut.CanPrint.Should().BeFalse();
+        sut.Rows[1].IsSelected = true;
+        sut.CanPrint.Should().BeTrue();
+        sut.BuildLabels().Should().Equal(new BarcodeLabelDocument.Label(Numara(7901), "Örnek Elbise", "Kırmızı · M"));
     }
 
     [Fact]

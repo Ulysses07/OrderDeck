@@ -181,6 +181,11 @@ public class BarcodeLabelDocumentTests
 
         SonMurekkepMm(urun).Should().BeInRange(26.5, 28.5, "kod satırı çizgileri ve numarayı 6 mm aşağı iter");
         MurekkepVar(urun, fromMm: 5.5, toMm: 11.5).Should().BeTrue("ad satırının altında büyük kod satırı");
+        // Kısa kod Build'in seçtiği en büyük puntoyla çizilmeli. Bu ızgarada
+        // kalın Arial "ATEŞ" 5 mm puntoda ≈ 4,5 mm, 4 mm'de ≈ 3,6 mm, ad
+        // puntosu olan 3 mm'de ≈ 2,6 mm mürekkep bırakıyor.
+        MurekkepYuksekligiMm(urun, fromMm: 5.5, toMm: 11.5).Should()
+            .BeGreaterThanOrEqualTo(3.8, "kod etiketin büyük çapası: ad puntosuyla değil, sığan en büyük puntoyla çizilir");
         AyniPikseller(urun, adli).Should().BeTrue("ürün etiketinde beden satırı yok");
         SonMurekkepMm(beden).Should().BeLessThanOrEqualTo(26);
     }
@@ -241,6 +246,26 @@ public class BarcodeLabelDocumentTests
                 if (Murekkep(bmp, x, y))
                     return true;
         return false;
+    }
+
+    /// <summary>
+    /// <paramref name="fromMm"/>–<paramref name="toMm"/> satır bandında mürekkebin
+    /// ilk satırından son satırına yükseklik (mm); mürekkep yoksa 0.
+    /// </summary>
+    private static double MurekkepYuksekligiMm(Bitmap bmp, double fromMm, double toMm)
+    {
+        var from = Math.Max(0, (int)Math.Floor(fromMm / MmPerPixel));
+        var to = Math.Min(bmp.Height, (int)Math.Ceiling(toMm / MmPerPixel));
+        int? first = null, last = null;
+        for (var y = from; y < to; y++)
+            for (var x = 0; x < bmp.Width; x++)
+                if (Murekkep(bmp, x, y))
+                {
+                    first ??= y;
+                    last = y;
+                    break;
+                }
+        return first is null ? 0 : (last!.Value - first.Value + 1) * MmPerPixel;
     }
 
     private static bool AyniPikseller(Bitmap a, Bitmap b)

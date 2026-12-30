@@ -152,6 +152,8 @@ public sealed class OffBroadcastSaleViewModelTests : IDisposable
 
         vm.SearchText = urunBarkodu[1..];
         vm.Results.Should().BeEmpty("numara parça eşleşmez");
+        vm.SearchText = urunBarkodu[..^1];
+        vm.Results.Should().BeEmpty("baş parçası da eşleşmez");
     }
 
     [Fact]
