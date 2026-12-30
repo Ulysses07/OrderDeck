@@ -167,6 +167,9 @@ public class ProductEntryRulesTests
             Gecerli() with { Cost = 10m }, Gecerli() with { Sizes = [Beden("M"), Beden("S", 3)] }, Gecerli() with { Sizes = [Beden("S", 4), Beden("M")] },
             Gecerli() with { Sizes = [Beden("s", 3), Beden("M")] }, Gecerli() with { BroadcastCode = "nar" }, Gecerli() with { Photos = [] },
             Gecerli() with { HasSizes = false, Sizes = null, Quantity = 3 },
+            Gecerli() with { Name = "Örnek Elbise Lila" }, Gecerli() with { DefaultPrice = 451m }, Gecerli() with { CategoryId = Guid.NewGuid() },
+            Gecerli() with { ShelfLocation = "A-3" }, Gecerli() with { Photos = [new(Anahtar("b"), 800, 800)] },
+            Gecerli() with { Photos = [new(Anahtar("a"), 801, 800)] }, Gecerli() with { Photos = [new(Anahtar("a"), 800, null)] },
         })
             ProductEntryRules.Digest(degisik).Should().NotEqual(temel);
     }
