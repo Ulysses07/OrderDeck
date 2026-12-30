@@ -4,6 +4,9 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Update;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using OrderDeck.LicenseServer.Controllers.Panel;
@@ -445,6 +448,78 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         finally { factory.BroadcastMedia.UnreachableKeys.TryRemove(key, out _); }
     }
 
+    private static DbUpdateException Ihlal(string index, int number = 2627) =>
+        new("kayıt düştü", SqlExceptionFactory.Create(number, $"Cannot insert duplicate key row in object with unique index '{index}'."));
+    private static Exception Kilitlenme(string bicim)
+    {
+        var sql = SqlExceptionFactory.Create(1205, "Transaction was deadlocked and has been chosen as the deadlock victim.");
+        return bicim switch
+        {
+            "ioe-db" => new InvalidOperationException("geçici", new DbUpdateException("kayıt düştü", sql)),
+            "db" => new DbUpdateException("kayıt düştü", sql),
+            "ioe" => new InvalidOperationException("geçici", sql),
+            _ => sql,
+        };
+    }
+
+    public static TheoryData<string, Func<LicenseDbContext, Exception>, string> Denenenler => new()
+    {
+        { "sk", _ => Ihlal("IX_Products_LicenseId_Code"), "code-race" },
+        { "sayaç pk", _ => Ihlal("PK_BarcodeCounters"), "barcode-counter-busy" },
+#pragma warning disable EF1001 // DbUpdateConcurrencyException satırları yalnız IUpdateEntry olarak alır (iç API); yalnız testte
+        { "sayaç damgası", db => new DbUpdateConcurrencyException("sayaç", db.ChangeTracker.Entries<BarcodeCounter>().Select(e => (IUpdateEntry)e.GetInfrastructure()).ToList()), "barcode-counter-busy" },
+#pragma warning restore EF1001
+        { "barkod", _ => Ihlal("IX_ProductVariants_LicenseId_Barcode", 2601), "barcode-counter-busy" },
+        { "kilitlenme ioe-db", _ => Kilitlenme("ioe-db"), "product-create-busy" },
+        { "kilitlenme db", _ => Kilitlenme("db"), "product-create-busy" },
+        { "kilitlenme ioe", _ => Kilitlenme("ioe"), "product-create-busy" },
+        { "kilitlenme çıplak", _ => Kilitlenme("sql"), "product-create-busy" },
+    };
+
+    [Theory, MemberData(nameof(Denenenler))]
+    public async Task IcYenidenDeneme_BirKezCakisinca201_UcDenemedeRet(string durum, Func<LicenseDbContext, Exception> hata, string title)
+    {
+        await using var faulty = new FaultFactory();
+        var shop = await OpenShopAsync(faulty);
+        var once = Guid.NewGuid();
+        faulty.Fault.Arm(hata, times: 1);
+        (await shop.Owner.PostAsJsonAsync(Complete, Bedenli(once, ("S", 1), ("M", null)))).StatusCode.Should().Be(HttpStatusCode.Created, durum);
+        faulty.Fault.Attempts.Should().Be(2);
+        (await CountsAsync(faulty, once)).Should().Be((1, 2, 1, 0, 0, 1));
+        var always = Guid.NewGuid();
+        faulty.Fault.Arm(hata, times: int.MaxValue);
+        var resp = await shop.Owner.PostAsJsonAsync(Complete, Bedenli(always, ("S", null)));
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await resp.Content.ReadFromJsonAsync<JsonElement>(Web)).GetProperty("title").GetString().Should().Be(title);
+        faulty.Fault.Attempts.Should().Be(3);
+        await NothingWrittenAsync(faulty, always);
+    }
+
+    [Fact]
+    public async Task Siniflandirma_DenenmeyenIhlallerTekDenemede()
+    {
+        await using var faulty = new FaultFactory();
+        var shop = await OpenShopAsync(faulty);
+        var rival = await SeedProductAsync(faulty, shop.LicenseId, "Örnek Elbise Lila");
+        var rivalCode = await ReadCodeAsync(faulty, rival);                                  // SeedProductAsync'in verdiği SK
+        faulty.Fault.Arm(_ => Ihlal("IX_ProductBroadcastCodes_LicenseId_CodeNormalized", 2601), 1, before: () => SeedCodeAsync(faulty, shop.LicenseId, rival, "NAR"));
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(Guid.NewGuid(), ("S", null)), "broadcastCode", "NAR")),
+            new(HttpStatusCode.Conflict, "broadcast-code-taken", "broadcastCode", $"“NAR” kodu daha önce “{rivalCode} Örnek Elbise Lila” ürününe verilmiş. Başka bir kod yaz."));
+        faulty.Fault.Attempts.Should().Be(1);
+        faulty.Fault.Arm(_ => Ihlal("IX_ProductVariants_ProductId_Axis1ValueNorm_Axis2ValueNorm", 2601), 1);
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, Bedenli(Guid.NewGuid(), ("M", null), ("Ｍ", null))),
+            new(HttpStatusCode.BadRequest, "duplicate-size", "sizes[1].value", "“M” ile “Ｍ” aynı beden sayılıyor. Birini çıkar."));
+        faulty.Fault.Attempts.Should().Be(1);
+        var photoProduct = Guid.NewGuid();
+        var key = $"{BroadcastMediaKeys.ProductPhotoPrefix(shop.LicenseId, photoProduct)}{Guid.NewGuid():N}.img";
+        faulty.BroadcastMedia.Seed(key, 1024, "image/png");
+        faulty.Fault.Arm(_ => Ihlal("IX_ProductPhotos_ObjectKey", 2601), 1, before: () => SeedPhotoAsync(faulty, shop.LicenseId, rival, key));
+        await ExpectAsync(await shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(photoProduct, ("S", null)), "photos", new JsonArray(Foto(key, null, null)))),
+            new(HttpStatusCode.BadRequest, "invalid-photo-key", "photos[0]", "1. fotoğraf bu ürüne ait değil. Çıkarıp yeniden ekle."));
+        faulty.Fault.Arm(_ => new DbUpdateException("kayıt düştü", SqlExceptionFactory.Create(547, "Kayıt hatası")), 1);   // emsal PanelProductsControllerTests.SayacKaydindakiIlgisizHata_CakismaOlarakYutulmaz
+        await FluentActions.Awaiting(() => shop.Owner.PostAsJsonAsync(Complete, Bedenli(Guid.NewGuid(), ("S", null)))).Should().ThrowAsync<DbUpdateException>();
+    }
+
     // ---- ortak yardımcılar (ilişkisel testler de kullanır) ----
 
     /// <summary>
@@ -493,6 +568,40 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         db.Products.Add(product);
         await db.SaveChangesAsync();
         return product.Id;
+    }
+
+    /// <summary>Kartın SK'sı (ayrı kapsamda, izlemesiz).</summary>
+    private static async Task<string> ReadCodeAsync(ApiFactory f, Guid productId)
+    {
+        using var scope = f.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().Products.AsNoTracking()
+            .Where(p => p.Id == productId).Select(p => p.Code).SingleAsync();
+    }
+
+    /// <summary>Karta doğrudan, <c>SellerAxisValue</c> boş yayın kodu satırı (ayrı kapsamda); normalize sütunu kayıtta dolar.</summary>
+    private static async Task SeedCodeAsync(ApiFactory f, Guid licenseId, Guid productId, string code)
+    {
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.ProductBroadcastCodes.Add(new ProductBroadcastCode
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, ProductId = productId, SellerAxisValue = null, Code = code,
+            CreatedAt = DateTimeOffset.UtcNow,
+        });
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>Karta doğrudan, verilen anahtarla fotoğraf satırı (ayrı kapsamda).</summary>
+    private static async Task SeedPhotoAsync(ApiFactory f, Guid licenseId, Guid productId, string key)
+    {
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.ProductPhotos.Add(new ProductPhoto
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, ProductId = productId, ObjectKey = key, ContentType = "image/png",
+            SizeBytes = 1024, SortOrder = 0, CreatedAt = DateTimeOffset.UtcNow,
+        });
+        await db.SaveChangesAsync();
     }
 
     /// <summary>
@@ -588,4 +697,52 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         ["defaultPrice"] = 450.5m,
         ["hasSizes"] = hasSizes,
     };
+
+    /// <summary>Kayıt ucunun InMemory fabrikası; bağlamın kayıtları <see cref="Fault"/>'tan geçer.</summary>
+    private sealed class FaultFactory : OperatorPanelApiFactory
+    {
+        public CreateFault Fault { get; } = new();
+
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Fault);
+    }
+
+    /// <summary>
+    /// Kayıt denemesi kancası: yalnız <c>Added</c> bir <c>product-create</c> günlük satırı taşıyan kayıtta çalışır ve
+    /// her birini <see cref="Attempts"/>'ta sayar. <see cref="Arm"/> sayacı sıfırlar; sonraki ilk
+    /// <c>times</c> deneme kaydedilmeden <c>error</c>'ın istisnasıyla düşer, <c>before</c> bir kez, ilk hatadan hemen
+    /// önce çalışır (emsal <c>PanelProductsControllerTests.CounterFault</c>).
+    /// </summary>
+    private sealed class CreateFault : SaveChangesInterceptor
+    {
+        private Func<LicenseDbContext, Exception>? _error;
+        private Func<Task>? _before;
+        private int _remaining;
+        private int _attempts;
+
+        /// <summary>Son <see cref="Arm"/>'dan beri sayılan kayıt denemeleri.</summary>
+        public int Attempts => Volatile.Read(ref _attempts);
+
+        public void Arm(Func<LicenseDbContext, Exception> error, int times, Func<Task>? before = null)
+        {
+            _error = error;
+            _remaining = times;
+            _before = before;
+            Volatile.Write(ref _attempts, 0);
+        }
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken ct = default)
+        {
+            if (eventData.Context is not LicenseDbContext db
+                || !db.ChangeTracker.Entries<SalesCommandLog>().Any(e => e.State == EntityState.Added && e.Entity.Kind == ProductEntryRules.LogKind))
+                return result;
+
+            Interlocked.Increment(ref _attempts);
+            if (_error is not { } error || _remaining <= 0) return result;
+
+            _remaining--;
+            if (Interlocked.Exchange(ref _before, null) is { } before) await before();
+            throw error(db);
+        }
+    }
 }

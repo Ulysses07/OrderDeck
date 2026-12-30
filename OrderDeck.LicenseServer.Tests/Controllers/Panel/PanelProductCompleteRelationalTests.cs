@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Security.Claims;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -13,6 +14,7 @@ using OrderDeck.LicenseServer.Controllers.Licenses;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.BroadcastPosts;
 using OrderDeck.LicenseServer.Services.Catalog;
 using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
@@ -136,6 +138,102 @@ public sealed class PanelProductCompleteRelationalTests(SqlServerContainerFixtur
         (await CountsAsync(_factory, productId)).Should().Be(before);
     }
 
+    [Fact]
+    public async Task IkiEsZamanliKayit_IkiKartFarkliSkOrtakBarkodYok()
+    {
+        _factory.Gate.Barrier(CommandGate.FirstWrite, parties: 2);
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        var results = await Task.WhenAll(_shop.Owner.PostAsJsonAsync(Complete, Bedenli(a, ("S", 1), ("M", 2))),
+            _shop.Owner.PostAsJsonAsync(Complete, Bedenli(b, ("S", 1), ("L", 1), ("XL", null)))).WaitAsync(Limit);
+        results.Select(r => r.StatusCode).Should().Equal(HttpStatusCode.Created, HttpStatusCode.Created);
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.Products.AsNoTracking().Where(p => p.LicenseId == _shop.LicenseId).Select(p => p.Code).ToListAsync())
+            .Should().BeEquivalentTo(new[] { "SK00001", "SK00002" });
+        (await db.ProductVariants.AsNoTracking().Where(v => v.LicenseId == _shop.LicenseId).Select(v => v.Barcode).ToListAsync())
+            .Should().OnlyHaveUniqueItems().And.HaveCount(5);
+        (await db.BarcodeCounters.AsNoTracking().SingleAsync(c => c.LicenseId == _shop.LicenseId)).Next.Should().Be(6);
+    }
+
+    [Fact]
+    public async Task KayitVeTopluBeden_AyniAnda_YinelenenBarkodYok()
+    {
+        var other = await OldSellerCardAsync(_shop.Owner, "Örnek Şal", "Siyah");
+        _factory.Gate.Barrier(CommandGate.VariantWrite, parties: 2);
+        var create = _shop.Owner.PostAsJsonAsync(Complete, Bedenli(Guid.NewGuid(), ("S", null), ("M", null), ("L", null), ("XL", null)));
+        var bulk = _shop.Owner.PostAsJsonAsync($"/api/panel/products/{other.Id}/variants/bulk",
+            new { items = new[] { new { axis1Value = "Mavi", isActive = true }, new { axis1Value = "Yeşil", isActive = true } } });
+        var (created, added) = ((await create.WaitAsync(Limit)), (await bulk.WaitAsync(Limit)));
+        created.StatusCode.Should().Be(HttpStatusCode.Created);
+        added.StatusCode.Should().BeOneOf(HttpStatusCode.OK, HttpStatusCode.Conflict);
+        if (added.StatusCode == HttpStatusCode.Conflict)
+            (await added.Content.ReadFromJsonAsync<JsonElement>(Web)).GetProperty("title").GetString().Should().Be("barcode-counter-busy");
+        using var scope = _factory.Services.CreateScope();
+        (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().ProductVariants.AsNoTracking()
+            .Where(v => v.LicenseId == _shop.LicenseId).Select(v => v.Barcode).ToListAsync()).Should().OnlyHaveUniqueItems();
+    }
+
+    [Fact]
+    public async Task KodYarisi_KayitKaybeder_HicbirSatirKalmaz()
+    {
+        var rival = await OldSellerCardAsync(_shop.Owner, "Örnek Etek", "Siyah");      // varyantı sayacı açtı
+        var counter = await ReadCounterAsync();                                            // (Next, RowVersion)
+        var productId = Guid.NewGuid();
+        var key = $"{BroadcastMediaKeys.ProductPhotoPrefix(_shop.LicenseId, productId)}{Guid.NewGuid():N}.img";
+        _factory.BroadcastMedia.Seed(key, 1024, "image/jpeg");                            // fotoğraf satırının da geri alındığı görülsün
+        var (reached, release) = _factory.Gate.PauseBefore(CommandGate.FirstWrite);
+        var create = _shop.Owner.PostAsJsonAsync(Complete,
+            With(With(Bedenli(productId, ("S", 1)), "broadcastCode", "NAR"), "photos", new JsonArray(Foto(key, 800, 600))));
+        await reached.WaitAsync(Limit);
+        (await _shop.Owner.PutAsJsonAsync($"/api/panel/products/{rival.Id}/broadcast-codes", new { sellerAxisValue = "Siyah", code = "NAR" }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        release();
+        await ExpectAsync(await create.WaitAsync(Limit), new(HttpStatusCode.Conflict, "broadcast-code-taken", "broadcastCode",
+            $"“NAR” kodu daha önce “{rival.Code} Örnek Etek” (Siyah için) ürününe verilmiş. Başka bir kod yaz."));
+        await NothingWrittenAsync(_factory, productId);
+        var after = await ReadCounterAsync();
+        after.Next.Should().Be(counter.Next);
+        after.RowVersion.Should().Equal(counter.RowVersion);
+    }
+
+    [Fact]
+    public async Task KodYarisi_PutKaybeder_EskiMetinle409()
+    {
+        var rival = await OldSellerCardAsync(_shop.Owner, "Örnek Etek", "Siyah");
+        var (reached, release) = _factory.Gate.PauseBefore(CommandGate.CodeOnlyWrite);
+        var put = _shop.Owner.PutAsJsonAsync($"/api/panel/products/{rival.Id}/broadcast-codes", new { sellerAxisValue = "Siyah", code = "NAR" });
+        await reached.WaitAsync(Limit);                                                    // eski uç ön denetimi geçti, INSERT'ten önce duruyor
+        var resp = await _shop.Owner.PostAsJsonAsync(Complete, With(Bedenli(Guid.NewGuid(), ("S", 1)), "broadcastCode", "NAR"));
+        resp.StatusCode.Should().Be(HttpStatusCode.Created);
+        var created = await resp.Content.ReadFromJsonAsync<JsonElement>(Web);
+        release();
+        await ExpectAsync(await put.WaitAsync(Limit), new(HttpStatusCode.Conflict, "broadcast-code-taken", null,
+            $"'NAR' kodu '{created.GetProperty("code").GetString()} {created.GetProperty("name").GetString()}' ürününe ayrılmış. Kod tek başına devredilemez; boşaltmak için o ürünü arşivle (kodları silinir) ya da hiç stok hareketi yoksa sil."));
+        using var scope = _factory.Services.CreateScope();
+        (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().ProductBroadcastCodes.AsNoTracking()
+            .CountAsync(c => c.LicenseId == _shop.LicenseId && c.CodeNormalized == "NAR")).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Kilitlenme_IlkDenemedeKurban_IkinciBasarir()
+    {
+        _factory.Gate.DeadlockOnce(CommandGate.FirstWrite);
+        var productId = Guid.NewGuid();
+        var resp = await _shop.Owner.PostAsJsonAsync(Complete, Bedenli(productId, ("S", 2)));
+        resp.StatusCode.Should().Be(HttpStatusCode.Created, await resp.Content.ReadAsStringAsync());
+        _factory.Gate.Injected.Should().Be(1);
+        (await CountsAsync(_factory, productId)).Should().Be((1, 1, 1, 0, 0, 1));
+    }
+
+    /// <summary>Lisansın barkod sayacı: sıradaki numara ve damga (ayrı kapsamda, izlemesiz).</summary>
+    private async Task<(long Next, byte[] RowVersion)> ReadCounterAsync()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var counter = await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().BarcodeCounters.AsNoTracking()
+            .SingleAsync(c => c.LicenseId == _shop.LicenseId);
+        return (counter.Next, counter.RowVersion);
+    }
+
     /// <summary>Kayıt ucunun gerçek SQL fabrikası; bağlamın komutları <see cref="Gate"/>'ten geçer.</summary>
     private sealed class CompleteFactory(string connection) : RelationalApiFactory(connection)
     {
@@ -164,6 +262,13 @@ public sealed class PanelProductCompleteRelationalTests(SqlServerContainerFixtur
 
         /// <summary>Beden yazımı: <c>SaveChanges</c> komutu, izleyicide <c>Added</c> bir <see cref="ProductVariant"/> var.</summary>
         public static bool VariantWrite(DbCommand command, CommandEventData data) => Adds<ProductVariant>(data);
+
+        /// <summary>
+        /// Kodun tek başına yazımı (eski <c>PUT broadcast-codes</c>): <c>SaveChanges</c> komutu, izleyicide <c>Added</c>
+        /// bir <see cref="ProductBroadcastCode"/> var, <c>Added</c> <see cref="Product"/> yok.
+        /// </summary>
+        public static bool CodeOnlyWrite(DbCommand command, CommandEventData data) =>
+            Adds<ProductBroadcastCode>(data) && !Adds<Product>(data);
 
         /// <summary>Tablodan okuyan komut: metninde <c>FROM [table]</c> geçer.</summary>
         public static Func<DbCommand, CommandEventData, bool> Reads(string table) =>

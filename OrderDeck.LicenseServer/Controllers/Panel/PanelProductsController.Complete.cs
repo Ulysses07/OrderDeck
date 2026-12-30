@@ -7,6 +7,7 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.BroadcastPosts;
 using OrderDeck.LicenseServer.Services.Catalog;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.Shared.Text;
@@ -20,6 +21,9 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// </summary>
 public sealed partial class PanelProductsController
 {
+    /// <summary>Kayıt ucunun iç deneme sayısı (§6.1.7): yarışta baştan denenir, tükenince ret.</summary>
+    private const int MaxAttempts = 3;
+
     /// <summary>
     /// Yeni kart tek istekte, tek işlemde (§6.1.1): kart, bedenler, ilk adetler ("Giriş" hareketleri), yayın kodu,
     /// fotoğraf satırları, barkod numaraları ve istek günlüğü satırı tek <c>SaveChanges</c>'te yazılır. 201, gövde
@@ -138,25 +142,83 @@ public sealed partial class PanelProductsController
             _storage, req.Photos?.Select(p => p!).ToList() ?? [], DateTimeOffset.UtcNow, _log, ct);
         if (photoRejection is not null) return Reject(photoRejection);
 
-        bool written;
-        try
+        // Deneme döngüsü (§6.1.7): beklemesiz; her deneme yeni işlem, yeni now, temiz izleyici. Hiçbir şey taahhüt
+        // edilmediği için güvenli. Yarışlar (SK, sayaç, barkod, kilitlenme) baştan denenir; kod, beden ve fotoğraf
+        // indeksleri denenmez, sahibin diliyle reddedilir; başka her hata yeniden fırlar (500).
+        for (var attempt = 1; ; attempt++)
         {
-            written = await TryWriteAsync(req, licenseId, productId, digest, photos, ct);
+            try
+            {
+                if (!await TryWriteAsync(req, licenseId, productId, digest, photos, ct)) return Reject(ProductEntryRules.CreateInProgress);
+                return Created($"/api/panel/products/{productId}", await ToDtoAsync((await LoadAsync(productId, licenseId, ct))!, ct));
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                // İşlem await using ile zaten geri alındı; izleyicide yarım kart kalmasın. Önce günlük: aynı kimliğin
+                // kazananı varsa §6.1.5; yoksa kart ya da günlük birincil anahtarı ihlali kimliğin başkasında olduğunu söyler.
+                _db.ChangeTracker.Clear();
+                if (await ReplayAsync(licenseId, productId, digest, ct) is { } winner) return winner;
+                ProductEntryRejection? busy = null;
+                if (ex is DbUpdateException u)
+                {
+                    if (CatalogWriteConflict.ProductKey(u) || CatalogWriteConflict.CommandLogKey(u)) return Reject(ProductEntryRules.IdConflict);
+                    if (CatalogWriteConflict.BroadcastCode(u))
+                    {
+                        if (await CodeTakenAsync(ProductEntryRules.Clean(req.BroadcastCode)!, licenseId, ct) is { } taken) return Reject(taken.Rejection);
+                        busy = ProductEntryRules.CreateBusy;                          // sahip okunamadı: baştan dene
+                    }
+                    else if (CatalogWriteConflict.VariantAxisKey(u)) return Reject(DuplicateSizeFromDatabase(req));
+                    else if (CatalogWriteConflict.PhotoKey(u)) return Reject(await PhotoKeyFromDatabaseAsync(req, ct));
+                    else if (CatalogWriteConflict.ProductCode(u)) busy = ProductEntryRules.CodeRace;
+                    else if (CatalogWriteConflict.Counter(u) || CatalogWriteConflict.Barcode(u)) busy = ProductEntryRules.CounterBusy;
+                }
+                if (busy is null && PersonBalance.IsDeadlock(ex)) busy = ProductEntryRules.CreateBusy;
+                if (busy is null) throw;
+                if (attempt == MaxAttempts) return Reject(busy);
+            }
         }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
-        {
-            // İşlem await using ile zaten geri alındı; izleyicide yarım kart kalmasın. Önce günlük (§6.1.7): aynı kimliğin
-            // kazananı varsa §6.1.5; yoksa kart ya da günlük birincil anahtarı ihlali kimliğin başkasında olduğunu söyler.
-            _db.ChangeTracker.Clear();
-            if (await ReplayAsync(licenseId, productId, digest, ct) is { } winner) return winner;
-            if (ex is DbUpdateException u && (CatalogWriteConflict.ProductKey(u) || CatalogWriteConflict.CommandLogKey(u)))
-                return Reject(ProductEntryRules.IdConflict);
-            throw;
-        }
-        if (!written) return Reject(ProductEntryRules.CreateInProgress);
+    }
 
-        var saved = await LoadAsync(productId, licenseId, ct);
-        return Created($"/api/panel/products/{productId}", await ToDtoAsync(saved!, ct));
+    /// <summary>
+    /// Benzersiz beden indeksinin ihlali (bellekteki denetimden kaçan, yalnız veritabanı harmanlamasında eşit iki
+    /// yazım): kırpılmış değerlerin normalize hâlleri büyük-küçük harf, genişlik ve kana türü gözetmeden karşılaştırılır;
+    /// ilk eşit çift (önce küçük i) <see cref="ProductEntryRules.DuplicateSize"/>. Çift bulunamazsa alan liste düzeyinde
+    /// (<see cref="ProductEntryRules.DuplicateSizeUnlocated"/>): hangi çiftin çakıştığını SQL hatası söylemiyor.
+    /// </summary>
+    private static ProductEntryRejection DuplicateSizeFromDatabase(CompleteProductRequest req)
+    {
+        var values = req.Sizes?.Select(s => ProductEntryRules.Clean(s?.Value)).ToList() ?? [];
+        var compare = CultureInfo.InvariantCulture.CompareInfo;
+        const CompareOptions options = CompareOptions.IgnoreCase | CompareOptions.IgnoreWidth | CompareOptions.IgnoreKanaType;
+        for (var i = 0; i < values.Count; i++)
+        for (var j = i + 1; j < values.Count; j++)
+            if (values[i] is { } a && values[j] is { } b
+                && compare.Compare(VariantValues.Normalize(a), VariantValues.Normalize(b), options) == 0)
+                return ProductEntryRules.DuplicateSize(a, b, j);
+
+        return ProductEntryRules.DuplicateSizeUnlocated;
+    }
+
+    /// <summary>
+    /// Fotoğraf anahtarı indeksinin ihlali (eşzamanlı bir yazım aynı anahtarı aldı): istekteki anahtarlardan
+    /// <c>ProductPhotos</c>'ta şimdi bulunan ilkinin sırası <see cref="ProductEntryRules.PhotoKeyInvalid"/>; hiçbiri
+    /// bulunamazsa alan liste düzeyinde (<see cref="ProductEntryRules.PhotoKeyUnlocated"/>).
+    /// </summary>
+    private async Task<ProductEntryRejection> PhotoKeyFromDatabaseAsync(CompleteProductRequest req, CancellationToken ct)
+    {
+        var keys = req.Photos?.Select(p => p?.ObjectKey).ToList() ?? [];
+        var wanted = keys.OfType<string>().ToList();
+        var taken = (await _db.ProductPhotos.AsNoTracking()
+                .Where(p => wanted.Contains(p.ObjectKey))
+                .Select(p => p.ObjectKey)
+                .ToListAsync(ct))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);                                   // veritabanının eşit saydığı her satır
+
+        for (var i = 0; i < keys.Count; i++)
+            if (keys[i] is { } key && taken.Contains(key))
+                return ProductEntryRules.PhotoKeyInvalid(i);
+
+        return ProductEntryRules.PhotoKeyUnlocated;
     }
 
     /// <summary>
