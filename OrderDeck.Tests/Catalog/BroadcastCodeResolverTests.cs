@@ -480,6 +480,24 @@ public class BroadcastCodeResolverTests
     }
 
     [Fact]
+    public void Elle_yazilan_emekli_kodda_urun_etiketi_satici_degerinin_guncel_kodunu_tasir()
+    {
+        // Satıcı eksenli üründe güncel kod hedefin kendi renginden seçilir. Sıra bilerek kurgulu:
+        // ürünün ilk kodu Mavi'nin DENİZ'i, Kırmızı'nın güncel kodu KOR, emekli ATEŞ en sonda.
+        // Satıcı değeri geçirilmezse geri dönüş ATEŞ'i, değer yok sayılırsa DENİZ'i basardı.
+        var sut = Build(OrnekElbise(), [V("v1", "Kırmızı", "M"), V("v2", "Mavi", "M")],
+            [Kod("p1", "Mavi", "DENİZ", sortOrder: 0), Kod("p1", "Kırmızı", "KOR", sortOrder: 1),
+             Kod("p1", "Kırmızı", "ATEŞ", sortOrder: 2)],
+            [Pb("p1", "Kırmızı", 7118)]);
+
+        var elle = sut.Resolve("ateş")!;
+        elle.Code.Should().Be("ATEŞ", "kart yazılan kodu gösterir");
+        elle.SellerAxisValue.Should().Be("Kırmızı");
+        elle.ProductBarcode.Should().Be(Numara(7118));
+        elle.CurrentCode.Should().Be("KOR", "hedefin (ürün + Kırmızı) güncel kodu; öbür rengin kodu değil");
+    }
+
+    [Fact]
     public void Urun_barkodu_bastaki_sifirlari_dusmus_numarayla_eslesmez()
     {
         var sut = Build(BedenliElbise(), [], [Kod("p1", null, "ATEŞ")], [Pb("p1", null, 57)]);
