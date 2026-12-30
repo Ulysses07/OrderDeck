@@ -237,12 +237,23 @@ public sealed class PanelSaleProductsTests(SqlServerContainerFixture sql)
         var archived = NewProduct(license, "SK00204", "Örnek Hırka", 400m, shape: p => p.IsArchived = true);
         ProductTargetBarcode Row(Product p, string name, string? value, int n) => new() { LicenseId = license, ProductId = p.Id,
             SellerAxisName = name, SellerAxisValue = value, Barcode = BarcodeAllocator.Format(n), CreatedAt = T0 };
+        // Sayaç lisans başına 1'den başlar: aynı numara aynı hesabın öbür lisansında da canlı. Arama yalnız kendi
+        // lisansının satırını okur (iki satır görse 500, öbürünü seçse doğru ürün kaybolur). Öbür lisans sonra verilir;
+        // sahibin varsayılanı (ilk lisans) yukarıdaki kalır.
+        var sibling = await AddLicenseAsync(factory, account, T0);
+        var siblingCustomer = await AddProjectionAsync(factory, sibling);
+        var siblingBlouse = NewProduct(sibling, "SK00201", "Örnek Bluz", 250m);
+        var siblingAuto = NewVariant(siblingBlouse, null);
         await WithDbAsync(factory, db =>
         {
             db.Products.AddRange(skirt, shawl, archived);
             db.ProductVariants.AddRange(redS, redM, blueS, shawlAuto);
             db.ProductTargetBarcodes.AddRange(Row(skirt, "Renk", "Kırmızı", 41), Row(skirt, "Model", "Kırmızı", 42), Row(skirt, "Renk", "Yeşil", 43),
                 Row(skirt, "", null, 45), Row(shawl, "", null, 44), Row(archived, "", null, 46));
+            db.Products.Add(siblingBlouse);
+            db.ProductVariants.Add(siblingAuto);
+            db.ProductTargetBarcodes.Add(new ProductTargetBarcode { LicenseId = sibling, ProductId = siblingBlouse.Id,
+                SellerAxisName = "", SellerAxisValue = null, Barcode = BarcodeAllocator.Format(41), CreatedAt = T0 });
             return Task.CompletedTask;
         });
         async Task<Guid[]> IdsAsync(string path) => (await GetJsonAsync(owner, path)).GetProperty("items").EnumerateArray().Select(r => r.GetProperty("id").GetGuid()).ToArray();
@@ -258,6 +269,9 @@ public sealed class PanelSaleProductsTests(SqlServerContainerFixture sql)
         (hit.GetProperty("id").GetGuid(), hit.GetProperty("matchedVariantId").ValueKind).Should().Be((skirt.Id, JsonValueKind.Null));
         hit.GetProperty("variants").EnumerateArray().Select(v => v.GetProperty("id").GetGuid()).Should().Equal(redS.Id, blueS.Id);
         (await SearchAsync(owner, customer, BarcodeAllocator.Format(46))).Products.Should().BeEmpty();
+        // Öbür lisansın müşterisinde aynı numara o lisansın ürününü bulur: satır canlı, yalnız kendi lisansında.
+        (await SearchAsync(owner, siblingCustomer, BarcodeAllocator.Format(41))).Products
+            .Select(p => p.GetProperty("id").GetGuid()).Should().Equal(siblingBlouse.Id);
     }
 
     // ---- kurulum ----
