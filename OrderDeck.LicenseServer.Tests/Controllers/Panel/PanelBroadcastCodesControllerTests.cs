@@ -155,6 +155,12 @@ public class PanelBroadcastCodesControllerTests : IClassFixture<ApiFactory>
             $"'ates' ('ATEŞ' ile aynı sayılıyor) kodu '{owner.Code} {owner.Name}' ürününde 'Siyah' değerine ayrılmış.{Exit}");
         await ExpectAsync(await PutAsync(target.Id, "Siyah", "GECE"), 409, "broadcast-code-taken",
             $"'GECE' kodu '{plain.Code} {plain.Name}' ürününe ayrılmış.{Exit}");
+
+        // Uzun kodu eylemden önce [MaxLength] keser (ValidationProblemDetails); eylemdeki biçim anahtarı bu yüzden
+        // TooLong görmez. Öznitelik düşerse uzun kod UnreachableException'a, yani 500'e varırdı.
+        var tooLong = await PutAsync(target.Id, "Siyah", new string('K', CatalogLimits.BroadcastCode + 1));
+        tooLong.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await tooLong.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("errors").TryGetProperty("Code", out _).Should().BeTrue();
     }
 
     /// <summary>

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using FluentAssertions;
+using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.BroadcastPosts;
 using OrderDeck.LicenseServer.Services.Catalog;
 using Xunit;
@@ -111,6 +112,27 @@ public class ProductEntryRulesTests
     }
 
     [Fact]
+    public void Denetim_SinirdakiDegerlerKabul()
+    {
+        var onek = BroadcastMediaKeys.ProductPhotoPrefix(Lisans, Urun);
+        var tamAnahtar = onek + new string('a', CatalogLimits.PhotoObjectKey - onek.Length - ".img".Length) + ".img";
+        tamAnahtar.Should().HaveLength(CatalogLimits.PhotoObjectKey);
+        foreach (var (durum, govde) in new (string, CompleteProductRequest)[]
+        {
+            ("ad 200", Gecerli() with { Name = new string('Ö', CatalogLimits.ProductName) }),
+            ("raf 40", Gecerli() with { ShelfLocation = new string('R', CatalogLimits.ShelfLocation) }),
+            ("beden 60", Gecerli() with { Sizes = [Beden("S"), Beden(new string('X', CatalogLimits.AxisValue))] }),
+            ("200 beden", Gecerli() with { Sizes = Enumerable.Range(1, CatalogLimits.MaxBulkVariants).Select(i => (CompleteProductSize?)Beden($"B{i}")).ToList() }),
+            ("4 fotoğraf", Gecerli() with { Photos = Enumerable.Range(0, CatalogLimits.MaxProductPhotos).Select(i => (CompleteProductPhoto?)new CompleteProductPhoto(Anahtar($"f{i}"), null, null)).ToList() }),
+            ("512 anahtar", Gecerli() with { Photos = [new(tamAnahtar, null, null)] }),
+            ("kod 32", Gecerli() with { BroadcastCode = new string('K', CatalogLimits.BroadcastCode) }),
+            ("beden adedi üst", Gecerli() with { Sizes = [Beden("S", ProductEntryRules.MaxQuantity)] }),
+            ("bedensiz adet üst", Gecerli() with { HasSizes = false, Sizes = null, Quantity = ProductEntryRules.MaxQuantity }),
+        })
+            ProductEntryRules.Validate(govde, Lisans).Should().BeNull(durum);
+    }
+
+    [Fact]
     public void Fiyat_SifirKabul_UcHaneVeTavanRet()
     {
         foreach (var kabul in new[] { 0m, 450.5m, 450.50m, ProductEntryRules.MoneyCeiling - 0.01m })
@@ -132,6 +154,19 @@ public class ProductEntryRulesTests
         (nulls.CostSpecified, nulls.QuantitySpecified, nulls.BroadcastCodeSpecified).Should().Be((true, true, true));
         nulls.Sizes!.Select(s => s!.QuantitySpecified).Should().Equal(true, false);
         (ProductEntryRules.HasStockFields(bos), ProductEntryRules.HasStockFields(nulls)).Should().Be((false, true));
+    }
+
+    [Fact]
+    public void Json_StokAlanlariTekTekSayilir()
+    {
+        bool Stoklu(string json) => ProductEntryRules.HasStockFields(JsonSerializer.Deserialize<CompleteProductRequest>(json, Web)!);
+        new[]
+        {
+            Stoklu("""{"sizes":[{"value":"M","quantity":null}]}"""), Stoklu("""{"broadcastCode":null}"""), Stoklu("""{"quantity":0}"""),
+            Stoklu("""{"cost":5,"sizes":[{"value":"M"}]}"""),
+        }.Should().Equal(true, true, true, false);
+        new int?[] { 0, null, 3 }.Select(q => ProductEntryRules.MovementCount(Gecerli() with { HasSizes = false, Sizes = null, Quantity = q }))
+            .Should().Equal(0, 0, 1);
     }
 
     [Fact]
@@ -170,7 +205,11 @@ public class ProductEntryRulesTests
             Gecerli() with { Name = "Örnek Elbise Lila" }, Gecerli() with { DefaultPrice = 451m }, Gecerli() with { CategoryId = Guid.NewGuid() },
             Gecerli() with { ShelfLocation = "A-3" }, Gecerli() with { Photos = [new(Anahtar("b"), 800, 800)] },
             Gecerli() with { Photos = [new(Anahtar("a"), 801, 800)] }, Gecerli() with { Photos = [new(Anahtar("a"), 800, null)] },
+            Gecerli() with { Quantity = 3 }, Gecerli() with { HasSizes = false },
         })
             ProductEntryRules.Digest(degisik).Should().NotEqual(temel);
+        // Sonucu belirsiz kayıttan sonra bedensiz kartın adedi düzeltilip aynı kimlikle gönderilirse tekrar sayılmamalı.
+        var bedensiz = Gecerli() with { HasSizes = false, Sizes = null, Quantity = 3 };
+        ProductEntryRules.Digest(bedensiz with { Quantity = 4 }).Should().NotEqual(ProductEntryRules.Digest(bedensiz));
     }
 }

@@ -204,7 +204,9 @@ public class LicensesWpfCatalogPullControllerTests : IClassFixture<ApiFactory>
     /// <summary>
     /// Varyant sırası tel sözleşmesinin parçası: WPF geleni yeniden sıralamıyor,
     /// dizi indeksini SortOrder olarak yazıyor. Bu yüzden sıra veritabanının
-    /// collation'ına bağlı olamaz — normalize değer üstünde ORDINAL olmalı.
+    /// collation'ına bağlı olamaz. Kural bugün <c>SizeOrder</c>: renk adları onun
+    /// "diğer" sınıfına düşer ve orada normalize yazı ORDINAL karşılaştırılır
+    /// (test adı bu kuralın SizeOrder'dan önceki hâlinden kalma).
     ///
     /// Kurgu bunu zorluyor: değerler hem büyük/küçük harf hem Türkçe harf farkı
     /// taşıyor ve ekleme sırası bilerek ters. Normalize hâlleri "KIRMIZI",
@@ -267,6 +269,33 @@ public class LicensesWpfCatalogPullControllerTests : IClassFixture<ApiFactory>
         var rows = await client.GetFromJsonAsync<List<JsonElement>>($"/api/v1/licenses/{licenseId}/catalog/products");
         rows!.Single(r => r.GetProperty("code").GetString() == "BED1").GetProperty("variants").EnumerateArray()
             .Select(v => v.GetProperty("axis1Value").GetString()).Should().Equal("S", "M", "L", "XL", "4", "10");
+    }
+
+    /// <summary>
+    /// Eski Renk × Beden kartında bedenler 2. eksende: önce renk, sonra renk içinde beden sırası. Ordinal sıra
+    /// Siyah'ın içinde L'yi S'nin önüne koyardı.
+    /// </summary>
+    [Fact]
+    public async Task Variants_follow_the_size_ladder_on_the_second_axis()
+    {
+        var (client, licenseId) = await SeedAsync(0);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            var product = new Product { Id = Guid.NewGuid(), LicenseId = licenseId, Code = "BED2", Name = "Örnek Elbise",
+                DefaultPrice = 50m, Axis1Name = "Renk", Axis1Role = AxisRole.Seller, Axis2Name = "Beden", Axis2Role = AxisRole.Viewer,
+                CreatedAt = now, UpdatedAt = now };
+            db.Products.Add(product);
+            foreach (var (renk, beden) in new[] { ("Siyah", "L"), ("Kırmızı", "S"), ("Siyah", "S") })
+                db.ProductVariants.Add(new ProductVariant { Id = Guid.NewGuid(), LicenseId = licenseId, ProductId = product.Id,
+                    Axis1Value = renk, Axis2Value = beden, Barcode = $"b-{Guid.NewGuid():N}", CreatedAt = now, UpdatedAt = now });
+            await db.SaveChangesAsync();
+        }
+        var rows = await client.GetFromJsonAsync<List<JsonElement>>($"/api/v1/licenses/{licenseId}/catalog/products");
+        rows!.Single(r => r.GetProperty("code").GetString() == "BED2").GetProperty("variants").EnumerateArray()
+            .Select(v => $"{v.GetProperty("axis1Value").GetString()}/{v.GetProperty("axis2Value").GetString()}")
+            .Should().Equal("Kırmızı/S", "Siyah/S", "Siyah/L");
     }
 
     /// <summary>

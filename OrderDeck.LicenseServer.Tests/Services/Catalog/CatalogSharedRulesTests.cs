@@ -1,3 +1,4 @@
+using System.Globalization;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
@@ -25,6 +26,8 @@ public class CatalogSharedRulesTests
     public void YayinKoduBicimi_UzunlukVeBarkodBicimi()
     {
         BroadcastCodeRules.CheckFormat(new string('K', 33), out _).Should().Be(BroadcastCodeFormat.TooLong);
+        // Uzunluk harf/rakam denetiminden önce: ikisine de uyan kod "uzun" döner (yeni uçta code-too-long).
+        BroadcastCodeRules.CheckFormat(new string('-', CatalogLimits.BroadcastCode + 1), out _).Should().Be(BroadcastCodeFormat.TooLong);
         BroadcastCodeRules.CheckFormat($" {new string('K', 32)} ", out var trimmed).Should().Be(BroadcastCodeFormat.Valid);
         trimmed.Should().HaveLength(32);
         BroadcastCodeRules.CheckFormat(BarcodeAllocator.Format(12), out _).Should().Be(BroadcastCodeFormat.ReservedBarcode);
@@ -63,6 +66,14 @@ public class CatalogSharedRulesTests
     {
         new[] { ProductPhotoRules.IsAllowedType(" IMAGE/WEBP "), ProductPhotoRules.IsAllowedType("image/gif"), ProductPhotoRules.IsAllowedType(null) }
             .Should().Equal(true, false, false);
+        // tr-TR'de kültürlü küçültme "I"yı noktasız "ı" yapar ("ımage/webp"): tür kültürden bağımsız okunmalı.
+        var onceki = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = new CultureInfo("tr-TR");
+            ProductPhotoRules.IsAllowedType(" IMAGE/WEBP ").Should().BeTrue();
+        }
+        finally { CultureInfo.CurrentCulture = onceki; }
         new[] { 0L, ProductPhotoRules.MaxSizeBytes, ProductPhotoRules.MaxSizeBytes + 1 }.Select(ProductPhotoRules.IsAllowedSize).Should().Equal(false, true, false);
     }
 }
