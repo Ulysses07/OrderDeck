@@ -32,6 +32,9 @@ public sealed class FakeBroadcastMediaStorage : IBroadcastMediaStorage
     /// <summary>Listelenemeyen önekler (R2 kesintisi taklidi): bunlarla örtüşen önekte <see cref="ListAsync"/> fırlatır.</summary>
     public ConcurrentDictionary<string, byte> UnlistablePrefixes { get; } = new();
 
+    /// <summary>Yoklanamayan anahtarlar (R2 kesintisi taklidi): bu anahtarda <see cref="HeadAsync"/> fırlatır.</summary>
+    public ConcurrentDictionary<string, byte> UnreachableKeys { get; } = new();
+
     public void Seed(string key, long size, string contentType,
         DateTimeOffset? lastModified = null)
         => _inner.Seed(key, size, contentType, lastModified);
@@ -46,6 +49,7 @@ public sealed class FakeBroadcastMediaStorage : IBroadcastMediaStorage
         DeleteCalls.Clear();
         FailingKeys.Clear();
         UnlistablePrefixes.Clear();
+        UnreachableKeys.Clear();
     }
 
     public Task<string> CreateUploadUrlAsync(string objectKey, string contentType, long sizeBytes, CancellationToken ct = default)
@@ -58,7 +62,9 @@ public sealed class FakeBroadcastMediaStorage : IBroadcastMediaStorage
         => _inner.CreateDownloadUrlAsync(objectKey, ct);
 
     public Task<MediaObjectInfo?> HeadAsync(string objectKey, CancellationToken ct = default)
-        => _inner.HeadAsync(objectKey, ct);
+        => UnreachableKeys.ContainsKey(objectKey)
+            ? throw new IOException("kova yoklanamıyor")
+            : _inner.HeadAsync(objectKey, ct);
 
     public Task<IReadOnlyList<MediaObjectListing>> ListAsync(
         string prefix, CancellationToken ct = default)
