@@ -24,7 +24,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 [ApiController]
 [Route("api/panel/products")]
 [Authorize(AuthenticationSchemes = "Bearer-Customer")]
-public sealed class PanelProductsController : ControllerBase
+public sealed partial class PanelProductsController : ControllerBase
 {
     private const int DefaultPageSize = 50;
     private const int MaxPageSize = 200;
@@ -520,8 +520,9 @@ public sealed class PanelProductsController : ControllerBase
         var needsVariant = product.Axis1Name is null && product.Variants.Count == 0;
         if (needsVariant)
         {
-            var allocated = await _barcodes.AllocateAsync(product.LicenseId, 1, ct);
-            var created = BuildAutoVariant(product, now, allocated[0]);
+            // Yeni ürün ucuyla ortak yardımcı: istek başına tek ayırma.
+            var numbers = await NewProductNumbers.AllocateAsync(_barcodes, product.LicenseId, 1, ct);
+            var created = BuildAutoVariant(product, now, numbers.VariantBarcodes[0]);
             // Önce navigasyona, sonra DbSet'e: EF'in fixup'ı koleksiyonda zaten varsa
             // bir daha eklemez. Ters sırada aynı satır listeye İKİ kez giriyor ve
             // yanıt DTO'su varyantı çift gösteriyordu (DB'de tek satır vardı).
@@ -791,13 +792,17 @@ public sealed class PanelProductsController : ControllerBase
     {
         if (categoryId is null) return null;
 
-        var exists = await _db.Categories.AnyAsync(
-            c => c.Id == categoryId.Value && c.LicenseId == licenseId, ct);
-
-        return exists
+        return await CategoryExistsAsync(categoryId.Value, licenseId, ct)
             ? null
             : Problem(title: "category-not-found", detail: "Kategori bulunamadı.", statusCode: 400);
     }
+
+    /// <summary>
+    /// Kategori bu lisansta var mı. Sorgu eski uçlarla yeni ürün ucunda ortak; metni
+    /// her uç kendi kurar (eski uçlarda bugünkü "Kategori bulunamadı.").
+    /// </summary>
+    private Task<bool> CategoryExistsAsync(Guid categoryId, Guid licenseId, CancellationToken ct)
+        => _db.Categories.AnyAsync(c => c.Id == categoryId && c.LicenseId == licenseId, ct);
 
     private static ProductVariant BuildAutoVariant(
         Product product, DateTimeOffset now, string barcode) => new()

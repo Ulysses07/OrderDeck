@@ -74,7 +74,7 @@ public sealed class R2BroadcastMediaStorage : IBroadcastMediaStorage, IDisposabl
         try
         {
             var resp = await _client.GetObjectMetadataAsync(_opt.BucketName, objectKey, ct);
-            return new MediaObjectInfo(resp.ContentLength, resp.Headers.ContentType ?? "");
+            return new MediaObjectInfo(resp.ContentLength, resp.Headers.ContentType ?? "", ToUtc(resp.LastModified));
         }
         catch (AmazonS3Exception ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
         {
