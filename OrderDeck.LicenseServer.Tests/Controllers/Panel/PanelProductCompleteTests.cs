@@ -112,7 +112,8 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         var shop = await OpenShopAsync(factory);
         var productId = Guid.NewGuid();
         var body = Bedenli(productId, ("XL", 2), ("S", 3), ("M", 0), ("L", null));
-        body["cost"] = 120m; body["categoryId"] = await CreateCategoryAsync(shop.Owner, "Örnek Kategori");
+        var categoryId = await CreateCategoryAsync(shop.Owner, "Örnek Kategori");
+        body["cost"] = 120m; body["categoryId"] = categoryId;
         body["shelfLocation"] = " A-3 "; body["broadcastCode"] = "NAR";
 
         var resp = await shop.Owner.PostAsJsonAsync(Complete, body);
@@ -123,6 +124,7 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
             .Should().Be((productId, "Örnek Elbise Zümrüt", "SK00001"));
         (card.GetProperty("defaultPrice").GetDecimal(), card.GetProperty("cost").GetDecimal(), card.GetProperty("shelfLocation").GetString())
             .Should().Be((450.5m, 120m, "A-3"));
+        card.GetProperty("categoryId").GetGuid().Should().Be(categoryId);
         (card.GetProperty("axis1Name").GetString(), card.GetProperty("axis1Role").GetInt32()).Should().Be(("Beden", (int)AxisRole.Viewer));
         card.GetProperty("axis2Name").ValueKind.Should().Be(JsonValueKind.Null);
         var variants = card.GetProperty("variants").EnumerateArray().ToList();
@@ -135,6 +137,7 @@ public sealed class PanelProductCompleteTests(OperatorPanelApiFactory factory) :
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var product = await db.Products.AsNoTracking().SingleAsync(p => p.Id == productId);
         (product.LicenseId, product.UpdatedAt).Should().Be((shop.LicenseId, product.CreatedAt));
+        product.CategoryId.Should().Be(categoryId);
         (await db.ProductVariants.AsNoTracking().Where(v => v.ProductId == productId).ToListAsync())   // LicenseId'nin yabancı anahtarı yok
             .Should().OnlyContain(v => v.LicenseId == shop.LicenseId && v.CreatedAt == product.CreatedAt && v.UpdatedAt == product.CreatedAt);
         var ids = variants.ToDictionary(v => v.GetProperty("axis1Value").GetString()!, v => v.GetProperty("id").GetGuid());
