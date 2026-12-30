@@ -692,6 +692,14 @@ internal static class CatalogWriteConflict
     public static bool Variant(DbUpdateException ex) =>
         Barcode(ex) || Violates(ex, "IX_ProductVariants_ProductId_Axis1ValueNorm_Axis2ValueNorm");
 
+    /// <summary>
+    /// Ürün barkodu tablosunun iki tekil indeksinden biri ihlal edildi. İkisi de ancak eşzamanlı
+    /// bir yazıcıyla doğar (aynı numara ya da aynı hedef başka bir işlemde yazıldı); kaybedene
+    /// <see cref="CounterBusy"/>, tekrar dene doğru cevap.
+    /// </summary>
+    public static bool ProductBarcode(DbUpdateException ex) =>
+        Violates(ex, ProductTargetBarcode.BarcodeIndex) || Violates(ex, ProductTargetBarcode.TargetIndex);
+
     private static bool Violates(DbUpdateException ex, string index) =>
         ex.InnerException is Microsoft.Data.SqlClient.SqlException { Number: 2601 or 2627 } sql
         && sql.Message.Contains($"'{index}'", StringComparison.Ordinal);

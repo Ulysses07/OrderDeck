@@ -9,6 +9,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Catalog;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit.Abstractions;
 
@@ -51,20 +52,20 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
         var first = await CreateAsync("Birinci");
         output.WriteLine($"İlk otomatik barkod '{first.Variants.Single().Barcode}'");
         var second = await CreateAsync("İkinci");
-        first.Variants.Single().Barcode.Should().Be("0000000001");
-        second.Variants.Single().Barcode.Should().Be("0000000002");
+        first.Variants.Single().Barcode.Should().Be(BarcodeAllocator.Format(1));
+        second.Variants.Single().Barcode.Should().Be(BarcodeAllocator.Format(3));
 
         var third = await CreateAsync("Üçüncü", withAxis: true);
         third.Variants.Should().BeEmpty();
         var closed = await UpdateAsync(third.Id, "Üçüncü");
         closed.StatusCode.Should().Be(HttpStatusCode.OK);
         var variant = (await closed.Content.ReadFromJsonAsync<ProductRow>())!.Variants.Single();
-        variant.Barcode.Should().Be("0000000003");
+        variant.Barcode.Should().Be(BarcodeAllocator.Format(5));
 
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var before = await CounterAsync(db);
-        before.Next.Should().Be(4);
+        before.Next.Should().Be(7);
         var renamed = await UpdateAsync(third.Id, "Yeni ad");
         renamed.StatusCode.Should().Be(HttpStatusCode.OK);
         (await renamed.Content.ReadFromJsonAsync<ProductRow>())!.Variants.Single().Should().Be(variant);
@@ -72,7 +73,9 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
         after.Next.Should().Be(before.Next);
         after.RowVersion.Should().Equal(before.RowVersion);
         (await db.ProductVariants.Where(v => v.LicenseId == _licenseId).Select(v => v.Barcode)
-            .ToListAsync()).Should().BeEquivalentTo(new[] { "0000000001", "0000000002", "0000000003" });
+            .ToListAsync()).Should().BeEquivalentTo(new[] { 1, 3, 5 }.Select(n => BarcodeAllocator.Format(n)));
+        (await db.ProductTargetBarcodes.Where(t => t.LicenseId == _licenseId).Select(t => t.Barcode)
+            .ToListAsync()).Should().BeEquivalentTo(new[] { 2, 4, 6 }.Select(n => BarcodeAllocator.Format(n)));
     }
 
     [Fact]
@@ -128,13 +131,13 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
                     write.CounterState.Should().Be(existingCounter ? EntityState.Modified : EntityState.Added);
                     if (existingCounter) write.OriginalNext.Should().Be(start);
                     write.RowVersion.Should().Equal(original?.RowVersion ?? []);
-                    write.Next.Should().Be(start + 1);
+                    write.Next.Should().Be(start + 2);
                     write.Barcodes.Should().Equal($"{start:D10}");
                 }
             });
 
         await AssertRaceAsync(results, HttpStatusCode.OK, "barcode-counter-busy");
-        (await CounterAsync(db)).Next.Should().Be(start + 1);
+        (await CounterAsync(db)).Next.Should().Be(start + 2);
         var loser = results[0].StatusCode == HttpStatusCode.Conflict ? first : second;
         (await db.Products.SingleAsync(p => p.Id == loser.Id)).Axis1Name.Should().Be("Renk");
         var saved = await db.ProductVariants.SingleAsync(v => v.LicenseId == _licenseId);
@@ -144,8 +147,8 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
         var retry = await UpdateAsync(loser.Id, "Tekrar");
         retry.StatusCode.Should().Be(HttpStatusCode.OK);
         (await retry.Content.ReadFromJsonAsync<ProductRow>())!.Variants.Single().Barcode
-            .Should().Be($"{start + 1:D10}");
-        (await CounterAsync(db)).Next.Should().Be(start + 2);
+            .Should().Be($"{start + 2:D10}");
+        (await CounterAsync(db)).Next.Should().Be(start + 4);
     }
 
     [Fact]
@@ -167,9 +170,9 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
         await AssertRaceAsync(results, HttpStatusCode.Created, "barcode-counter-busy");
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
-        (await CounterAsync(db)).Next.Should().Be(2);
-        var saved = await db.ProductVariants.SingleAsync(v => v.LicenseId == _licenseId);
         var newProductWon = results[0].StatusCode == HttpStatusCode.Created;
+        (await CounterAsync(db)).Next.Should().Be(newProductWon ? 3 : 2);
+        var saved = await db.ProductVariants.SingleAsync(v => v.LicenseId == _licenseId);
         var winnerId = newProductWon
             ? (await results[0].Content.ReadFromJsonAsync<ProductRow>())!.Id
             : other.Id;

@@ -214,7 +214,7 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         var second = await CreateProductAsync(client, "İkinci");
 
         second.Code.Should().Be("SK00002");
-        second.Variants.Single().Barcode.Should().Be("0000000002");
+        second.Variants.Single().Barcode.Should().Be(BarcodeAllocator.Format(3));
     }
 
     [Fact]
@@ -275,6 +275,20 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         await Assert.ThrowsAsync<DbUpdateException>(() => PostVariantAsync(client, target.Id, "Siyah"));
     }
 
+    [Theory]
+    [InlineData(ProductTargetBarcode.BarcodeIndex)]
+    [InlineData(ProductTargetBarcode.TargetIndex)]
+    public async Task UrunBarkoduIndeksIhlali_SayacMesgul(string index)
+    {
+        await using var factory = new CounterFaultFactory();
+        var (client, _) = await SeedAsync(factory);
+        factory.Fault.Index = index;
+        factory.Fault.BeforeFailure = () => Task.CompletedTask;
+        var resp = await PostProductAsync(client, "Örnek Şal");
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await TitleAsync(resp)).Should().Be("barcode-counter-busy");
+    }
+
     private sealed class CounterFaultFactory : ApiFactory
     {
         public CounterFault Fault { get; } = new();
@@ -285,6 +299,7 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
     {
         public Func<Task>? BeforeFailure;
         public int SqlNumber = 2627;
+        public string Index = "PK_BarcodeCounters";
 
         public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
             DbContextEventData eventData, InterceptionResult<int> result, CancellationToken ct = default)
@@ -297,7 +312,7 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
             BeforeFailure = null;
             await before();
             throw new DbUpdateException("Sayaç yazılamadı",
-                SqlExceptionFactory.Create(SqlNumber, "Kayıt hatası 'PK_BarcodeCounters'"), [counter]);
+                SqlExceptionFactory.Create(SqlNumber, $"Kayıt hatası '{Index}'"), [counter]);
         }
     }
 
@@ -814,7 +829,7 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         dto.Variants.Single().Barcode.Should().Be("0000000001");
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
-        db.BarcodeCounters.Single(c => c.LicenseId == licenseId).Next.Should().Be(2);
+        db.BarcodeCounters.Single(c => c.LicenseId == licenseId).Next.Should().Be(3);
     }
 
     [Fact]
@@ -1083,7 +1098,7 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         dto.Axis1Name.Should().BeNull();
         dto.Axis1Role.Should().BeNull();
         dto.Variants.Single().Axis1Value.Should().BeNull();
-        dto.Variants.Single().Barcode.Should().Be("0000000001");
+        dto.Variants.Single().Barcode.Should().Be(BarcodeAllocator.Format(2));
         AssertVariantAxesAreUnique(product.Id);
     }
 

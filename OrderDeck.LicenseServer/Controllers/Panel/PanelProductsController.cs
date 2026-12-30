@@ -518,21 +518,38 @@ public sealed partial class PanelProductsController : ControllerBase
         // Yeni eksensiz kartta veya eksen kapatılınca bir kez ayır. Var olan
         // varyantın barkodu ve sayaç sıradan bir düzenlemede değişmez.
         var needsVariant = product.Axis1Name is null && product.Variants.Count == 0;
-        if (needsVariant)
+        // Satıcı ekseni olmayan ürünün '' hedefi (tasarım §5.3): satırı yoksa bu
+        // kayıtta numara alır, yayın kodunu beklemez (yeni kart, satıcı eksenini
+        // kapatan güncelleme). Satırı olan kartta sıradan güncelleme ayırmaz; eksen
+        // değişmeden eksik satır ancak özellikten önce açılmış kartta olur.
+        var needsTarget = product.SellerAxis == 0
+            && !await _db.ProductTargetBarcodes.AnyAsync(
+                t => t.ProductId == product.Id && t.SellerAxisName == "", ct);
+        if (needsVariant || needsTarget)
         {
-            // Yeni ürün ucuyla ortak yardımcı: istek başına tek ayırma.
-            var numbers = await NewProductNumbers.AllocateAsync(_barcodes, product.LicenseId, 1, ct);
-            var created = BuildAutoVariant(product, now, numbers.VariantBarcodes[0]);
-            // Önce navigasyona, sonra DbSet'e: EF'in fixup'ı koleksiyonda zaten varsa
-            // bir daha eklemez. Ters sırada aynı satır listeye İKİ kez giriyor ve
-            // yanıt DTO'su varyantı çift gösteriyordu (DB'de tek satır vardı).
-            product.Variants.Add(created);
-            _db.ProductVariants.Add(created);
+            // Yeni ürün ucuyla ortak yardımcı: istek başına tek ayırma. Otomatik
+            // satırın numarası önce, ürün barkodu ayırmanın sonunda; eksensiz kartın
+            // otomatik varyant numarası ürün barkodu yapılmaz, iki ayrı numaradır.
+            var numbers = await NewProductNumbers.AllocateAsync(
+                _barcodes, product.LicenseId, needsVariant ? 1 : 0, needsTarget, ct);
+            if (needsVariant)
+            {
+                var created = BuildAutoVariant(product, now, numbers.VariantBarcodes[0]);
+                // Önce navigasyona, sonra DbSet'e: EF'in fixup'ı koleksiyonda zaten varsa
+                // bir daha eklemez. Ters sırada aynı satır listeye İKİ kez giriyor ve
+                // yanıt DTO'su varyantı çift gösteriyordu (DB'de tek satır vardı).
+                product.Variants.Add(created);
+                _db.ProductVariants.Add(created);
+            }
+
+            if (needsTarget)
+                _db.ProductTargetBarcodes.Add(
+                    ProductBarcodeRules.NewRow(product, null, numbers.ProductBarcode!, now));
         }
 
         try
         {
-            // Sayaç, varyant ve kart aynı işlemde yazılır.
+            // Sayaç, varyant, hedef satırı ve kart aynı işlemde yazılır.
             await _db.SaveChangesAsync(ct);
             return null;
         }
@@ -542,8 +559,9 @@ public sealed partial class PanelProductsController : ControllerBase
                 detail: "Ürün kodu üretilirken çakışma oldu. Lütfen tekrar kaydet.",
                 statusCode: 409);
         }
-        catch (DbUpdateException ex) when (needsVariant &&
-            (CatalogWriteConflict.Counter(ex) || CatalogWriteConflict.Barcode(ex)))
+        catch (DbUpdateException ex) when ((needsVariant || needsTarget) &&
+            (CatalogWriteConflict.Counter(ex) || CatalogWriteConflict.Barcode(ex)
+             || CatalogWriteConflict.ProductBarcode(ex)))
         {
             return CatalogWriteConflict.CounterBusy(this);
         }
@@ -609,6 +627,13 @@ public sealed partial class PanelProductsController : ControllerBase
             .Where(x => x.LicenseId == product.LicenseId && x.ProductId == product.Id)
             .ToListAsync(ct);
         _db.ProductBroadcastCodes.RemoveRange(codes);
+
+        // Ürün barkodu satırları da aynı gerekçeyle açıkça siliniyor (FK yine
+        // Cascade). Ürün silme satırları silen TEK yol; numara bir daha verilmez.
+        var targetBarcodes = await _db.ProductTargetBarcodes
+            .Where(x => x.LicenseId == product.LicenseId && x.ProductId == product.Id)
+            .ToListAsync(ct);
+        _db.ProductTargetBarcodes.RemoveRange(targetBarcodes);
 
         _db.ProductVariants.RemoveRange(product.Variants);
         _db.Products.Remove(product);

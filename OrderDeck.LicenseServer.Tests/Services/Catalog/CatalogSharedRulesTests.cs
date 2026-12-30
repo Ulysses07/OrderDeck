@@ -49,6 +49,21 @@ public class CatalogSharedRulesTests
         await FluentActions.Awaiting(() => NewProductNumbers.AllocateAsync(new BarcodeAllocator(db), licenseId, 0, default)).Should().ThrowAsync<ArgumentOutOfRangeException>();
     }
 
+    [Fact]
+    public async Task YeniUrunNumaralari_UrunBarkoduAyirmaninSonunda()
+    {
+        await using var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var licenseId = Guid.NewGuid();
+        var numbers = await NewProductNumbers.AllocateAsync(new BarcodeAllocator(db), licenseId, 4, withProductBarcode: true, default);
+        numbers.VariantBarcodes.Should().Equal(Enumerable.Range(1, 4).Select(n => BarcodeAllocator.Format(n)));
+        numbers.ProductBarcode.Should().Be(BarcodeAllocator.Format(5));
+        await db.SaveChangesAsync();
+        (await NewProductNumbers.AllocateAsync(new BarcodeAllocator(db), licenseId, 0, withProductBarcode: true, default))
+            .Should().BeEquivalentTo(new { VariantBarcodes = Array.Empty<string>(), ProductBarcode = BarcodeAllocator.Format(6) });
+        await FluentActions.Awaiting(() => NewProductNumbers.AllocateAsync(new BarcodeAllocator(db), licenseId, 0, withProductBarcode: false, default))
+            .Should().ThrowAsync<ArgumentOutOfRangeException>();
+    }
+
     [Fact] public void GirisSatiri_AlanlarSabit()
     {
         var (license, product, variant, request, actor, now) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), DateTimeOffset.UtcNow);
