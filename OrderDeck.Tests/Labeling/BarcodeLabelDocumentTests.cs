@@ -163,6 +163,13 @@ public class BarcodeLabelDocumentTests
         var sigmayan = () => Belge(UrunEtiketi(new string('W', 32)));
         sigmayan.Should().Throw<ArgumentException>().Which.Message
             .Should().Be("Yayın kodu etikete sığmıyor; daha kısa bir kod ver ya da etiket genişliğini büyüt.");
+
+        // Küçülen punto çizime de ulaşmalı: Build'in seçtiği puntoyla çizilen
+        // 16 harflik kod 1 mm'lik sağ kenarın içinde biter. En büyük puntoyla
+        // çizilseydi etiketin sağ kenarından taşar, kâğıtta kesik basılırdı.
+        using var uzun = IlkSayfa(UrunEtiketi(new string('W', 16)));
+        MurekkepVar(uzun, fromMm: 5.5, toMm: 11.5).Should().BeTrue("kod satırı çizilir");
+        MurekkepVar(uzun, fromMm: 5.5, toMm: 11.5, xFromMm: 59).Should().BeFalse("kod 1 mm'lik sağ kenara taşmaz");
     }
 
     [Fact]
@@ -220,12 +227,17 @@ public class BarcodeLabelDocumentTests
         return 0;
     }
 
-    private static bool MurekkepVar(Bitmap bmp, double fromMm, double toMm)
+    /// <summary>
+    /// <paramref name="fromMm"/>–<paramref name="toMm"/> satır bandında, soldan
+    /// <paramref name="xFromMm"/>'den başlayarak mürekkep var mı.
+    /// </summary>
+    private static bool MurekkepVar(Bitmap bmp, double fromMm, double toMm, double xFromMm = 0)
     {
         var from = Math.Max(0, (int)Math.Floor(fromMm / MmPerPixel));
         var to = Math.Min(bmp.Height, (int)Math.Ceiling(toMm / MmPerPixel));
+        var left = Math.Max(0, (int)Math.Ceiling(xFromMm / MmPerPixel));
         for (var y = from; y < to; y++)
-            for (var x = 0; x < bmp.Width; x++)
+            for (var x = left; x < bmp.Width; x++)
                 if (Murekkep(bmp, x, y))
                     return true;
         return false;
