@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -9,6 +10,8 @@ using OrderDeck.LicenseServer.Services.Sales;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Services.WhatsApp;
+using OrderDeck.LicenseServer.Tests.Controllers.Panel;
+using OrderDeck.LicenseServer.Tests.Services.Sync;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using OrderDeck.Shared.Sales;
 using Xunit;
@@ -734,6 +737,29 @@ public sealed class SalesCommandsTests : IClassFixture<SalesSyncConfiguredApiFac
         }
         (await other.OrderAsync(otherOrder.Id)).CancelledAt.Should().BeNull();
         (await other.LogsAsync()).Should().BeEmpty();
+    }
+
+    /// <summary>Tek ekran ürün kaydının günlük satırı (<c>product-create</c>) satış komutunca asla oynatılmaz: aynı kimlikle
+    /// komut 409 <c>content-conflict</c>, sipariş değişmez. Saklama işi satırı türden bağımsız 90 günde siler; kart durduğu
+    /// için geç gelen tekrar 409 <c>product-create-conflict</c> alır.</summary>
+    [Fact]
+    public async Task Urun_kaydi_kimligiyle_satis_komutu_409_content_conflict_ve_90_gunde_silinir()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var productId = Guid.NewGuid();
+        (await kit.Client.PostAsJsonAsync("/api/panel/products/complete", PanelProductCompleteTests.Bedenli(productId, ("S", null))))
+            .StatusCode.Should().Be(HttpStatusCode.Created);
+        var order = await kit.SeedOrderAsync(await kit.SeedSessionAsync(Kit.Phase.Released));
+        var sales = await kit.SendAsync(kit.Cancel(productId, "customer", order));
+        sales.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await Kit.ProblemAsync(sales)).GetProperty("title").GetString().Should().Be("content-conflict");
+        (await kit.OrderAsync(order.Id)).CancelledAt.Should().BeNull();
+        (await kit.LogsAsync()).Should().ContainSingle().Which.Kind.Should().Be("product-create");
+        await kit.WithDbAsync(async db => (await db.SalesCommandLogs.SingleAsync(c => c.CommandId == productId)).CreatedAt = DateTimeOffset.UtcNow.AddDays(-91));
+        await SalesCommandLogSeed.RunJobAsync(_factory, batchSize: 100);
+        (await SalesCommandLogSeed.IdsAsync(_factory, [productId])).Should().BeEmpty();
+        var replay = await kit.Client.PostAsJsonAsync("/api/panel/products/complete", PanelProductCompleteTests.Bedenli(productId, ("S", null)));
+        (await Kit.ProblemAsync(replay)).GetProperty("title").GetString().Should().Be("product-create-conflict");
     }
 
     // ── Günlük, yanıt, bildirim, kalp atışı ──────────────────────────────────

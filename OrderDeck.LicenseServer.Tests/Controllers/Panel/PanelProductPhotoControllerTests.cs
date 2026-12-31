@@ -4,6 +4,7 @@ using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Catalog;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -31,6 +32,18 @@ public class PanelProductPhotoControllerTests : IClassFixture<ApiFactory>
         using var doc = System.Text.Json.JsonDocument.Parse(json);
         return doc.RootElement.TryGetProperty("title", out var t) ? t.GetString() : null;
     }
+
+    private static async Task<string?> DetailAsync(HttpResponseMessage resp)
+    {
+        var json = await resp.Content.ReadAsStringAsync();
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        return doc.RootElement.TryGetProperty("detail", out var d) ? d.GetString() : null;
+    }
+
+    /// <summary>Durum, <c>title</c> ve <c>detail</c> birebir.</summary>
+    private static async Task ExpectAsync(HttpResponseMessage resp, int status, string title, string detail)
+        => ((int)resp.StatusCode, await TitleAsync(resp), await DetailAsync(resp)).Should().Be((status, title, detail));
 
     /// <summary>
     /// <c>[MaxLength]</c> ihlalini [ApiController] standart
@@ -131,6 +144,25 @@ public class PanelProductPhotoControllerTests : IClassFixture<ApiFactory>
 
         resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         (await TitleAsync(resp)).Should().Be("file-too-large");
+    }
+
+    [Fact]
+    public async Task Upload_url_and_attach_rejections_keep_their_exact_texts()
+    {
+        var client = await SeedAsync();
+        var product = await CreateProductAsync(client);
+        const string Tur = "Yalnız JPEG, PNG ve WebP kabul ediliyor.";
+        await ExpectAsync(await UploadUrlAsync(client, product.Id, contentType: "image/gif"), 400, "unsupported-media-type", Tur);
+        await ExpectAsync(await UploadUrlAsync(client, product.Id, sizeBytes: 5 * 1024 * 1024 + 1), 400, "file-too-large", "Fotoğraf en çok 5 MB olabilir.");
+        var key = (await (await UploadUrlAsync(client, product.Id)).Content.ReadFromJsonAsync<UploadUrlDto>())!.ObjectKey;
+        SimulateUpload(key, contentType: "image/gif");
+        await ExpectAsync(await AttachAsync(client, product.Id, key), 400, "unsupported-media-type", Tur);
+        foreach (var size in new[] { ProductPhotoRules.MaxSizeBytes + 1, 0L })                // depodaki boyut, ortak kuralla
+        {
+            var sized = (await (await UploadUrlAsync(client, product.Id)).Content.ReadFromJsonAsync<UploadUrlDto>())!.ObjectKey;
+            SimulateUpload(sized, size: size);
+            await ExpectAsync(await AttachAsync(client, product.Id, sized), 400, "file-too-large", "Fotoğraf en çok 5 MB olabilir.");
+        }
     }
 
     [Fact]
