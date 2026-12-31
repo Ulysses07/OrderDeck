@@ -56,9 +56,12 @@ public sealed class PanelProductCompleteRelationalTests(SqlServerContainerFixtur
         resp.StatusCode.Should().Be(HttpStatusCode.Created, await resp.Content.ReadAsStringAsync());
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
-        (await db.BarcodeCounters.AsNoTracking().SingleAsync(c => c.LicenseId == _shop.LicenseId)).Next.Should().Be(5);
+        (await db.BarcodeCounters.AsNoTracking().SingleAsync(c => c.LicenseId == _shop.LicenseId)).Next.Should().Be(6);
         (await db.ProductVariants.AsNoTracking().Where(v => v.ProductId == productId).Select(v => v.Barcode).ToListAsync())
             .Should().BeEquivalentTo(Enumerable.Range(1, 4).Select(n => BarcodeAllocator.Format(n)));
+        // Sayaç satırı olmayan lisansta beden ve ürün barkodu ihtiyacı tek ayırmada (barkod tasarımı §7).
+        (await db.ProductTargetBarcodes.AsNoTracking().SingleAsync(t => t.ProductId == productId)).Barcode
+            .Should().Be(BarcodeAllocator.Format(5));
     }
 
     [Fact]
@@ -156,8 +159,9 @@ public sealed class PanelProductCompleteRelationalTests(SqlServerContainerFixtur
         (await db.Products.AsNoTracking().Where(p => p.LicenseId == _shop.LicenseId).Select(p => p.Code).ToListAsync())
             .Should().BeEquivalentTo(new[] { "SK00001", "SK00002" });
         (await db.ProductVariants.AsNoTracking().Where(v => v.LicenseId == _shop.LicenseId).Select(v => v.Barcode).ToListAsync())
-            .Should().OnlyHaveUniqueItems().And.HaveCount(5);
-        (await db.BarcodeCounters.AsNoTracking().SingleAsync(c => c.LicenseId == _shop.LicenseId)).Next.Should().Be(6);
+            .Concat(await db.ProductTargetBarcodes.AsNoTracking().Where(t => t.LicenseId == _shop.LicenseId).Select(t => t.Barcode).ToListAsync())
+            .Should().OnlyHaveUniqueItems().And.HaveCount(7);
+        (await db.BarcodeCounters.AsNoTracking().SingleAsync(c => c.LicenseId == _shop.LicenseId)).Next.Should().Be(8);
     }
 
     [Fact]
@@ -174,8 +178,10 @@ public sealed class PanelProductCompleteRelationalTests(SqlServerContainerFixtur
         if (added.StatusCode == HttpStatusCode.Conflict)
             (await added.Content.ReadFromJsonAsync<JsonElement>(Web)).GetProperty("title").GetString().Should().Be("barcode-counter-busy");
         using var scope = _factory.Services.CreateScope();
-        (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().ProductVariants.AsNoTracking()
-            .Where(v => v.LicenseId == _shop.LicenseId).Select(v => v.Barcode).ToListAsync()).Should().OnlyHaveUniqueItems();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.ProductVariants.AsNoTracking().Where(v => v.LicenseId == _shop.LicenseId).Select(v => v.Barcode).ToListAsync())
+            .Concat(await db.ProductTargetBarcodes.AsNoTracking().Where(t => t.LicenseId == _shop.LicenseId).Select(t => t.Barcode).ToListAsync())
+            .Should().OnlyHaveUniqueItems();
     }
 
     [Fact]

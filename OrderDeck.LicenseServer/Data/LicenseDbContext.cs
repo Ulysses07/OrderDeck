@@ -114,6 +114,7 @@ public class LicenseDbContext : DbContext
     public DbSet<Product> Products => Set<Product>();
     public DbSet<ProductVariant> ProductVariants => Set<ProductVariant>();
     public DbSet<ProductBroadcastCode> ProductBroadcastCodes => Set<ProductBroadcastCode>();
+    public DbSet<ProductTargetBarcode> ProductTargetBarcodes => Set<ProductTargetBarcode>();
     public DbSet<ProductPhoto> ProductPhotos => Set<ProductPhoto>();
     public DbSet<StockMovement> StockMovements => Set<StockMovement>();
     public DbSet<OrderUndoReceipt> OrderUndoReceipts => Set<OrderUndoReceipt>();
@@ -163,6 +164,13 @@ public class LicenseDbContext : DbContext
         {
             if (entry.State is not (EntityState.Added or EntityState.Modified)) continue;
             entry.Entity.CodeNormalized = SearchNormalizer.Normalize(entry.Entity.Code);
+        }
+
+        foreach (var entry in ChangeTracker.Entries<ProductTargetBarcode>())
+        {
+            if (entry.State is not (EntityState.Added or EntityState.Modified)) continue;
+            // Normalize(null) boş dize döndürüyor: satıcı ekseni olmayan hedef '' anahtarıyla NOT NULL kalıyor.
+            entry.Entity.SellerAxisValueNorm = SearchNormalizer.Normalize(entry.Entity.SellerAxisValue);
         }
 
         foreach (var entry in ChangeTracker.Entries<ProductVariant>())
@@ -1996,6 +2004,31 @@ public class LicenseDbContext : DbContext
             // (ProductVariant: (ProductId, …), ProductPhoto: (ProductId, SortOrder)).
             // LicenseId kiracı filtresi olarak sorguda kalıntı predicate kalır.
             b.HasIndex(x => new { x.ProductId, x.CreatedAt });
+        });
+
+        mb.Entity<ProductTargetBarcode>(b =>
+        {
+            b.HasKey(x => x.Id);
+            // Anahtarın iki metin sütunu BIN2: varsayılan harf duyarsız harmanlama "Renk" ile "renk"i aynı anahtar
+            // sayar; uyuyan satır yeni satırı kalıcı 409'la engellerdi. Bellekteki ordinal kural ile indeks aynı
+            // eşitliği kullanır. Bu sütunlar SQL'de başka bir sütunla karşılaştırılmaz (harman çakışması doğmaz).
+            b.Property(x => x.SellerAxisName).HasMaxLength(CatalogLimits.AxisName).IsRequired()
+                .UseCollation("Latin1_General_100_BIN2");
+            b.Property(x => x.SellerAxisValue).HasMaxLength(CatalogLimits.AxisValue);
+            b.Property(x => x.SellerAxisValueNorm).HasMaxLength(CatalogLimits.AxisValue).IsRequired()
+                .UseCollation("Latin1_General_100_BIN2");
+            b.Property(x => x.Barcode).HasMaxLength(CatalogLimits.Barcode).IsRequired();
+
+            b.HasOne(x => x.Product).WithMany(p => p.TargetBarcodes)
+                .HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Cascade);
+
+            // Numara lisans içinde tekil (beden barkoduyla çakışmayı ayırıcı ve bekçi kapatır). Hedef başına tek
+            // satır; baştaki ProductId FK'nin indeksi işini de görür. Üç sütun da NOT NULL: indeks süzgeçsiz.
+            // Adlar varlıkta sabit; çakışma sınıflandırması aynı sabiti okur.
+            b.HasIndex(x => new { x.LicenseId, x.Barcode }).IsUnique()
+                .HasDatabaseName(ProductTargetBarcode.BarcodeIndex);
+            b.HasIndex(x => new { x.ProductId, x.SellerAxisName, x.SellerAxisValueNorm }).IsUnique()
+                .HasDatabaseName(ProductTargetBarcode.TargetIndex);
         });
 
         mb.Entity<ProductPhoto>(b =>

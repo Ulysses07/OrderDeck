@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Controllers.Panel;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Catalog;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -623,7 +624,7 @@ public class PanelProductVariantsControllerTests : IClassFixture<ApiFactory>
 
         res.StatusCode.Should().Be(HttpStatusCode.Created);
         var dto = await res.Content.ReadFromJsonAsync<PanelProductsController.VariantDto>();
-        dto!.Barcode.Should().Be("0000000001");
+        dto!.Barcode.Should().Be(BarcodeAllocator.Format(2));
     }
 
     [Fact]
@@ -739,7 +740,7 @@ public class PanelProductVariantsControllerTests : IClassFixture<ApiFactory>
 
     /// <summary>
     /// Toplu uç de aynı bekçiden geçmeli: barkod çözümü tek huniden
-    /// (<c>ResolveBarcodeAsync</c>) akıyor, bu test o huninin toplu yolda da
+    /// (<c>CheckManualBarcodeAsync</c>) akıyor, bu test o huninin toplu yolda da
     /// kullanıldığını çiviliyor.
     /// </summary>
     [Fact]
@@ -834,7 +835,7 @@ public class PanelProductVariantsControllerTests : IClassFixture<ApiFactory>
         var body = await res.Content
             .ReadFromJsonAsync<PanelProductVariantsController.BulkResultDto>();
         body!.Variants.Select(v => v.Barcode)
-            .Should().Equal("0000000001", "0000000002");
+            .Should().Equal(BarcodeAllocator.Format(2), BarcodeAllocator.Format(3));
     }
 
     /// <summary>
@@ -842,8 +843,8 @@ public class PanelProductVariantsControllerTests : IClassFixture<ApiFactory>
     /// harfi harfine korunmalı, boşlar sayaçtan doldurulmalı ve sonuç
     /// KONUM KONUM eşleşmeli — barkod listesi ile satır listesi ayrı
     /// döngülerde kurulduğu için kayma bu testten başka yerde görünmez.
-    /// Sayaç yalnız boş satırlar kadar ilerler: elle yazılan kod sayacı
-    /// tüketmez, o yüzden üçüncü satır 0000000003 değil 0000000002 alır.
+    /// Kart açılırken <c>''</c> hedefi 1'i aldı; elle yazılan sayacı tüketmez,
+    /// üçüncü satır 3 alır.
     /// </summary>
     [Fact]
     public async Task Toplu_yolda_bos_ve_elle_yazilan_barkodlar_karisik_olabilir()
@@ -869,7 +870,7 @@ public class PanelProductVariantsControllerTests : IClassFixture<ApiFactory>
         body!.Variants.Select(v => v.Axis1Value)
             .Should().Equal("Siyah", "Beyaz", "Mavi");
         body.Variants.Select(v => v.Barcode)
-            .Should().Equal("0000000001", "8690000000017", "0000000002");
+            .Should().Equal(BarcodeAllocator.Format(2), "8690000000017", BarcodeAllocator.Format(3));
     }
 
     /// <summary>
@@ -917,6 +918,6 @@ public class PanelProductVariantsControllerTests : IClassFixture<ApiFactory>
         res.StatusCode.Should().Be(HttpStatusCode.OK);
         var updated = await res.Content
             .ReadFromJsonAsync<PanelProductsController.VariantDto>();
-        updated!.Barcode.Should().Be("0000000001");
+        updated!.Barcode.Should().Be(BarcodeAllocator.Format(2));
     }
 }

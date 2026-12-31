@@ -8,6 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.Catalog;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -15,8 +16,8 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 
 /// <summary>
 /// D12 (plan 2026-12-18): müşteri kartının "Ürün ekle" araması (<c>GET api/panel/customers/{customerId}/sale-products</c>).
-/// Eşleşme katalog listesiyle aynı kuraldır (<c>ProductSearch.Match</c>: normalleştirilmiş ad, SK kodu, tam varyant
-/// barkodu). Yanıt satışın ihtiyacı kadar dardır: maliyet, raf, kategori ve barkod yok; arşivli ürün ve pasif varyant
+/// Eşleşme katalog listesiyle aynı kuraldır (<c>ProductSearch.MatchAsync</c>: normalleştirilmiş ad, SK kodu, tam varyant
+/// barkodu, canlı ürün barkodu). Yanıt satışın ihtiyacı kadar dardır: maliyet, raf, kategori ve barkod yok; arşivli ürün ve pasif varyant
 /// yok; eksensiz üründe varyant dizisi boş. Arama müşterinin lisansıyla sınırlıdır. Uç yalnız <c>orders</c> ister;
 /// katalog ve stok listesinin <c>view</c> kuralı bu uca uygulanmaz. Eşleşmenin ve dar projeksiyonun SQL çevirisi
 /// InMemory'de kanıtlanamaz: gerçek SQL Server, her senaryoda ayrı veritabanı.
@@ -214,6 +215,63 @@ public sealed class PanelSaleProductsTests(SqlServerContainerFixture sql)
         using (var anonymous = factory.CreateClient())
         using (var resp = await anonymous.GetAsync(PathOf(customer, "SK00101")))
             resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    /// <summary>Ürün barkodu (tasarım §5.6): yalnız canlı satır, ham ve tam eşitlik; katalog ve stok listesi ile "Ürün ekle" aynı kural; "Ürün ekle"de
+    /// beden seçilmez, çok renkli kart daraltılmaz.</summary>
+    [Fact]
+    public async Task UrunBarkodu_YalnizCanliSatirlaBulunur_KatalogStokVeUrunEkle()
+    {
+        await using var factory = new Factory(await sql.CreateDatabaseAsync());
+        ExpectSqlServer(factory);
+        var (owner, account, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var license = await AddLicenseAsync(factory, account, T0.AddDays(-1));
+        var customer = await AddProjectionAsync(factory, license);
+        var skirt = NewProduct(license, "SK00201", "Örnek Etek", 300m, axis1: "Renk", shape: p =>
+            { p.Axis1Role = AxisRole.Seller; p.Axis2Name = "Beden"; p.Axis2Role = AxisRole.Viewer; });
+        var redS = NewVariant(skirt, "Kırmızı"); redS.Axis2Value = "S";
+        var redM = NewVariant(skirt, "Kırmızı", active: false); redM.Axis2Value = "M";
+        var blueS = NewVariant(skirt, "Mavi"); blueS.Axis2Value = "S";
+        var shawl = NewProduct(license, "SK00202", "Örnek Şal", 200m);
+        var shawlAuto = NewVariant(shawl, null);
+        var archived = NewProduct(license, "SK00204", "Örnek Hırka", 400m, shape: p => p.IsArchived = true);
+        ProductTargetBarcode Row(Product p, string name, string? value, int n) => new() { LicenseId = license, ProductId = p.Id,
+            SellerAxisName = name, SellerAxisValue = value, Barcode = BarcodeAllocator.Format(n), CreatedAt = T0 };
+        // Sayaç lisans başına 1'den başlar: aynı numara aynı hesabın öbür lisansında da canlı. Arama yalnız kendi
+        // lisansının satırını okur (iki satır görse 500, öbürünü seçse doğru ürün kaybolur). Öbür lisans sonra verilir;
+        // sahibin varsayılanı (ilk lisans) yukarıdaki kalır.
+        var sibling = await AddLicenseAsync(factory, account, T0);
+        var siblingCustomer = await AddProjectionAsync(factory, sibling);
+        var siblingBlouse = NewProduct(sibling, "SK00201", "Örnek Bluz", 250m);
+        var siblingAuto = NewVariant(siblingBlouse, null);
+        await WithDbAsync(factory, db =>
+        {
+            db.Products.AddRange(skirt, shawl, archived);
+            db.ProductVariants.AddRange(redS, redM, blueS, shawlAuto);
+            db.ProductTargetBarcodes.AddRange(Row(skirt, "Renk", "Kırmızı", 41), Row(skirt, "Model", "Kırmızı", 42), Row(skirt, "Renk", "Yeşil", 43),
+                Row(skirt, "", null, 45), Row(shawl, "", null, 44), Row(archived, "", null, 46));
+            db.Products.Add(siblingBlouse);
+            db.ProductVariants.Add(siblingAuto);
+            db.ProductTargetBarcodes.Add(new ProductTargetBarcode { LicenseId = sibling, ProductId = siblingBlouse.Id,
+                SellerAxisName = "", SellerAxisValue = null, Barcode = BarcodeAllocator.Format(41), CreatedAt = T0 });
+            return Task.CompletedTask;
+        });
+        async Task<Guid[]> IdsAsync(string path) => (await GetJsonAsync(owner, path)).GetProperty("items").EnumerateArray().Select(r => r.GetProperty("id").GetGuid()).ToArray();
+        string Q(int n) => Uri.EscapeDataString(BarcodeAllocator.Format(n));
+        (await IdsAsync($"/api/panel/products?q={Q(41)}")).Should().Equal(skirt.Id);
+        foreach (var asleep in new[] { 42, 43, 45 })
+            (await IdsAsync($"/api/panel/products?q={Q(asleep)}&includeArchived=true")).Should().BeEmpty("uyuyan ya da yetim satır ürünü getirmez");
+        (await IdsAsync($"/api/panel/products?q={Q(44)}")).Should().Equal(shawl.Id);
+        (await IdsAsync($"/api/panel/products?q={Q(46)}")).Should().BeEmpty();
+        (await IdsAsync($"/api/panel/products?q={Q(46)}&includeArchived=true")).Should().Equal(archived.Id);
+        (await IdsAsync($"/api/panel/products?view=stock&q={Q(41)}")).Should().Equal(skirt.Id);
+        var hit = (await SearchAsync(owner, customer, BarcodeAllocator.Format(41))).Products.Should().ContainSingle().Subject;
+        (hit.GetProperty("id").GetGuid(), hit.GetProperty("matchedVariantId").ValueKind).Should().Be((skirt.Id, JsonValueKind.Null));
+        hit.GetProperty("variants").EnumerateArray().Select(v => v.GetProperty("id").GetGuid()).Should().Equal(redS.Id, blueS.Id);
+        (await SearchAsync(owner, customer, BarcodeAllocator.Format(46))).Products.Should().BeEmpty();
+        // Öbür lisansın müşterisinde aynı numara o lisansın ürününü bulur: satır canlı, yalnız kendi lisansında.
+        (await SearchAsync(owner, siblingCustomer, BarcodeAllocator.Format(41))).Products
+            .Select(p => p.GetProperty("id").GetGuid()).Should().Equal(siblingBlouse.Id);
     }
 
     // ---- kurulum ----

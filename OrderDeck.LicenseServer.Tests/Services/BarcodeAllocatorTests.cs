@@ -157,4 +157,90 @@ public class BarcodeAllocatorTests
         // Erken dönüş sayacı hiç oluşturmamalı/güncellememelidir.
         db.ChangeTracker.HasChanges().Should().BeFalse();
     }
+
+    [Fact]
+    public async Task Urun_barkoduna_denk_gelen_aday_atlanir()
+    {
+        var licenseId = Guid.NewGuid();
+        await using var db = NewDb();
+        db.ProductTargetBarcodes.AddRange(
+            new ProductTargetBarcode { LicenseId = licenseId, ProductId = Guid.NewGuid(), Barcode = BarcodeAllocator.Format(2), CreatedAt = DateTimeOffset.UtcNow },
+            new ProductTargetBarcode { LicenseId = Guid.NewGuid(), ProductId = Guid.NewGuid(), Barcode = BarcodeAllocator.Format(3), CreatedAt = DateTimeOffset.UtcNow });
+        await db.SaveChangesAsync();
+        (await new BarcodeAllocator(db).AllocateAsync(licenseId, 2, default)).Should().Equal(BarcodeAllocator.Format(1), BarcodeAllocator.Format(3));
+    }
+
+    [Fact]
+    public async Task Ayni_istekte_elle_yazilan_deger_aday_sayilmaz()
+    {
+        await using var db = NewDb();
+        (await new BarcodeAllocator(db).AllocateAsync(Guid.NewGuid(), 2, [BarcodeAllocator.Format(1)], default))
+            .Should().Equal(BarcodeAllocator.Format(2), BarcodeAllocator.Format(3));
+        db.BarcodeCounters.Local.Single().Next.Should().Be(4);
+    }
+
+    [Fact]
+    public async Task Dokunus_sayac_yoksa_birden_acar_varsa_degistirmeden_isaretler()
+    {
+        var (fresh, existing) = (Guid.NewGuid(), Guid.NewGuid());
+        await using var db = NewDb();
+        db.BarcodeCounters.Add(new BarcodeCounter { LicenseId = existing, Next = 5 });
+        await db.SaveChangesAsync();
+        var sut = new BarcodeAllocator(db);
+        await sut.TouchAsync(fresh, default);
+        await sut.TouchAsync(existing, default);
+        db.ChangeTracker.Entries<BarcodeCounter>().Select(e => (e.Entity.LicenseId, e.State, e.Entity.Next))
+            .Should().BeEquivalentTo(new[] { (fresh, EntityState.Added, 1L), (existing, EntityState.Modified, 5L) });
+    }
+
+    /// <summary>Üretimin asıl yolu: sayaç veritabanında ama bu bağlamda izlenmiyor (yeni istek). Dokunuş onu yükleyip
+    /// değişmiş işaretler; yalnız izleyiciye bakan bir dokunuş ikinci sayaç ekler, kayıt <c>PK_BarcodeCounters</c>'a
+    /// çarpardı.</summary>
+    [Fact]
+    public async Task Dokunus_izlenmeyen_kayitli_sayaci_yukleyip_isaretler()
+    {
+        var licenseId = Guid.NewGuid();
+        await using var db = NewDb();
+        db.BarcodeCounters.Add(new BarcodeCounter { LicenseId = licenseId, Next = 5 });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        await new BarcodeAllocator(db).TouchAsync(licenseId, default);
+        var entry = db.ChangeTracker.Entries<BarcodeCounter>().Should().ContainSingle().Subject;
+        (entry.Entity.LicenseId, entry.State, entry.Entity.Next).Should().Be((licenseId, EntityState.Modified, 5L));
+    }
+
+    [Fact]
+    public async Task Dokunus_ayni_istekteki_ayirmanin_sayacini_kullanir()
+    {
+        var licenseId = Guid.NewGuid();
+        await using var db = NewDb();
+        var sut = new BarcodeAllocator(db);
+        await sut.AllocateAsync(licenseId, 1, default);
+        await sut.TouchAsync(licenseId, default);                       // yeni lisansta ikinci Add atmaz
+        db.ChangeTracker.Entries<BarcodeCounter>().Should().ContainSingle().Which.Entity.Next.Should().Be(2);
+        db.ChangeTracker.Entries<BarcodeCounter>().Single().State.Should().Be(EntityState.Added);   // INSERT, UPDATE'e dönmez
+    }
+
+    [Fact]
+    public async Task Dokunus_ayirmadan_once_de_cagrilabilir()
+    {
+        var licenseId = Guid.NewGuid();
+        await using var db = NewDb();
+        var sut = new BarcodeAllocator(db);
+        await sut.TouchAsync(licenseId, default);                       // yeni lisansta sayacı açar
+        (await sut.AllocateAsync(licenseId, 2, default)).Should().Equal(BarcodeAllocator.Format(1), BarcodeAllocator.Format(2));
+        var entry = db.ChangeTracker.Entries<BarcodeCounter>().Should().ContainSingle().Subject;   // ayırma ikinci Add atmaz
+        entry.State.Should().Be(EntityState.Added);
+        entry.Entity.Next.Should().Be(3);
+    }
+
+    [Fact]
+    public void Sayac_bicimi_on_haneli_saf_ascii_sayidir()
+    {
+        BarcodeAllocator.IsCounterFormat(BarcodeAllocator.Format(7)).Should().BeTrue();
+        // Son durum ASCII olmayan rakam (U+0660): char.IsDigit tutar, sayaç biçimi tutmaz.
+        foreach (var value in new[] { BarcodeAllocator.Format(7)[1..], BarcodeAllocator.Format(7) + "0", BarcodeAllocator.Format(7)[..9] + "A",
+                     BarcodeAllocator.Format(7)[..9] + "\u0660" })
+            BarcodeAllocator.IsCounterFormat(value).Should().BeFalse(value);
+    }
 }

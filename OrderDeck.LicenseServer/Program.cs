@@ -102,6 +102,12 @@ public class Program
             Environment.Exit(exit);
             return;
         }
+        if (args.Length > 0 && args[0] == OrderDeck.LicenseServer.Tools.ProductBarcodeReadiness.Command)
+        {
+            var exit = await OrderDeck.LicenseServer.Tools.ProductBarcodeReadiness.RunAsync(args);
+            Environment.Exit(exit);
+            return;
+        }
 
         var builder = WebApplication.CreateBuilder(args);
 
@@ -253,6 +259,15 @@ public class Program
         builder.Services.AddOptions<OrderDeck.LicenseServer.Services.Sync.OrderReturnsOptions>()
             .Bind(builder.Configuration.GetSection(OrderDeck.LicenseServer.Services.Sync.OrderReturnsOptions.Section));
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.OrderReturnsClientGate>();
+        // Ürün barkodunun görünürlük bayrağı (ürün barkodu tasarımı §5.5): ProductBarcodes__Enabled, varsayılan false.
+        // Kapalıyken numaralar verilir ve aranır, yalnız üç tel alanı yok. Bağlama hoşgörülü (#615 kalıbı): bağlayıcı
+        // true/false dışı bir değerde her okumada atar, bayrak her ürün yanıtında okunduğu için katalog 500'e düşerdi.
+        // Değer yalnız bool.TryParse tutarsa kullanılır, okunamayan değer kapalı sayılır; uyarı açılışta tek sefer
+        // (Build'den sonra). Ortam değişkeni olduğu için IOptions yeter; değişim kapsayıcı yeniden başlatılınca okunur.
+        builder.Services.AddOptions<OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeOptions>()
+            .Configure<IConfiguration>((o, config) => o.Enabled =
+                OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeOptions.ReadEnabled(
+                    config[OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeOptions.EnabledKey]));
         // Ortak bakiye (spec 2026-10-11 §7.2, M1): havuz kipinin istemci alt sınırı (Wh) ve enable'ın etkin PC
         // penceresi. Compose ortamından yalnız PersonBalance__MinClientVersion gelir; pencere kod varsayılanı 14
         // (satış senkronu kapısıyla aynı ölçüt). 0 ya da eksi pencere hiçbir PC'yi etkin saymaz ve enable'ın 1.
@@ -330,6 +345,8 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Backup.BackupOrphanCleanupJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.BroadcastPosts.BroadcastPostCleanupJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Catalog.ProductPhotoOrphanCleanupJob>();
+        // Eksik ürün barkodlarını tamamlayan iş (ürün barkodu tasarımı §5.7); takvim ScheduleProductBarcodeJobs'ta.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeRepairJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Catalog.BarcodeAllocator>();
         builder.Services.AddHttpContextAccessor();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Audit.IAuditService,
@@ -1203,6 +1220,14 @@ public class Program
                 "{Key} okunamadı (yalnız true ya da false) — şirket adına fatura kapalı sayılıyor, kayıt formu Fatura türü bölümü olmadan açılır. .env'deki IntakeForm__CompanyInvoiceEnabled satırını true ya da false yapın",
                 OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions.CompanyInvoiceEnabledKey);
 
+        // Ürün barkodu bayrağı (ürün barkodu tasarımı §5.5) true/false dışı bir değerle yazıldıysa kapalı sayılır, üç tel
+        // alanı gönderilmez. Ayar görünmeden kapalı kalmasın: açılışta tek uyarı, anahtarın adıyla.
+        if (OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeOptions.IsUnreadable(
+                app.Configuration[OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeOptions.EnabledKey]))
+            app.Logger.LogWarning(
+                "{Key} okunamadı (yalnız true ya da false) — ürün barkodu alanları kapalı sayılıyor. .env'deki ProductBarcodes__Enabled satırını true ya da false yapın",
+                OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeOptions.EnabledKey);
+
         // Hangfire recurring jobs — production only (testte ApiFactory MemoryStorage kullanır, recurring tetiklenmesin)
         if (!app.Environment.IsEnvironment("Testing"))
         {
@@ -1375,6 +1400,9 @@ public class Program
 
             // İade bildirimi (dakikada bir): takvim ve gerekçe ScheduleReturnJobs'ta.
             ScheduleReturnJobs(manager);
+
+            // Ürün barkodu onarımı (05:28 UTC + açılışta bir kez): takvim ve gerekçe ScheduleProductBarcodeJobs'ta.
+            ScheduleProductBarcodeJobs(manager, scope.ServiceProvider.GetRequiredService<IBackgroundJobClient>());
 
             // Ürün fotoğrafı mutabakatı — R2'de kalmış yetim nesneleri süpürür.
             // Ürün silme ucundaki inline silme yetmiyor: Attach edilmeden yüklenen
@@ -1668,6 +1696,23 @@ public class Program
             OrderDeck.LicenseServer.Services.Returns.ReturnNotificationJob.JobId,
             j => j.RunAsync(CancellationToken.None),
             OrderDeck.LicenseServer.Services.Returns.ReturnNotificationJob.Cron);
+
+    /// <summary>
+    /// Ürün barkodu onarımının Hangfire takvimi (ürün barkodu tasarımı §5.7; UTC). <c>product-barcode-repair</c> günde bir,
+    /// 05:28'de: yayın penceresi (TR 20:00–01:00) dışında; mevcut günlük işlerin, 5 dakikalık ızgaranın, kargo tıklarının
+    /// (<c>1-59/5</c>) ve saatlik :02/:07/:12/:13/:25 işlerinin dakikalarına denk gelmez. Eksik hedef yalnız geri alma
+    /// penceresinde ya da özellikten önce doğar; günlük sıklık yeter. Ayrıca açılışta bir kez kuyruğa alınır
+    /// (<see cref="ScheduleSalesSyncJobs"/> emsali): deploy'dan önce açılmış kartlar bir gün beklemesin. Kuyruğa almak
+    /// yalnız bir kayıttır; iş arka planda koşar, açılışı bekletmez.
+    /// </summary>
+    public static void ScheduleProductBarcodeJobs(IRecurringJobManager manager, IBackgroundJobClient jobs)
+    {
+        manager.AddOrUpdate<OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeRepairJob>(
+            OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeRepairJob.JobId,
+            j => j.RunAsync(CancellationToken.None),
+            OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeRepairJob.Cron);
+        jobs.Enqueue<OrderDeck.LicenseServer.Services.Catalog.ProductBarcodeRepairJob>(j => j.RunAsync(CancellationToken.None));
+    }
 
     /// <summary>
     /// Banka işlerinin Hangfire takvimi (saatler UTC — Hangfire varsayılanı, bu repo saat dilimi vermiyor).
