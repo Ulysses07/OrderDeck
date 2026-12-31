@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Tests.Controllers.Panel;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -203,7 +204,9 @@ public class LicensesWpfCatalogPullControllerTests : IClassFixture<ApiFactory>
     /// <summary>
     /// Varyant sırası tel sözleşmesinin parçası: WPF geleni yeniden sıralamıyor,
     /// dizi indeksini SortOrder olarak yazıyor. Bu yüzden sıra veritabanının
-    /// collation'ına bağlı olamaz — normalize değer üstünde ORDINAL olmalı.
+    /// collation'ına bağlı olamaz. Kural bugün <c>SizeOrder</c>: renk adları onun
+    /// "diğer" sınıfına düşer ve orada normalize yazı ORDINAL karşılaştırılır
+    /// (test adı bu kuralın SizeOrder'dan önceki hâlinden kalma).
     ///
     /// Kurgu bunu zorluyor: değerler hem büyük/küçük harf hem Türkçe harf farkı
     /// taşıyor ve ekleme sırası bilerek ters. Normalize hâlleri "KIRMIZI",
@@ -245,6 +248,81 @@ public class LicensesWpfCatalogPullControllerTests : IClassFixture<ApiFactory>
         variants.EnumerateArray()
             .Select(v => v.GetProperty("axis1Value").GetString())
             .Should().Equal("Kırmızı", "siyah", "Turuncu");
+    }
+
+    [Fact]
+    public async Task Variants_follow_the_size_ladder()
+    {
+        var (client, licenseId) = await SeedAsync(0);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            var product = new Product { Id = Guid.NewGuid(), LicenseId = licenseId, Code = "BED1", Name = "Örnek Elbise",
+                DefaultPrice = 50m, Axis1Name = "Beden", Axis1Role = AxisRole.Viewer, CreatedAt = now, UpdatedAt = now };
+            db.Products.Add(product);
+            foreach (var value in new[] { "XL", "10", "M", "4", "S", "L" })
+                db.ProductVariants.Add(new ProductVariant { Id = Guid.NewGuid(), LicenseId = licenseId, ProductId = product.Id,
+                    Axis1Value = value, Barcode = $"b-{Guid.NewGuid():N}", CreatedAt = now, UpdatedAt = now });
+            await db.SaveChangesAsync();
+        }
+        var rows = await client.GetFromJsonAsync<List<JsonElement>>($"/api/v1/licenses/{licenseId}/catalog/products");
+        rows!.Single(r => r.GetProperty("code").GetString() == "BED1").GetProperty("variants").EnumerateArray()
+            .Select(v => v.GetProperty("axis1Value").GetString()).Should().Equal("S", "M", "L", "XL", "4", "10");
+    }
+
+    /// <summary>
+    /// Eski Renk × Beden kartında bedenler 2. eksende: önce renk, sonra renk içinde beden sırası. Ordinal sıra
+    /// Siyah'ın içinde L'yi S'nin önüne koyardı.
+    /// </summary>
+    [Fact]
+    public async Task Variants_follow_the_size_ladder_on_the_second_axis()
+    {
+        var (client, licenseId) = await SeedAsync(0);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            var product = new Product { Id = Guid.NewGuid(), LicenseId = licenseId, Code = "BED2", Name = "Örnek Elbise",
+                DefaultPrice = 50m, Axis1Name = "Renk", Axis1Role = AxisRole.Seller, Axis2Name = "Beden", Axis2Role = AxisRole.Viewer,
+                CreatedAt = now, UpdatedAt = now };
+            db.Products.Add(product);
+            foreach (var (renk, beden) in new[] { ("Siyah", "L"), ("Kırmızı", "S"), ("Siyah", "S") })
+                db.ProductVariants.Add(new ProductVariant { Id = Guid.NewGuid(), LicenseId = licenseId, ProductId = product.Id,
+                    Axis1Value = renk, Axis2Value = beden, Barcode = $"b-{Guid.NewGuid():N}", CreatedAt = now, UpdatedAt = now });
+            await db.SaveChangesAsync();
+        }
+        var rows = await client.GetFromJsonAsync<List<JsonElement>>($"/api/v1/licenses/{licenseId}/catalog/products");
+        rows!.Single(r => r.GetProperty("code").GetString() == "BED2").GetProperty("variants").EnumerateArray()
+            .Select(v => $"{v.GetProperty("axis1Value").GetString()}/{v.GetProperty("axis2Value").GetString()}")
+            .Should().Equal("Kırmızı/S", "Siyah/S", "Siyah/L");
+    }
+
+    /// <summary>
+    /// Tek ekranla açılan kart masaüstü telinde bugünkü şekliyle gelir (tasarım §2.3 madde 7): alanlar aynı, sahte
+    /// satır yok, bedenler küçükten büyüğe, izleyici ekseni 2; bedensiz kartın tek otomatik satırı değersiz.
+    /// </summary>
+    [Fact]
+    public async Task Single_screen_card_keeps_the_desktop_wire_shape()
+    {
+        var (client, licenseId) = await SeedAsync(0);
+        var (sized, plain) = (Guid.NewGuid(), Guid.NewGuid());
+        (await client.PostAsJsonAsync("/api/panel/products/complete",
+            PanelProductCompleteTests.With(PanelProductCompleteTests.Bedenli(sized, ("XL", null), ("S", 1), ("M", null), ("L", null)), "broadcastCode", "NAR")))
+            .StatusCode.Should().Be(HttpStatusCode.Created);
+        (await client.PostAsJsonAsync("/api/panel/products/complete", PanelProductCompleteTests.Bedensiz(plain, 2))).StatusCode.Should().Be(HttpStatusCode.Created);
+        var rows = await client.GetFromJsonAsync<List<JsonElement>>($"/api/v1/licenses/{licenseId}/catalog/products");
+        var card = rows!.Single(r => r.GetProperty("id").GetGuid() == sized);
+        card.EnumerateObject().Select(p => p.Name).Should().Equal("id", "categoryId", "code", "name", "nameSearch", "defaultPrice", "shelfLocation",
+            "axis1Name", "axis1Role", "axis2Name", "axis2Role", "updatedAt", "coverPhotoKey", "coverPhotoUrl", "variants", "broadcastCodes");
+        (card.GetProperty("axis1Name").GetString(), card.GetProperty("axis1Role").GetInt32()).Should().Be(("Beden", 2));
+        var variants = card.GetProperty("variants").EnumerateArray().ToList();
+        variants.Select(v => v.GetProperty("axis1Value").GetString()).Should().Equal("S", "M", "L", "XL");
+        variants.Should().OnlyContain(v => v.EnumerateObject().Select(p => p.Name).SequenceEqual(new[] { "id", "axis1Value", "axis2Value", "barcode", "isActive" }));
+        card.GetProperty("broadcastCodes").EnumerateArray().Select(c => (c.GetProperty("code").GetString(), c.GetProperty("sellerAxisValue").ValueKind))
+            .Should().Equal(("NAR", JsonValueKind.Null));
+        rows.Single(r => r.GetProperty("id").GetGuid() == plain).GetProperty("variants").EnumerateArray()
+            .Should().ContainSingle().Which.GetProperty("axis1Value").ValueKind.Should().Be(JsonValueKind.Null);
     }
 
     [Fact]

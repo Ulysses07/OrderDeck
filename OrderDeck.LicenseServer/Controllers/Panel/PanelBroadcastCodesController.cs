@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Diagnostics;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -161,55 +162,30 @@ public sealed class PanelBroadcastCodesController : ControllerBase
                       + "yayında satılamaz. Önce ürünü arşivden çıkar.",
                 statusCode: 409);
 
-        var code = (req.Code ?? string.Empty).Trim();
-        if (code.Length == 0)
-            return Problem(title: "missing-code",
-                detail: "Yayın kodu boş olamaz.", statusCode: 400);
-
-        // En az bir harf ya da rakam ŞART. Normalize'ın boş dönmesine
-        // güvenilemez: SearchNormalizer noktalamayı BİLEREK koruyor, yani
-        // "---" normalize edildiğinde de dolu kalır. Böyle bir kod canlı
-        // yorumda hiçbir zaman eşleşmez ama kaydedilince kalıcı olarak
-        // rezerve olur (satır asla silinmiyor) — hem yanlış güven verir hem
-        // geri alınamaz çöp bırakır.
-        if (!code.Any(char.IsLetterOrDigit))
-            return Problem(title: "invalid-code",
-                detail: "Yayın kodu en az bir harf ya da rakam içermeli.", statusCode: 400);
-
-        // Barkod numara uzayıyla çakışmayı engelle. WPF'te kod kutusu tek:
-        // önce yayın kodu, bulunamazsa barkod aranıyor. 10 haneli saf sayı
-        // her iki kümede de bulunabilseydi aynı metin iki farklı ürüne
-        // çözülür, hangisinin açılacağı sıralamaya kalırdı.
+        // Biçim kuralları (boş, harf/rakam yok, 10 haneli saf sayı) ve
+        // gerekçeleri BroadcastCodeRules'ta; başlık ve metinler bu ucun.
         //
-        // Bekçi bu uçta TEK duruyor: Code alanına yazan başka bir yol yok.
-        if (code.Length == BarcodeAllocator.Digits && code.All(char.IsAsciiDigit))
-            return Problem(title: "reserved-barcode-format",
-                detail: "10 haneli saf sayı barkod numarası olarak ayrıldı; "
-                      + "yayın kodu olarak kullanılamaz.",
-                statusCode: 400);
+        // TooLong bu uçta oluşmaz: kırpılmış uzunluk ham uzunluğu aşamaz ve
+        // ham değeri [MaxLength(CatalogLimits.BroadcastCode)] model doğrulaması
+        // eylemden önce 400'le keser.
+        var format = BroadcastCodeRules.CheckFormat(req.Code, out var code);
+        if (format != BroadcastCodeFormat.Valid)
+            return format switch
+            {
+                BroadcastCodeFormat.Blank => Problem(title: "missing-code",
+                    detail: "Yayın kodu boş olamaz.", statusCode: 400),
+                BroadcastCodeFormat.NoLetterOrDigit => Problem(title: "invalid-code",
+                    detail: "Yayın kodu en az bir harf ya da rakam içermeli.", statusCode: 400),
+                BroadcastCodeFormat.ReservedBarcode => Problem(title: "reserved-barcode-format",
+                    detail: "10 haneli saf sayı barkod numarası olarak ayrıldı; "
+                          + "yayın kodu olarak kullanılamaz.",
+                    statusCode: 400),
+                _ => throw new UnreachableException(),
+            };
 
         var normalized = SearchNormalizer.Normalize(code);
 
-        // 10 hane bekçisi yalnız SAYAÇ barkodlarını koruyor; elle yazılan barkod
-        // herhangi bir ASCII dizisi olabildiği için ikinci bir çakışma yolu var.
-        // Kutuda kod barkodu YENDİĞİ için (BroadcastCodeResolver) böyle bir kod
-        // açıldığı anda barkodun sahibi varyanta o yoldan erişilemez olur:
-        // basılmış etiket sessizce işe yaramaz hâle gelir. Sessiz bozulma yerine
-        // yazarken reddediyoruz — burada kaybedilen tek şey bir kod tercihi.
-        //
-        // Karşılaştırma normalize hâl üzerinden: kutu kodu normalize ederek
-        // arıyor, yani "ates" barkodu "ATEŞ" kodunu da gölgeler. Barkodlar
-        // ASCII 32-126 ile sınırlı olduğu için (IsPrintableCode128) barkodun
-        // normalize hâli sadece büyük harfe çevrilmiş hâlidir — Türkçe katlama
-        // hiç devreye girmez, bu yüzden ToUpper karşılaştırması tam.
-        //
-        // Geriye dönük DEĞİL: bekçiden önce yazılmış veriyi onarmıyor.
-        var shadowed = await _db.ProductVariants
-            .AsNoTracking()
-            .AnyAsync(v => v.LicenseId == licenseId.Value
-                        && v.Barcode != null
-                        && v.Barcode.ToUpper() == normalized, ct);
-        if (shadowed)
+        if (await BroadcastCodeRules.ShadowsBarcodeAsync(_db, licenseId.Value, normalized, ct))
             return Problem(title: "code-shadows-barcode",
                 detail: $"'{code}' bir varyantın barkoduyla aynı; yayın kodu "
                       + "olarak kullanılırsa o barkod okutulduğunda yanlış ürün "
@@ -221,9 +197,9 @@ public sealed class PanelBroadcastCodesController : ControllerBase
 
         var now = DateTimeOffset.UtcNow;
 
-        var existing = await _db.ProductBroadcastCodes
-            .FirstOrDefaultAsync(
-                x => x.LicenseId == licenseId.Value && x.CodeNormalized == normalized, ct);
+        var existing = await BroadcastCodeRules
+            .Holding(_db.ProductBroadcastCodes, licenseId.Value, normalized)
+            .FirstOrDefaultAsync(ct);
 
         if (existing is not null)
         {
@@ -270,11 +246,9 @@ public sealed class PanelBroadcastCodesController : ControllerBase
             // indeksi zorlamıyor, istisna testte hiç atılmıyor. Kararın kendisi
             // bu yüzden burada değil, iki yolun da çağırdığı IsSameTarget +
             // CodeTaken ikilisinde duruyor.
-            var raced = await _db.ProductBroadcastCodes.AsNoTracking()
-                .FirstOrDefaultAsync(
-                    x => x.LicenseId == licenseId.Value
-                         && x.CodeNormalized == normalized
-                         && x.Id != row.Id, ct);
+            var raced = await BroadcastCodeRules
+                .Holding(_db.ProductBroadcastCodes.AsNoTracking(), licenseId.Value, normalized)
+                .FirstOrDefaultAsync(x => x.Id != row.Id, ct);
             if (raced is not null) return await CodeTakenAsync(code, raced, ct);
             throw; // Benzersizlik değilse yutma — bilinmeyen veri hatası 500 olmalı.
         }
@@ -312,13 +286,9 @@ public sealed class PanelBroadcastCodesController : ControllerBase
     private async Task<IActionResult> CodeTakenAsync(
         string attempted, ProductBroadcastCode conflicting, CancellationToken ct)
     {
-        // LicenseId süzgeci kiracı güvenliği için gereksiz (çakışan satır zaten
-        // arayanın lisansından süzülerek bulundu) ama depo kuralı: yayın kodu
-        // yolundaki sorgular istisnasız kiracıyla süzülüyor.
-        var owner = await _db.Products.AsNoTracking()
-            .Where(p => p.Id == conflicting.ProductId && p.LicenseId == conflicting.LicenseId)
-            .Select(p => p.Code + " " + p.Name)
-            .FirstOrDefaultAsync(ct);
+        // Sahip etiketi ("SK00012 Örnek Elbise Lila") ve kiracı süzgecinin
+        // gerekçesi BroadcastCodeRules.OwnerLabelAsync'te.
+        var owner = await BroadcastCodeRules.OwnerLabelAsync(_db, conflicting, ct);
 
         // Kayıtlı kod, denenen koddan farklı YAZILMIŞ olabilir: çakışma
         // normalize üstünden ("ates" ile "ATEŞ" aynı sayılıyor). Farkı

@@ -14,7 +14,7 @@ export const metadata: Metadata = {
 // OrderDeck.LicenseServer/Services/IntakeForm/KvkkNotice.cs'te). Müşteri formda
 // bu metni okuduğunu onaylıyor; IntakeFormKvkkTests bu dosyanın özetini tutuyor
 // ve metnini formdaki kopyayla blok blok karşılaştırıyor.
-const EFFECTIVE_DATE = '2026-12-24';
+const EFFECTIVE_DATE = '2026-12-31';
 
 export default function PrivacyTr() {
   return (
