@@ -71,6 +71,71 @@ public sealed class ProductBarcodeRepairJobTests
     }
 
     /// <summary>
+    /// İlk yazım kazanır: aynı normdaki iki yazımdan satıra, varyantı önce yazılmış olanınki geçer (<c>CreatedAt</c>).
+    /// Varyantlar ters sırada eklenir ve kimlikleri de ters verilir: ekleme ya da kimlik sırası "kırmızı"yı seçerdi,
+    /// yalnız yazılma zamanı "Kırmızı"yı seçer.
+    /// </summary>
+    [Fact]
+    public async Task Ilk_yazim_varyantin_yazilma_zamaniyla_secilir()
+    {
+        await using var factory = new RepairFactory();
+        var license = await PanelMediaAccessTests.AddLicenseAsync(factory, Guid.NewGuid(), DateTimeOffset.UtcNow.AddDays(-1));
+        var skirt = Guid.NewGuid();
+        await SeedProductAsync(factory, license, skirt, "ESKI-ETEK", "Örnek Etek", "Renk", AxisRole.Seller, "Beden", AxisRole.Viewer, false);
+        var ids = Enumerable.Range(0, 2).Select(_ => Guid.NewGuid()).Order().ToArray();
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            foreach (var (id, color, size, createdAt) in new[] { (ids[0], "kırmızı", "M", now.AddMinutes(5)), (ids[1], "Kırmızı", "S", now) })
+                db.ProductVariants.Add(new ProductVariant
+                {
+                    Id = id, LicenseId = license, ProductId = skirt, Axis1Value = color, Axis2Value = size,
+                    Barcode = $"v-{Guid.NewGuid():N}", IsActive = true, CreatedAt = createdAt, UpdatedAt = createdAt,
+                });
+            await db.SaveChangesAsync();
+        }
+
+        (await RunAsync(factory)).Should().Be(new ProductBarcodeRepairJob.Report(1, 1, 1, 0, 0));
+        (await RowsAsync(factory, skirt)).Should().Equal(("Renk", "Kırmızı", BarcodeAllocator.Format(1)));
+    }
+
+    /// <summary>
+    /// Kilit altında yeniden okuma: sayfa okunduktan sonra ürünün satırı yazılmış ya da ürün silinmiş olabilir. İki eksik
+    /// ürün aynı sayfada; birincinin kaydı sırasında ikincisi değişir. İkincisi ne onarılmış ne çakışmış sayılır, numara da
+    /// almaz. Taramadaki liste yeniden kullanılsaydı satır ikinci kez yazılırdı; boş ürün denetimi kalksaydı koşu düşerdi.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Taramadan_sonra_degisen_urun_kilit_altinda_yeniden_okunur(bool deleted)
+    {
+        await using var factory = new RepairFactory();
+        var license = await PanelMediaAccessTests.AddLicenseAsync(factory, Guid.NewGuid(), DateTimeOffset.UtcNow.AddDays(-1));
+        var ordered = new[] { await SeedPlainAsync(factory, license), await SeedPlainAsync(factory, license) }.Order().ToArray();
+        var (first, second) = (ordered[0], ordered[1]);                                  // iş ürünleri kimlik sırasıyla işler
+        factory.Hook.Once(async () =>
+        {
+            if (!deleted)
+            {
+                await SeedRowsAsync(factory, license, second, (string.Empty, null, 50));
+                return;
+            }
+            using var scope = factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.Products.Remove(await db.Products.Include(p => p.Variants).SingleAsync(p => p.Id == second));
+            await db.SaveChangesAsync();
+        });
+
+        (await RunAsync(factory)).Should().Be(new ProductBarcodeRepairJob.Report(2, 1, 1, 0, 0));
+        (await RowsAsync(factory, first)).Should().Equal((string.Empty, (string?)null, BarcodeAllocator.Format(1)));
+        if (deleted)
+            (await RowsAsync(factory, second)).Should().BeEmpty();
+        else
+            (await RowsAsync(factory, second)).Should().Equal((string.Empty, (string?)null, BarcodeAllocator.Format(50)));
+    }
+
+    /// <summary>
     /// Sayfa döngüsü (kimlik anahtarı): sayfa küçültülür, ürünler birden çok sayfaya yayılır. 5/2 kısa son sayfayla,
     /// 6/2 tam katla (son sayfa boş) biter. Her ürün bir kez taranır ve kimlik sırasıyla birer numara alır: anahtar
     /// ilerlemezse ya da karşılaştırma şaşarsa sayı tutmaz, ürün atlanır ya da koşu süre dolunca iptalle düşer.

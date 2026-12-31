@@ -33,10 +33,35 @@ public class ProductBarcodeOptionsTests
         factory.Log.Entries.Where(e => e.Level == LogLevel.Warning && e.Message.Contains(ProductBarcodeOptions.EnabledKey)).Should().ContainSingle();
     }
 
+    /// <summary>Kayıt gerçekten anahtarı okur: <c>IOptions</c> kayıtsız da varsayılan (kapalı) örnek döndürürdü, yalnız
+    /// kapalı yol sınansaydı kayıt silinse de testler geçerdi. Bayrağı açık fabrika açık okur.</summary>
+    [Fact]
+    public async Task AcikFabrika_AcikOkur()
+    {
+        await using var factory = new ProductBarcodesApiFactory();
+        factory.Services.GetRequiredService<IOptions<ProductBarcodeOptions>>().Value.Enabled.Should().BeTrue();
+    }
+
+    /// <summary>Anahtar yoksa belgelenmiş varsayılan: kapalı, uyarı yok.</summary>
+    [Fact]
+    public async Task AnahtarYok_KapaliUyarisiz()
+    {
+        await using var factory = new AbsentFactory();
+        factory.Services.GetRequiredService<IOptions<ProductBarcodeOptions>>().Value.Enabled.Should().BeFalse();
+        factory.Log.Entries.Where(e => e.Level == LogLevel.Warning && e.Message.Contains(ProductBarcodeOptions.EnabledKey)).Should().BeEmpty();
+    }
+
     private sealed class UnreadableFactory : ApiFactory
     {
         public LogRecorderProvider Log { get; } = new();
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?> { [ProductBarcodeOptions.EnabledKey] = "evet" };
+        protected override void ConfigureWebHost(IWebHostBuilder builder) { base.ConfigureWebHost(builder); builder.ConfigureLogging(l => l.AddProvider(Log)); }
+    }
+
+    /// <summary>Günlüğü kaydeden fabrika, anahtar yazılmaz.</summary>
+    private sealed class AbsentFactory : ApiFactory
+    {
+        public LogRecorderProvider Log { get; } = new();
         protected override void ConfigureWebHost(IWebHostBuilder builder) { base.ConfigureWebHost(builder); builder.ConfigureLogging(l => l.AddProvider(Log)); }
     }
 }

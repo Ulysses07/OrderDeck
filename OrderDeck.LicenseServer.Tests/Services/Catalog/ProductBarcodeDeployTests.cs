@@ -11,8 +11,10 @@ namespace OrderDeck.LicenseServer.Tests.Services.Catalog;
 /// Ürün barkodunun dağıtım yüzeyi (tasarım 2026-12-28 §5.5, §6 Adımlar 1; saf, fikstürsüz; desen
 /// <c>PersonBalanceDeployTests</c>). Prod'da license-server'ın <c>env_file</c>'ı yok: <c>.env</c>'deki
 /// <c>ProductBarcodes__Enabled</c> container'a yalnız compose'un <c>environment:</c> eşlemesindeki satırla geçer.
-/// Varsayılan <c>false</c>: boş varsayılan kapalı sayılırdı ama açılışta okunamayan değer uyarısı yazardı; <c>:?</c>
-/// eksik <c>.env</c> satırında CI'ın <c>docker compose config -q</c> kapısını düşürüp her deploy'u kilitlerdi. README'nin
+/// Varsayılan <c>false</c>, öbür hoşgörülü bayraklarla aynı kalıp (<c>IntakeForm__CompanyInvoiceEnabled</c>,
+/// <c>CustomerUsernameFix__Enabled</c>): boş varsayılan da uyarısız kapalı okunurdu, açık <c>false</c> ise <c>.env</c>
+/// şablonuyla aynı yazılır; <c>:?</c> eksik <c>.env</c> satırında CI'ın <c>docker compose config -q</c> kapısını düşürüp
+/// her deploy'u kilitlerdi. README'nin
 /// <c>.env</c> şablonu, geri alma UYARI bloğu ve bayrağın açılış adımları da burada sabitlenir.
 /// </summary>
 public sealed class ProductBarcodeDeployTests

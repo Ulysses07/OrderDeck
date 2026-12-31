@@ -52,6 +52,22 @@ public sealed class ProductBarcodeReadinessTests
             .And.Contain($"Lisans {unproven}: etkin cihaz 2; eski 0; doğrulanamayan 2").And.Contain("Sonuç: HAZIR DEĞİL").And.NotContain("pc-");
     }
 
+    /// <summary>Kanıt önceki bildirime ait: <c>OrderReturnsVersionAt</c> dolu ama aynı satırın <c>LastSeenAt</c>'inden
+    /// eski. Son bildirimin sürümü kanıtlanmadığından alt sınırdaki sürüm de doğrulanamaz.</summary>
+    [Fact]
+    public async Task HazirDegil_KanitOncekiBildirimeAitse_Dogrulanamaz()
+    {
+        await using var db = NewDb();
+        var license = Guid.NewGuid();
+        var stale = Device(license, "0.9.16", proven: true);
+        stale.OrderReturnsVersionAt = stale.LastSeenAt.AddMinutes(-5);
+        db.Activations.Add(stale);
+        await db.SaveChangesAsync();
+        var output = new StringWriter();
+        (await ProductBarcodeReadiness.RunAsync(db, "0.9.16", output, default)).Should().Be(1);
+        output.ToString().Should().Contain($"Lisans {license}: etkin cihaz 1; eski 0; doğrulanamayan 1").And.Contain("Sonuç: HAZIR DEĞİL");
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData("")]
@@ -60,5 +76,18 @@ public sealed class ProductBarcodeReadinessTests
     {
         await using var db = NewDb();
         (await ProductBarcodeReadiness.RunAsync(db, min, new StringWriter(), default)).Should().Be(2);
+    }
+
+    /// <summary>Katı ayrıştırma: <c>--min-version</c> eksik, değeri eksik, adı farklı ya da fazladan argüman varsa kullanım
+    /// ve 2; yapılandırma ve veritabanı okunmadan döner.</summary>
+    [Theory]
+    [InlineData(ProductBarcodeReadiness.Command)]
+    [InlineData(ProductBarcodeReadiness.Command + " --min-version")]
+    [InlineData(ProductBarcodeReadiness.Command + " --min 0.9.16")]
+    [InlineData(ProductBarcodeReadiness.Command + " --min-version 0.9.16 fazla")]
+    [InlineData("baska-komut --min-version 0.9.16")]
+    public async Task ArgumanlarBozuk_2(string line)
+    {
+        (await ProductBarcodeReadiness.RunAsync(line.Split(' '))).Should().Be(2);
     }
 }
