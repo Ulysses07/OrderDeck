@@ -5,7 +5,7 @@ using Microsoft.Extensions.Logging;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.BroadcastPosts;
-using OrderDeck.Shared.Text;
+using OrderDeck.LicenseServer.Services.Catalog;
 
 namespace OrderDeck.LicenseServer.Controllers.Licenses;
 
@@ -156,7 +156,7 @@ public sealed class LicensesWpfCatalogPullController : ControllerBase
                 null,  // CoverPhotoUrl — ikinci aşamada, materyalizasyondan sonra imzalanarak doldurulur.
                 // Sıralama BİLEREK burada yok — SQL'e çevrilirdi ve sırayı
                 // veritabanının collation'ına bağlardı. Materyalizasyondan
-                // sonra, aşağıdaki döngüde bellekte ordinal sıralanıyor.
+                // sonra, aşağıdaki döngüde bellekte SizeOrder ile sıralanıyor.
                 p.Variants
                     .Select(v => new CatalogVariantDto(
                         v.Id, v.Axis1Value, v.Axis2Value, v.Barcode, v.IsActive))
@@ -181,21 +181,25 @@ public sealed class LicensesWpfCatalogPullController : ControllerBase
         // collation'ına bağlı OLAMAZ: bugünkü SQL Server harf/aksan duyarsız,
         // PostgreSQL duyarlı; göç günü aynı katalog farklı sırada gelir ve WPF'teki
         // varyant listesi iki senkron arasında sessizce yeniden dizilirdi. Sıralama
-        // bu yüzden SQL'de değil burada — belleğe alındıktan sonra,
-        // StringComparer.Ordinal ile — yapılıyor; sonuç sağlayıcıdan ve kültürden
-        // bağımsız, deterministik.
+        // bu yüzden SQL'de değil burada — belleğe alındıktan sonra, SizeOrder ile —
+        // yapılıyor; sonuç sağlayıcıdan ve kültürden bağımsız, deterministik.
+        //
+        // Kural panelin ürün ve stok kartındakiyle aynı karşılaştırıcı: küçükten
+        // büyüğe — harf merdiveni (S, M, L, XL …), sonra sayılar değerine göre,
+        // sonra öbür adlar normalize yazıyla; önce 1. eksen, sonra 2. eksen,
+        // eşitlikte kimlik (toplam sıra). Bedenler masaüstünde de panelde de aynı
+        // sırada durur.
         //
         // Norm değerler tel modelinde taşınmıyor. Yalnız sıralamak için DTO'ya alan
-        // eklemek yerine SearchNormalizer ile yeniden hesaplıyoruz: kolonu dolduran
-        // fonksiyonun ta kendisi (LicenseDbContext.SyncDerivedColumns), yani sonuç
-        // kolonla birebir aynı ve istemci sözleşmesi genişlemiyor.
+        // eklemek yerine SizeOrder ham değeri SearchNormalizer ile yeniden
+        // normalleştiriyor: kolonu dolduran fonksiyonun ta kendisi
+        // (LicenseDbContext.SyncDerivedColumns), yani sonuç kolonla birebir aynı ve
+        // istemci sözleşmesi genişlemiyor.
         for (var i = 0; i < rows.Count; i++)
         {
             rows[i] = rows[i] with
             {
-                Variants = [.. rows[i].Variants
-                    .OrderBy(v => SearchNormalizer.Normalize(v.Axis1Value), StringComparer.Ordinal)
-                    .ThenBy(v => SearchNormalizer.Normalize(v.Axis2Value), StringComparer.Ordinal)]
+                Variants = [.. SizeOrder.Sort(rows[i].Variants, v => v.Axis1Value, v => v.Axis2Value, v => v.Id)]
             };
         }
 
