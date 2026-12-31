@@ -193,6 +193,22 @@ public class BarcodeAllocatorTests
             .Should().BeEquivalentTo(new[] { (fresh, EntityState.Added, 1L), (existing, EntityState.Modified, 5L) });
     }
 
+    /// <summary>Üretimin asıl yolu: sayaç veritabanında ama bu bağlamda izlenmiyor (yeni istek). Dokunuş onu yükleyip
+    /// değişmiş işaretler; yalnız izleyiciye bakan bir dokunuş ikinci sayaç ekler, kayıt <c>PK_BarcodeCounters</c>'a
+    /// çarpardı.</summary>
+    [Fact]
+    public async Task Dokunus_izlenmeyen_kayitli_sayaci_yukleyip_isaretler()
+    {
+        var licenseId = Guid.NewGuid();
+        await using var db = NewDb();
+        db.BarcodeCounters.Add(new BarcodeCounter { LicenseId = licenseId, Next = 5 });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        await new BarcodeAllocator(db).TouchAsync(licenseId, default);
+        var entry = db.ChangeTracker.Entries<BarcodeCounter>().Should().ContainSingle().Subject;
+        (entry.Entity.LicenseId, entry.State, entry.Entity.Next).Should().Be((licenseId, EntityState.Modified, 5L));
+    }
+
     [Fact]
     public async Task Dokunus_ayni_istekteki_ayirmanin_sayacini_kullanir()
     {
@@ -222,7 +238,9 @@ public class BarcodeAllocatorTests
     public void Sayac_bicimi_on_haneli_saf_ascii_sayidir()
     {
         BarcodeAllocator.IsCounterFormat(BarcodeAllocator.Format(7)).Should().BeTrue();
-        foreach (var value in new[] { BarcodeAllocator.Format(7)[1..], BarcodeAllocator.Format(7) + "0", BarcodeAllocator.Format(7)[..9] + "A" })
+        // Son durum ASCII olmayan rakam (U+0660): char.IsDigit tutar, sayaç biçimi tutmaz.
+        foreach (var value in new[] { BarcodeAllocator.Format(7)[1..], BarcodeAllocator.Format(7) + "0", BarcodeAllocator.Format(7)[..9] + "A",
+                     BarcodeAllocator.Format(7)[..9] + "\u0660" })
             BarcodeAllocator.IsCounterFormat(value).Should().BeFalse(value);
     }
 }

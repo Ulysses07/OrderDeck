@@ -171,6 +171,33 @@ public sealed class PanelProductBarcodesTests(ProductBarcodesApiFactory factory)
         (await NextAsync(shop.LicenseId)).Should().Be(7);
     }
 
+    // Satıcı değeri değişir, eski değer başka bedende yok ama hedef satırı da yok (özellikten önce açılmış kart ya da geri
+    // alma penceresinde yazılmamış satır): taşınacak satır olmadığından yeni değer numara alır. Dal "eski satır varsa taşı,
+    // yoksa bir şey yapma"ya daralırsa yeni renk onarım işine kadar satırsız kalır.
+    [Fact]
+    public async Task AdDegisimi_EskiDegerinSatiriYoksa_YeniDegerNumaraAlir()
+    {
+        var shop = await PanelProductCompleteTests.OpenShopAsync(factory);
+        var old = await SeedProductAsync(shop.LicenseId, "ESKI-ETEK", "Örnek Etek", "Renk", AxisRole.Seller);   // özellikten önce açılmış kart
+        var typed = $"EL-{Guid.NewGuid():N}"[..14];                                          // sayaç biçiminde değil: dokunuş yok
+        var size = Guid.NewGuid();
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            db.ProductVariants.Add(new ProductVariant
+            {
+                Id = size, LicenseId = shop.LicenseId, ProductId = old, Axis1Value = "Siyah", Barcode = typed,
+                IsActive = true, CreatedAt = now, UpdatedAt = now,
+            });
+            await db.SaveChangesAsync();
+        }
+        (await RowsAsync(old)).Should().BeEmpty();
+        (await PutVariantAsync(shop.Owner, old, size, "Beyaz", null, true, typed)).StatusCode.Should().Be(HttpStatusCode.OK);
+        (await RowsAsync(old)).Should().Equal(("Renk", "Beyaz", BarcodeAllocator.Format(1)));
+        (await NextAsync(shop.LicenseId)).Should().Be(2);
+    }
+
     // Aynı güncellemede satıcı değeri değişir (eski değer başka bedende sürer: yeni numara ayrılır) ve bedene sayaç
     // biçiminde, sayaçta sıradaki elle değer yazılır. Ayırma o değeri atlar; iki tabloda aynı numara doğmaz. Elle değer
     // ayırmaya verilmeseydi yeni rengin numarası bedeninkine eşit çıkardı; InMemory'de iki tablolu indeks yok, kayıt

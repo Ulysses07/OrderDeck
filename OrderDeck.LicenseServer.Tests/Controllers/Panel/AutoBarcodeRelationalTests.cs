@@ -191,8 +191,8 @@ public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, IT
     public async Task VaryantYarisi_OtomatikVeElleGirilenBarkodAyrilir(bool bulk, bool manual)
     {
         // İzleyici eksenli kartlar: '' hedefleri 1 ve 2'yi aldı, sayaç var; beden eklemek hedef doğurmaz.
-        var first = await CreateAsync("Birinci", withAxis: true, viewer: true);
-        var second = await CreateAsync("İkinci", withAxis: true, viewer: true);
+        var first = await CreateAsync("Örnek Birinci", withAxis: true, viewer: true);
+        var second = await CreateAsync("Örnek İkinci", withAxis: true, viewer: true);
         // Elle değer 10 haneli değil (sayaca dokunmaz) ve iki kartta aynı.
         var typed = $"EL-{Guid.NewGuid():N}"[..14];
 

@@ -415,6 +415,28 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         (await TitleAsync(resp)).Should().Be("barcode-counter-busy");
     }
 
+    // Güncellemede ad değişimi yeni rengin hedef satırını yazarken ürün barkodu tablosunun tekil indeksi çakışır (RCSI'de
+    // sayaç okunduktan sonra eşzamanlı bir ayırma aynı numarayı kaydetti): ekleme uçları gibi tekrar dene der. Yakalama
+    // yalnız sayaca daralırsa bu çakışma 500 olur.
+    [Theory]
+    [InlineData(ProductTargetBarcode.BarcodeIndex)]
+    [InlineData(ProductTargetBarcode.TargetIndex)]
+    public async Task VaryantGuncelleme_AdDegisimi_UrunBarkoduIndeksIhlali_SayacMesgul(string index)
+    {
+        await using var factory = new CounterFaultFactory();
+        var (client, _) = await SeedAsync(factory);
+        var card = await CreateProductAsync(client, "Örnek Elbise", axis1Name: "Renk", axis1Role: 1, axis2Name: "Beden", axis2Role: 2);
+        var made = await client.PostAsJsonAsync($"/api/panel/products/{card.Id}/variants/bulk", new { items = new[]
+            { new { axis1Value = "Siyah", axis2Value = "S", isActive = true }, new { axis1Value = "Siyah", axis2Value = "M", isActive = true } } });
+        var small = (await made.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("variants")[0];
+        factory.Fault.Index = index;
+        factory.Fault.BeforeFailure = () => Task.CompletedTask;
+        var resp = await client.PutAsJsonAsync($"/api/panel/products/{card.Id}/variants/{small.GetProperty("id").GetGuid()}",
+            new { axis1Value = "Beyaz", axis2Value = "S", isActive = true, barcode = small.GetProperty("barcode").GetString() });   // Siyah M'de: Beyaz numara alır
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await TitleAsync(resp)).Should().Be("barcode-counter-busy");
+    }
+
     [Fact]
     public async Task UrunBarkodu_BayrakKapaliyken_YanittaYok_SatirYineYazilir()
     {
@@ -424,6 +446,12 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         using var scope = _factory.Services.CreateScope();
         (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().ProductTargetBarcodes.SingleAsync(t => t.ProductId == product.Id))
             .Barcode.Should().Be(BarcodeAllocator.Format(2));
+
+        // Kayıt yanıtı da alanı taşımaz: yukarıdaki türlü okuma bilinmeyen alanı sessizce düşürür, ham gövdeye bakılır.
+        using var created = await PostProductAsync(client, "Örnek Etek");
+        var raw = await created.Content.ReadAsStringAsync();
+        created.StatusCode.Should().Be(HttpStatusCode.Created, raw);
+        raw.Should().NotContain("productBarcodes");
     }
 
     private sealed class CounterFaultFactory : ApiFactory

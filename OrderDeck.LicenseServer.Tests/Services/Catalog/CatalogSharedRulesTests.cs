@@ -46,8 +46,9 @@ public class CatalogSharedRulesTests
     {
         await using var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var licenseId = Guid.NewGuid();
-        (await NewProductNumbers.AllocateAsync(new BarcodeAllocator(db), licenseId, 4, withProductBarcode: false, default)).VariantBarcodes
-            .Should().Equal(Enumerable.Range(1, 4).Select(n => BarcodeAllocator.Format(n)));
+        var numbers = await NewProductNumbers.AllocateAsync(new BarcodeAllocator(db), licenseId, 4, withProductBarcode: false, default);
+        numbers.VariantBarcodes.Should().Equal(Enumerable.Range(1, 4).Select(n => BarcodeAllocator.Format(n)));
+        numbers.ProductBarcode.Should().BeNull("ürün barkodu istenmedi");
         db.ChangeTracker.Entries<BarcodeCounter>().Should().ContainSingle().Which.Entity.Next.Should().Be(5);
         await FluentActions.Awaiting(() => NewProductNumbers.AllocateAsync(new BarcodeAllocator(db), licenseId, 0, withProductBarcode: false, default)).Should().ThrowAsync<ArgumentOutOfRangeException>();
     }
