@@ -174,16 +174,13 @@ public sealed class PanelProductVariantsController : ControllerBase
         //    kombinasyonu iki kez üretmiş ya da iki farklı yazım aynı değere
         //    normalize olmuş olabilir ("Siyah" / "siyah"). Bu kontrol olmasaydı
         //    hata ancak benzersiz indeksten dönerdi — yani prod'da 500 olarak.
-        for (var i = 0; i < built.Count; i++)
-        for (var j = i + 1; j < built.Count; j++)
-            if (string.Equals(built[i].Axis1ValueNorm, built[j].Axis1ValueNorm,
-                    StringComparison.Ordinal)
-                && string.Equals(built[i].Axis2ValueNorm, built[j].Axis2ValueNorm,
-                    StringComparison.Ordinal))
-                return Problem(title: "duplicate-in-batch",
-                    detail: $"'{Describe(built[j].Axis1Value, built[j].Axis2Value)}' "
-                          + "listede birden fazla kez var.",
-                    statusCode: 409);
+        //    Tarama kuralı yeni ürün ucuyla ortak (VariantValues); metin burada kalır.
+        if (VariantValues.FirstDuplicate(
+                built.Select(b => (b.Axis1ValueNorm, b.Axis2ValueNorm)).ToList()) is { } dup)
+            return Problem(title: "duplicate-in-batch",
+                detail: $"'{Describe(built[dup.Second].Axis1Value, built[dup.Second].Axis2Value)}' "
+                      + "listede birden fazla kez var.",
+                statusCode: 409);
 
         // 3) Var olanlarla çakışma — tekil uçla aynı kural, aynı metot.
         foreach (var segments in built)
@@ -474,8 +471,8 @@ public sealed class PanelProductVariantsController : ControllerBase
             return default;
         }
 
-        var axis1Value = Trim(req.Axis1Value);
-        var axis2Value = Trim(req.Axis2Value);
+        var axis1Value = VariantValues.Trim(req.Axis1Value);
+        var axis2Value = VariantValues.Trim(req.Axis2Value);
 
         if (axis1Value is null || (product.Axis2Name is not null && axis2Value is null))
         {
@@ -492,13 +489,13 @@ public sealed class PanelProductVariantsController : ControllerBase
         }
 
         // Normalleştirici arama, benzersizlik ve canlı eşleştirme ile ORTAK
-        // (SearchNormalizer): kopyası yazılsaydı tanımlar zamanla ayrışırdı.
-        // Kolonun kendisi SaveChanges zincirinde de aynı fonksiyonla doluyor;
-        // buradaki hesap yalnız ÖN kontrol sorgusu için.
+        // (VariantValues.Normalize → SearchNormalizer): kopyası yazılsaydı
+        // tanımlar zamanla ayrışırdı. Kolonun kendisi SaveChanges zincirinde de
+        // aynı fonksiyonla doluyor; buradaki hesap yalnız ÖN kontrol sorgusu için.
         return new Segments(
             axis1Value, axis2Value,
-            SearchNormalizer.Normalize(axis1Value),
-            SearchNormalizer.Normalize(axis2Value));
+            VariantValues.Normalize(axis1Value),
+            VariantValues.Normalize(axis2Value));
     }
 
     /// <summary>
@@ -692,8 +689,23 @@ internal static class CatalogWriteConflict
 
     public static bool Barcode(DbUpdateException ex) => Violates(ex, "IX_ProductVariants_LicenseId_Barcode");
 
-    public static bool Variant(DbUpdateException ex) =>
-        Barcode(ex) || Violates(ex, "IX_ProductVariants_ProductId_Axis1ValueNorm_Axis2ValueNorm");
+    public static bool Variant(DbUpdateException ex) => Barcode(ex) || VariantAxisKey(ex);
+
+    /// <summary>Kartta iki beden aynı sayıldı: eksen değerlerinin normalize benzersiz indeksi.</summary>
+    public static bool VariantAxisKey(DbUpdateException ex) =>
+        Violates(ex, "IX_ProductVariants_ProductId_Axis1ValueNorm_Axis2ValueNorm");
+
+    /// <summary>Yayın kodu lisansta alınmış: normalize kodun benzersiz indeksi (tek ekran kaydı).</summary>
+    public static bool BroadcastCode(DbUpdateException ex) => Violates(ex, "IX_ProductBroadcastCodes_LicenseId_CodeNormalized");
+
+    /// <summary>Fotoğraf anahtarı başka bir satırda: anahtarın benzersiz indeksi (tek ekran kaydı).</summary>
+    public static bool PhotoKey(DbUpdateException ex) => Violates(ex, "IX_ProductPhotos_ObjectKey");
+
+    /// <summary>Kart kimliği alınmış: aynı kimlikle eşzamanlı ya da başka lisansta yazılmış bir kart (tek ekran kaydı).</summary>
+    public static bool ProductKey(DbUpdateException ex) => Violates(ex, "PK_Products");
+
+    /// <summary>İstek günlüğünde aynı <c>CommandId</c> alınmış (tek ekran kaydının kimliği).</summary>
+    public static bool CommandLogKey(DbUpdateException ex) => Violates(ex, "PK_SalesCommandLogs");
 
     private static bool Violates(DbUpdateException ex, string index) =>
         ex.InnerException is Microsoft.Data.SqlClient.SqlException { Number: 2601 or 2627 } sql

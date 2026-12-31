@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
 using FluentAssertions.Execution;
@@ -114,6 +115,43 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
 
         var other = await SeedAsync();
         (await other.Client.GetAsync(url)).StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    [Fact]
+    public async Task SayimGoruntusu_SatirlarBedenSirasinda_SurumKimlikSirasiyla()
+    {
+        var s = await SeedAsync();
+        var productId = Guid.NewGuid();
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.Order().ToArray();
+        var values = new Dictionary<Guid, string> { [ids[0]] = "XL", [ids[1]] = "S", [ids[2]] = "M" };
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            db.Products.Add(new Product { Id = productId, LicenseId = s.LicenseId, Code = "SK90001", Name = "Örnek Elbise",
+                DefaultPrice = 100m, Axis1Name = "Beden", Axis1Role = AxisRole.Viewer, CreatedAt = now, UpdatedAt = now });
+            foreach (var (id, value) in values)
+                db.ProductVariants.Add(new ProductVariant { Id = id, LicenseId = s.LicenseId, ProductId = productId,
+                    Axis1Value = value, Barcode = $"b-{id:N}", CreatedAt = now, UpdatedAt = now });
+            await db.SaveChangesAsync();
+        }
+
+        var image = await s.Client.GetFromJsonAsync<JsonElement>($"/api/panel/stock/count-context?productId={productId}");
+
+        // Sürüm sıralamadan önceki formülle aynı (CountSnapshot.cs:85, 93-99): değişkenler kimlik sırasında.
+        // Satır sırasından önce sınanır: kırmızı koşuda da çalışır ve bugünkü kodla geçer.
+        var variants = ids.Select(id => new CountSnapshot.Variant(id, values[id], null, true, 0, default)).ToArray();
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            licenseId = s.LicenseId, productId, Name = "Örnek Elbise", IsArchived = false,
+            Axis1Name = (string?)"Beden", Axis1Role = (AxisRole?)AxisRole.Viewer, Axis2Name = (string?)null, Axis2Role = (AxisRole?)null,
+            general = 0, generalSales = default(CountSnapshot.SalesCounts), variants, movementCount = 0L,
+        });
+        image.GetProperty("version").GetString().Should().Be(Convert.ToHexString(SHA256.HashData(bytes)));
+
+        var rows = image.GetProperty("rows").EnumerateArray().ToArray();
+        rows[0].GetProperty("productVariantId").ValueKind.Should().Be(JsonValueKind.Null);
+        rows.Skip(1).Select(r => r.GetProperty("axisValues")[0].GetString()).Should().Equal("S", "M", "XL");
     }
 
     [Fact]
@@ -325,6 +363,14 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
     {
         using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
         return doc.RootElement.TryGetProperty("detail", out var d) ? d.GetString() : null;
+    }
+
+    /// <summary>Durum, <c>title</c> ve <c>detail</c> birebir.</summary>
+    private static async Task ExpectAsync(HttpResponseMessage resp, int status, string title, string detail)
+    {
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        var actualTitle = doc.RootElement.TryGetProperty("title", out var t) ? t.GetString() : null;
+        ((int)resp.StatusCode, actualTitle, await DetailAsync(resp)).Should().Be((status, title, detail));
     }
 
     private static async Task<int> BalanceOfAsync(HttpClient client, Guid productId, Guid? variantId)
@@ -668,6 +714,25 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
         entry.RequestId.Should().Be(request.requestId);
         entry.ProductVariantId.Should().Be(s.VariantId);
         entry.Quantity.Should().Be(12);
+    }
+
+    [Fact]
+    public async Task Giris_SatirVeYanitDegismez()
+    {
+        var s = await SeedAsync();
+        var requestId = Guid.NewGuid();
+        var resp = await s.Client.PostAsJsonAsync("/api/panel/stock/entries",
+            new { productId = s.ProductId, productVariantId = s.VariantId, quantity = 3, note = "irsaliye", requestId });
+        resp.StatusCode.Should().Be(HttpStatusCode.Created);
+        (await resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("quantity").GetInt32().Should().Be(3);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var row = scope.ServiceProvider.GetRequiredService<LicenseDbContext>().StockMovements.Single(m => m.RequestId == requestId);
+            (row.Reason, row.Note, row.ProductVariantId, row.CreatedByOperatorId, row.OccurredAt)
+                .Should().Be((StockMovementReason.Entry, "irsaliye", (Guid?)s.VariantId, (Guid?)null, row.CreatedAt));
+        }
+        var empty = await s.Client.PostAsJsonAsync("/api/panel/stock/entries", new { productId = s.ProductId, quantity = 1, requestId = Guid.Empty });
+        await ExpectAsync(empty, 400, "invalid-request-id", "İstek kimliği boş olamaz.");
     }
 
     [Fact]

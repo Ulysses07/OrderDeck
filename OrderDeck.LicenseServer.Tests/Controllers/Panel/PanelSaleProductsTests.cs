@@ -102,7 +102,7 @@ public sealed class PanelSaleProductsTests(SqlServerContainerFixture sql)
 
         foreach (var client in new[] { owner, ordersOnly })
         {
-            // SK kodu: tam ürün, satış alanlarıyla; pasif varyant listede yok, sıra eksen değerine göre.
+            // SK kodu: tam ürün, satış alanlarıyla; pasif varyant listede yok, sıra beden kuralına göre.
             var (byCode, raw) = await SearchAsync(client, customer, "SK00101");
             var hit = byCode.Should().ContainSingle("öbür lisansın ve yabancı hesabın aynı kodu gelmez").Subject;
             FieldsOf(hit).Should().BeEquivalentTo(ProductFields);
@@ -116,8 +116,8 @@ public sealed class PanelSaleProductsTests(SqlServerContainerFixture sql)
             hit.GetProperty("matchedVariantId").ValueKind.Should().Be(JsonValueKind.Null);
             var variants = hit.GetProperty("variants").EnumerateArray().ToList();
             foreach (var variant in variants) FieldsOf(variant).Should().BeEquivalentTo(VariantFields);
-            variants.Select(v => v.GetProperty("id").GetGuid()).Should().Equal(medium.Id, small.Id);
-            variants.Select(v => v.GetProperty("axis1Value").GetString()).Should().Equal("M", "S");
+            variants.Select(v => v.GetProperty("id").GetGuid()).Should().Equal(small.Id, medium.Id);
+            variants.Select(v => v.GetProperty("axis1Value").GetString()).Should().Equal("S", "M");
             variants.Should().OnlyContain(v => v.GetProperty("axis2Value").ValueKind == JsonValueKind.Null);
 
             // Ham yanıtta maliyet, raf, kategori ve barkod yok: ne alan adı ne değeri.
@@ -139,14 +139,14 @@ public sealed class PanelSaleProductsTests(SqlServerContainerFixture sql)
             scanned.GetProperty("id").GetGuid().Should().Be(cardigan.Id);
             scanned.GetProperty("matchedVariantId").GetGuid().Should().Be(medium.Id);
             scanned.GetProperty("variants").EnumerateArray().Select(v => v.GetProperty("id").GetGuid())
-                .Should().Equal(medium.Id, small.Id);
+                .Should().Equal(small.Id, medium.Id);
 
             // Pasif varyantın barkodu: ürün aynı kuralla bulunur ama pasif varyant ne listede ne seçili.
             var (byInactive, _) = await SearchAsync(client, customer, large.Barcode);
             var inactiveHit = byInactive.Should().ContainSingle().Subject;
             inactiveHit.GetProperty("matchedVariantId").ValueKind.Should().Be(JsonValueKind.Null);
             inactiveHit.GetProperty("variants").EnumerateArray().Select(v => v.GetProperty("id").GetGuid())
-                .Should().Equal(medium.Id, small.Id);
+                .Should().Equal(small.Id, medium.Id);
 
             // Eksensiz ürün: varyant dizisi boş, barkodla bulunsa da varyant seçilmez.
             foreach (var term in new[] { "ipek şal", shawlVariant.Barcode })
