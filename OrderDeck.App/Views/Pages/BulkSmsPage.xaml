@@ -47,6 +47,19 @@
             </TextBlock>
         </DockPanel>
 
+        <!-- Sunucunun göndereceği tam metin (ibare, kimlik ve ret satırıyla).
+             TextBox değil: OD.TextBox'ın çift dolgusu yerleşimi bozuyor.
+             Yükseklik sınırlı ki uzun metin geçmişi ekrandan itmesin. -->
+        <StackPanel DockPanel.Dock="Top" Margin="{StaticResource OD.Pad.Top4}"
+                    Visibility="{Binding FinalMessage, Converter={StaticResource NullToCollapsedConverter}}">
+            <TextBlock Text="Gidecek metin" Style="{StaticResource OD.Text.Label}"/>
+            <ScrollViewer MaxHeight="120" VerticalScrollBarVisibility="Auto">
+                <TextBlock Text="{Binding FinalMessage}"
+                           Style="{StaticResource OD.Text.Hint}"
+                           TextWrapping="Wrap"/>
+            </ScrollViewer>
+        </StackPanel>
+
         <!-- Durum / hata -->
         <StackPanel DockPanel.Dock="Top" Margin="{StaticResource OD.Pad.Top4}">
             <TextBlock Text="{Binding StatusMessage}"

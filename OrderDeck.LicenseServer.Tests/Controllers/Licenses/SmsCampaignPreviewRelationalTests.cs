@@ -59,7 +59,8 @@ public sealed class SmsCampaignPreviewRelationalTests : IAsyncLifetime
             "RET, doğrulanmamış, İYS RET ve başka marka sayılmamalı");
         body.SegmentsPerMessage.Should().Be(1);
         body.TotalCredits.Should().Be(2);
-        body.Sufficient.Should().BeTrue("doğrulanmış Netgsm hesabı var");
+        body.Sufficient.Should().BeTrue(
+            "doğrulanmış Netgsm hesabı ve markasında gönderici kimliği var (kimlik sorgusu da SQL'e çevrildi)");
     }
 
     private async Task<Guid> SeedAsync(Guid customerId)
@@ -88,7 +89,7 @@ public sealed class SmsCampaignPreviewRelationalTests : IAsyncLifetime
         AddIys(db, brandCode + "9", IysConsentStatus.Onay, IysConsentStatus.Onay);
 
         var accounts = scope.ServiceProvider.GetRequiredService<NetgsmAccountService>();
-        db.NetgsmAccounts.Add(new NetgsmAccount
+        var account = new NetgsmAccount
         {
             Id = Guid.NewGuid(),
             LicenseId = license.Id,
@@ -100,8 +101,12 @@ public sealed class SmsCampaignPreviewRelationalTests : IAsyncLifetime
             Status = NetgsmAccountStatus.Verified,
             CreatedAt = DateTimeOffset.UtcNow,
             UpdatedAt = DateTimeOffset.UtcNow,
-        });
+        };
+        db.NetgsmAccounts.Add(account);
         await db.SaveChangesAsync();
+        // Gönderici kimliği (m.8): önizleme onu hesap üzerinden çözer. Hesap
+        // satırı önce yazılır: kimlik ona yabancı anahtarla bağlı.
+        await SmsSenderIdentitySeed.AddAsync(db, account.Id, brandCode);
         return license.Id;
     }
 

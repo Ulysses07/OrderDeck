@@ -48,6 +48,9 @@ public sealed partial class BulkSmsViewModel : ViewModelBase
     [ObservableProperty] private int _segments;
     [ObservableProperty] private int _totalCredits;
 
+    /// <summary>Sunucunun kurduğu, gidecek tam SMS metni (önizlemeden).</summary>
+    [ObservableProperty] private string? _finalMessage;
+
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(PreviewCommand))]
     [NotifyCanExecuteChangedFor(nameof(SendCommand))]
@@ -78,6 +81,7 @@ public sealed partial class BulkSmsViewModel : ViewModelBase
         CharCount = value?.Length ?? 0;
         // Mesaj değişince önizleme geçersiz → tekrar "Önizle" gerekir.
         PreviewDone = false;
+        FinalMessage = null;
         // Yeni içerik = yeni kampanya; eski gönderimin anahtarı taşınmaz.
         _pendingSendRequestId = null;
     }
@@ -143,23 +147,34 @@ public sealed partial class BulkSmsViewModel : ViewModelBase
         IsBusy = true;
         ErrorMessage = null;
         StatusMessage = null;
+        FinalMessage = null;
         try
         {
             var licenseId = await ResolveLicenseIdAsync(CancellationToken.None);
             if (licenseId is null) { ErrorMessage = "Aktif lisans bulunamadı."; return; }
 
+            var body = MessageBody.Trim();
             var resp = await _api.PreviewSmsCampaignAsync(
-                licenseId.Value, new SmsPreviewRequest(MessageBody.Trim()), CancellationToken.None);
+                licenseId.Value, new SmsPreviewRequest(body), CancellationToken.None);
+            // Yanıt yoldayken gövde düzenlendiyse bu önizleme eski metnin.
+            if (MessageBody.Trim() != body) return;
 
             RecipientCount = resp.RecipientCount;
             Segments = resp.SegmentsPerMessage;
             TotalCredits = resp.TotalCredits;
             Sufficient = resp.Sufficient;
+            FinalMessage = resp.FinalMessage;
             PreviewDone = true;
 
-            if (resp.RecipientCount == 0)
+            // Engel alıcı sayısından önce: doğrulanmış gönderici yokken sunucu
+            // alıcıyı 0 döner, asıl eksik "müşteri yok" değil kurulumdur.
+            if (resp.Blocker == "netgsm-account-missing")
+                StatusMessage = "Netgsm kurulumu doğrulanmamış — panelden Netgsm bilgilerini girip doğrulayın. Gönderim o zamana dek kapalı.";
+            else if (resp.Blocker == "sms-sender-identity-missing")
+                StatusMessage = "SMS'te görünecek işletme bilgileri eksik — panelde Netgsm kurulum ekranından girin. Gönderim o zamana dek kapalı.";
+            else if (resp.RecipientCount == 0)
                 StatusMessage = "SMS izinli, bağlı ve telefonu olan müşteri yok.";
-            else if (!resp.Sufficient)
+            else if (!resp.Sufficient) // engel alanı göndermeyen eski sunucu
                 StatusMessage = "Netgsm kurulumu doğrulanmamış — panelden Netgsm bilgilerini girip doğrulayın. Gönderim o zamana dek kapalı.";
             else
                 StatusMessage = $"{resp.RecipientCount} alıcı × {resp.SegmentsPerMessage} segment = {resp.TotalCredits} SMS.";

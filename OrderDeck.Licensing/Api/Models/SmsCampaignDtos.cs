@@ -8,12 +8,17 @@ public sealed record SmsPreviewRequest(string MessageBody);
 /// <summary>`Sufficient` = Netgsm kurulumu doğrulanmış mı (server alan adını
 /// eski istemciler için koruyor); `CreditsRemaining` JSON'da hâlâ gelir, artık
 /// parse edilmez (bilinmeyen alanlar yok sayılır). `TotalCredits` = alıcı ×
-/// segment (Netgsm segment başına ücretlendirir; "kaça mal olur" göstergesi).</summary>
+/// segment (Netgsm segment başına ücretlendirir; "kaça mal olur" göstergesi).
+/// `Blocker` = gönderimi kapatan eksik ("netgsm-account-missing" |
+/// "sms-sender-identity-missing"); doluyken `Sufficient` false gelir.
+/// `FinalMessage` = sunucunun göndereceği tam metin (ret kodu yer tutucu).</summary>
 public sealed record SmsPreviewResponse(
     int RecipientCount,
     int SegmentsPerMessage,
     int TotalCredits,
-    bool Sufficient);
+    bool Sufficient,
+    string? Blocker = null,
+    string? FinalMessage = null);
 
 /// <summary>ClientRequestId (F09): gönderim eylemi başına üretilen idempotency
 /// anahtarı. Resilience handler'ın retry'ı veya kullanıcı tekrar denemesi aynı

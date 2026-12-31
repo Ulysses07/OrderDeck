@@ -114,6 +114,36 @@ public sealed class IysDepartureRetentionJobTests : IClassFixture<ApiFactory>
     }
 
     [Fact]
+    public async Task Faz1_hesapla_kimlik_de_silinir_ve_imha_kaydi_yazilir()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var accounts = scope.ServiceProvider.GetRequiredService<NetgsmAccountService>();
+        var (licenseId, accountId, brand) = await SeedDepartedAsync(db, accounts,
+            DateTimeOffset.UtcNow.AddDays(-31));
+        await SmsSenderIdentitySeed.AddAsync(db, accountId, brand);
+        // Kimlik satırı işin bağlamında izlenmesin: InMemory yalnız izlenen
+        // bağımlıları kaskad siler, üretimde iş onu hiç yüklememiş olur.
+        db.ChangeTracker.Clear();
+
+        var job = new IysDepartureRetentionJob(db,
+            NullLogger<IysDepartureRetentionJob>.Instance);
+        await job.RunAsync(CancellationToken.None);
+
+        using var verify = _factory.Services.CreateScope();
+        var vdb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await vdb.SmsSenderIdentities.AnyAsync(i => i.NetgsmAccountId == accountId))
+            .Should().BeFalse("esnafta kimlik kişisel veri — hesapla birlikte gider");
+        var record = await vdb.DataDestructionRecords
+            .SingleAsync(r => r.LicenseId == licenseId && r.Target == "SmsSenderIdentities");
+        record.RowCount.Should().Be(1);
+        record.Action.Should().Be(DataDestruction.Actions.Deleted);
+        record.Trigger.Should().Be(DataDestruction.Triggers.Retention);
+        record.Actor.Should().Be(DataDestruction.SystemActor);
+        record.Criterion.Should().Be("ayrılış+30 gün, Netgsm hesabıyla birlikte");
+    }
+
+    [Fact]
     public async Task Otuz_gun_dolmadan_hicbir_sey_silinmez()
     {
         using var scope = _factory.Services.CreateScope();

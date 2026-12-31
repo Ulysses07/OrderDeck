@@ -70,10 +70,14 @@ public sealed class SmsOptOutLinks
 
     public string Compose(string body, string code) => body + "\n" + Line(code);
 
+    /// <summary><see cref="Compose"/> ile aynı metin, gerçek kod yerine aynı
+    /// uzunlukta yer tutucuyla: önizlemede gösterilir.</summary>
+    public string ComposePreview(string body) => Compose(body, SampleCode);
+
     /// <summary>Gönderimde gidecek metnin (gövde + satır) segment sayısı.
     /// Önizleme ve kampanya açılışı bunu kullanır; yayıncı gerçek maliyeti
     /// görür.</summary>
-    public int SegmentsFor(string body) => SmsSegmentCalculator.Segments(Compose(body, SampleCode));
+    public int SegmentsFor(string body) => SmsSegmentCalculator.Segments(ComposePreview(body));
 
     private static string HostOf(string baseUrl)
     {

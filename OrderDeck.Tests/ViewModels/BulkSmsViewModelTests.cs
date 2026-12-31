@@ -227,6 +227,112 @@ public sealed class BulkSmsViewModelTests
             "kurulum doğrulanmadan gönderim kapalı");
     }
 
+    private const string FinalText =
+        "Kampanya: selam\nMERSIS:0XXXXXXXXXXXXXXX Tel:0XXXXXXXXXX\nRet: https://test.local/ret/XXXXXXXX";
+
+    private static (BulkSmsViewModel Vm, List<(HttpMethod Method, string Path, string? Body)> Requests)
+        BuildPreview(bool sufficient, string? blocker, string? finalMessage, int recipientCount = 5) =>
+        Build(req =>
+        {
+            var path = req.RequestUri!.PathAndQuery;
+            if (path.StartsWith("/api/v1/me/licenses"))
+                return FakeHttpMessageHandler.Json(200, LicensesJson());
+            if (req.Method == HttpMethod.Post && path.EndsWith("/sms-campaigns/preview"))
+                return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new
+                {
+                    recipientCount,
+                    segmentsPerMessage = 1,
+                    totalCredits = 5,
+                    creditsRemaining = 0,
+                    sufficient,
+                    blocker,
+                    finalMessage,
+                }));
+            return FakeHttpMessageHandler.Json(404, "{}");
+        });
+
+    [Fact]
+    public async Task Onizleme_final_message_gosterilir()
+    {
+        var (vm, _) = BuildPreview(sufficient: true, blocker: null, finalMessage: FinalText);
+
+        await vm.PreviewCommand.ExecuteAsync(null);
+
+        vm.FinalMessage.Should().Be(FinalText);
+        vm.SendCommand.CanExecute(null).Should().BeTrue();
+    }
+
+    /// <summary>Kimlik eksikse uyarı Netgsm doğrulamasına değil işletme
+    /// bilgilerine işaret etmeli; Gönder kapalı kalmalı.</summary>
+    [Fact]
+    public async Task Onizleme_kimlik_eksik_uyarisi()
+    {
+        var (vm, _) = BuildPreview(
+            sufficient: false, blocker: "sms-sender-identity-missing", finalMessage: null);
+
+        await vm.PreviewCommand.ExecuteAsync(null);
+
+        vm.StatusMessage.Should().Contain("işletme bilgileri");
+        vm.SendCommand.CanExecute(null).Should().BeFalse();
+    }
+
+    /// <summary>Netgsm hesabı yokken sunucu alıcıyı 0 döner; uyarı yine
+    /// kurulumu göstermeli, "müşteri yok" dememeli.</summary>
+    [Fact]
+    public async Task Onizleme_netgsm_eksik_uyarisi()
+    {
+        var (vm, _) = BuildPreview(
+            sufficient: false, blocker: "netgsm-account-missing", finalMessage: null, recipientCount: 0);
+
+        await vm.PreviewCommand.ExecuteAsync(null);
+
+        vm.StatusMessage.Should().Contain("Netgsm kurulumu doğrulanmamış");
+        vm.SendCommand.CanExecute(null).Should().BeFalse();
+    }
+
+    /// <summary>Önizleme yoldayken gövde değişirse gelen yanıt eski metnindir:
+    /// yeni gövdeye uygulanmamalı.</summary>
+    [Fact]
+    public async Task Gec_gelen_onizleme_yeni_metne_uygulanmaz()
+    {
+        BulkSmsViewModel? vm = null;
+        (vm, _) = Build(req =>
+        {
+            var path = req.RequestUri!.PathAndQuery;
+            if (path.StartsWith("/api/v1/me/licenses"))
+                return FakeHttpMessageHandler.Json(200, LicensesJson());
+            vm!.MessageBody = "Başka bir mesaj";
+            return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new
+            {
+                recipientCount = 5,
+                segmentsPerMessage = 1,
+                totalCredits = 5,
+                creditsRemaining = 0,
+                sufficient = true,
+                finalMessage = FinalText,
+            }));
+        });
+
+        await vm.PreviewCommand.ExecuteAsync(null);
+
+        vm.PreviewDone.Should().BeFalse();
+        vm.FinalMessage.Should().BeNull();
+        vm.StatusMessage.Should().BeNull();
+        vm.ErrorMessage.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Mesaj_degisince_final_message_temizlenir()
+    {
+        var (vm, _) = BuildPreview(sufficient: true, blocker: null, finalMessage: FinalText);
+        await vm.PreviewCommand.ExecuteAsync(null);
+        vm.FinalMessage.Should().NotBeNull();
+
+        vm.MessageBody = "Başka bir mesaj";
+
+        vm.FinalMessage.Should().BeNull("eski metin yeni gövdeye ait değil");
+    }
+
     /// <summary>§3.3: İYS reddi yüzünden atlanan alıcılar geçmiş satırında
     /// görünmeli; kredi iadesi etiketi DTO ile birlikte gitti.</summary>
     [Fact]

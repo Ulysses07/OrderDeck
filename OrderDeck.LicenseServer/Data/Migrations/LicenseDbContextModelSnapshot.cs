@@ -4105,15 +4105,27 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasMaxLength(2000)
                         .HasColumnType("nvarchar(2000)");
 
+                    b.Property<string>("NatureLabel")
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
                     b.Property<int>("RecipientCount")
                         .HasColumnType("int");
 
                     b.Property<int>("SegmentsPerMessage")
                         .HasColumnType("int");
 
+                    b.Property<string>("SenderBrandCode")
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
                     b.Property<string>("SenderHeader")
                         .HasMaxLength(11)
                         .HasColumnType("nvarchar(11)");
+
+                    b.Property<string>("SenderIdentityLine")
+                        .HasMaxLength(120)
+                        .HasColumnType("nvarchar(120)");
 
                     b.Property<string>("Status")
                         .IsRequired()
@@ -4185,6 +4197,53 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasFilter("[OptOutCode] IS NOT NULL");
 
                     b.ToTable("SmsCampaignRecipients");
+                });
+
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.SmsSenderIdentity", b =>
+                {
+                    b.Property<Guid>("NetgsmAccountId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("BrandCode")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
+                    b.Property<string>("ContactPhone")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
+                    b.Property<string>("FullName")
+                        .HasMaxLength(50)
+                        .HasColumnType("nvarchar(50)");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
+                    b.Property<string>("MersisNo")
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
+                    b.Property<string>("TcknProtected")
+                        .HasMaxLength(512)
+                        .HasColumnType("nvarchar(512)");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("Vkn")
+                        .HasMaxLength(10)
+                        .HasColumnType("nvarchar(10)");
+
+                    b.HasKey("NetgsmAccountId");
+
+                    b.ToTable("SmsSenderIdentities", t =>
+                        {
+                            t.HasCheckConstraint("CK_SmsSenderIdentities_Kind", "([Kind] = N'Tacir' AND [MersisNo] IS NOT NULL) OR ([Kind] = N'Esnaf' AND [FullName] IS NOT NULL AND ([Vkn] IS NOT NULL OR [TcknProtected] IS NOT NULL))");
+                        });
                 });
 
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.StockMovement", b =>
@@ -5796,6 +5855,17 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .IsRequired();
 
                     b.Navigation("Campaign");
+                });
+
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.SmsSenderIdentity", b =>
+                {
+                    b.HasOne("OrderDeck.LicenseServer.Domain.NetgsmAccount", "NetgsmAccount")
+                        .WithOne()
+                        .HasForeignKey("OrderDeck.LicenseServer.Domain.SmsSenderIdentity", "NetgsmAccountId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("NetgsmAccount");
                 });
 
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.StockMovement", b =>

@@ -106,6 +106,12 @@ public sealed class SmsCampaignPauseTests : IClassFixture<HookedApiFactory>
             Status = "pending",
             SegmentsPerMessage = 1,
             RecipientCount = phones.Length,
+            // m.8 kopyaları açılışta yazılır (marka = hesabın markası); kopyasız
+            // ya da başka markalı kampanya ilk alıcıdan önce duraklar
+            // (SmsCampaignM8SendTests).
+            NatureLabel = CampaignSmsText.NatureLabel,
+            SenderIdentityLine = SmsSenderIdentitySeed.NewLine(),
+            SenderBrandCode = brandCode,
             CreatedAt = DateTimeOffset.UtcNow,
         });
         foreach (var p in phones)

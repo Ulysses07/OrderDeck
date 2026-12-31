@@ -12,7 +12,8 @@ namespace OrderDeck.LicenseServer.Services.Iys;
 ///
 /// Faz 1 — 30 günü dolan Disabled hesaplar: marka başka canlı hesapta
 /// yaşamıyorsa IysConsent satırları silinir ve NetgsmDeparture takvim kaydı
-/// açılır; hesap satırı her durumda silinir.
+/// açılır; hesap satırı her durumda silinir, SMS gönderici kimliği de onunla
+/// (imha kaydı aynı kayıtta yazılır).
 /// Faz 2 — hesabı hiç kalmamış YETİM markaların onayları: son onay hareketi
 /// üzerinden 30 günlük ödemsiz süre dolunca silinir + takvim kaydı açılır
 /// (LicenseId olay izinden best-effort geri kazanılır).
@@ -39,6 +40,7 @@ public sealed class IysDepartureRetentionJob
     // İmha kaydının (DataDestructionRecords) ölçütü — kişisel veri, marka kodu yok.
     private const string BrandProofCriterion = "ayrılış+3 yıl (6563 m.13), marka dönemi";
     private const string NoBrandProofCriterion = "lisansın silinişi+3 yıl (6563 m.13), markasız dönem";
+    private const string SenderIdentityCriterion = "ayrılış+30 gün, Netgsm hesabıyla birlikte";
 
     private readonly LicenseDbContext _db;
     private readonly ILogger<IysDepartureRetentionJob> _log;
@@ -115,6 +117,16 @@ public sealed class IysDepartureRetentionJob
                         ConsentsDeletedAt = now,
                     });
                 }
+
+                // Gönderici kimliği (esnafta ad ve VKN/TCKN) hesapla birlikte gider.
+                // SQL Server'da FK kaskadı da silerdi; InMemory yalnız izlenen
+                // bağımlıları kaskad siler, imha kaydı da satır sayısını ister.
+                var identities = await _db.SmsSenderIdentities
+                    .Where(i => i.NetgsmAccountId == acc.Id).ToListAsync(ct);
+                _db.SmsSenderIdentities.RemoveRange(identities);
+                DataDestruction.Record(_db, acc.LicenseId, "SmsSenderIdentities",
+                    DataDestruction.Actions.Deleted, identities.Count, SenderIdentityCriterion,
+                    DataDestruction.Triggers.Retention, DataDestruction.SystemActor);
 
                 var (accountId, brandCode) = (acc.Id, acc.BrandCode);
                 _db.NetgsmAccounts.Remove(acc);
