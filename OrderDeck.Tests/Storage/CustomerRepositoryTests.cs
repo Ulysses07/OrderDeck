@@ -1108,4 +1108,43 @@ public class CustomerRepositoryTests
         terms.Should().ContainKey(alias);
         terms[alias].Texts.Should().Contain(new[] { "form_hesabi", "b_hesap" });
     }
+
+    // ---- Şirket adına fatura bloğu (spec 2026-12-23 §8, plan Görev 6) ----
+
+    [Fact]
+    public void GetById_fatura_blogunu_ve_damgasini_okur()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var repo = new CustomerRepository(db);
+        var withBlock = InsertMember(repo, "instagram", "ornek_hesap");
+        var removed = InsertMember(repo, "instagram", "ornekhesap");
+        var none = InsertMember(repo, "tiktok", "ornek_hesap");
+        var vkn = TestVkn.StartingWithZero();
+        using (var conn = db.Open())
+        {
+            conn.Execute(@"UPDATE Customer
+                              SET InvoiceTitle = ' Örnek Tekstil Ltd. Şti. ', InvoiceTaxNumber = @vkn,
+                                  InvoiceTaxOffice = 'Kadıköy', InvoiceEInvoiceDeclared = 1, InvoiceAddressSameAsShipping = 0,
+                                  InvoiceCity = 'İzmir', InvoiceDistrict = 'Konak', InvoiceAddress = 'Atatürk Cd. 1',
+                                  InvoiceChangedAt = 4200
+                            WHERE Id = @withBlock", new { vkn, withBlock });
+            // Kaldırılmış blok: sekiz parça boş, damga kalır.
+            conn.Execute("UPDATE Customer SET InvoiceChangedAt = 4300 WHERE Id = @removed", new { removed });
+        }
+
+        var c = repo.GetById(withBlock)!;
+        c.Invoice.Should().Be(new InvoiceBlock("Örnek Tekstil Ltd. Şti.", vkn, "Kadıköy",
+            EInvoiceDeclared: true, AddressSameAsShipping: false, City: "İzmir", District: "Konak", Address: "Atatürk Cd. 1"));
+        c.Invoice!.TaxNumber.Should().StartWith("0", "vergi no metindir: baştaki sıfır korunur");
+        c.InvoiceChangedAt.Should().Be(4200);
+
+        var r = repo.GetById(removed)!;
+        r.Invoice.Should().BeNull();
+        r.InvoiceChangedAt.Should().Be(4300, "damgalı boş blok bir değerdir: kaldırılmış");
+
+        var n = repo.GetById(none)!;
+        n.Invoice.Should().BeNull();
+        n.InvoiceChangedAt.Should().BeNull();
+    }
 }

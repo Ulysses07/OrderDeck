@@ -20,6 +20,11 @@ namespace OrderDeck.Core.Customers;
 /// sunucu eşit damgada İLK GELENİ tutar, istemci sunucudan inen satırda eşit damgalı farklı
 /// değeri alır — bütün bilgisayarlar sunucunun değerine yakınsar. Yoksa aynı formu haberleşmeden
 /// işleyen iki bilgisayarın farklı türettiği grup eşit damgayla kalıcı ayrışırdı.</para>
+///
+/// <para><b>Fatura bloğu</b> (şirket adına fatura, spec 2026-12-23 §9; plan Görev 8) sunucunun blok biriminin birebir
+/// aynasıdır: damgalı ve daha yeni blok sekiz parçasıyla BÜTÜN yazılır (vergi nosu boşsa sekizi de boşalır — kaldırma),
+/// damgasız blok yalnız damgasız ve vergi nosu boş hedefi bütün doldurur; karışık blok yoktur. Eşit damgada vergi nosuz
+/// gelen blok yerel bloğu silmez (TCKN S13 aynası).</para>
 /// </summary>
 public static class CustomerUnitMerge
 {
@@ -27,7 +32,8 @@ public static class CustomerUnitMerge
     // karşılaştırmasında: sunucu yazarken kırpar, yerel kırpmaz; kendi değerinin kırpılmış
     // yankısı "farklı" sayılmamalı (yoksa yerel uzun not kırpılırdı).
     private const int NameMax = 200, GroupIdMax = 64, PhoneMax = 20, AddressMax = 500,
-        CityMax = 64, EmailMax = 254, NotesMax = 2000, ReasonMax = 500;
+        CityMax = 64, EmailMax = 254, NotesMax = 2000, ReasonMax = 500,
+        InvoiceTitleMax = 200, TaxOfficeMax = 100;
 
     /// <param name="incomingWinsTie">Sunucudan inen satır yerel satıra uygulanırken TRUE (C4
     /// <c>ApplyServerCustomer</c>): eşit damgada değer farklıysa gelen (sunucunun) değer yazılır,
@@ -106,7 +112,17 @@ public static class CustomerUnitMerge
           | Unit(f.NotesChangedAt, t.NotesChangedAt, at => t.NotesChangedAt = at,
                 write: () => t.Notes = Norm(f.Notes),
                 fill: () => Fill(t.Notes, f.Notes, v => t.Notes = v),
-                tieDiffers: tie && !SameAsServer(t.Notes, f.Notes, NotesMax));
+                tieDiffers: tie && !SameAsServer(t.Notes, f.Notes, NotesMax))
+          | Unit(f.InvoiceChangedAt, t.InvoiceChangedAt, at => t.InvoiceChangedAt = at,
+                write: () => WriteInvoiceBlock(t, f),
+                fill: () => FillInvoiceBlock(t, f),
+                // TCKN S13 aynası: eşit damgada vergi nosuz (null ya da boş) gelen blok "silme" değildir, yerel blok kalır.
+                // Sunucu çözemediği bloğu zaten hiç göndermez (dokuz alan null, damga dahil); bu, o sözleşmenin dışına
+                // düşen eşit damgalı boş bloğa karşı savunmadır. Farklı dolu blok BÜTÜN yazılır, damga aynı kalır.
+                // Kartın "Şirket faturasını kaldır" onayı canlı üyelerin (Id, InvoiceChangedAt) kümesine bakar: bu yazım
+                // damgayı değiştirmeden bloğu değiştirdiği için onay, kartın gösterdiğinden farklı bir bloğu da geçirebilir.
+                // Zararsızdır: kaldırma hangi blok olursa olsun bütün canlı satırları boşaltır (TryClearInvoiceForPerson).
+                tieDiffers: tie && !IsBlank(f.InvoiceTaxNumber) && !SameInvoiceAsServer(t, f));
     }
 
     private static bool Unit(long? incomingAt, long? targetAt, Action<long> setStamp, Action write, Func<bool> fill,
@@ -151,6 +167,37 @@ public static class CustomerUnitMerge
         return s[..cut];
     }
 
+    /// <summary>Eşit damgada fatura bloğunun yakınsama ölçüsü: sekiz parçanın hepsi sunucunun yazacağı biçimde
+    /// (<see cref="SameAsServer"/>; unvan 200, daire 100, il/ilçe 64, adres 500) aynı, iki bayrak birebir. Vergi no
+    /// kırpılmaz (sunucuda şifreli metin, kırpılırsa bir daha çözülemez).</summary>
+    private static bool SameInvoiceAsServer(CustomerSyncState t, CustomerSyncState f)
+        => SameAsServer(t.InvoiceTitle, f.InvoiceTitle, InvoiceTitleMax)
+           && SameAsServer(t.InvoiceTaxNumber, f.InvoiceTaxNumber, int.MaxValue)
+           && SameAsServer(t.InvoiceTaxOffice, f.InvoiceTaxOffice, TaxOfficeMax)
+           && t.InvoiceEInvoiceDeclared == f.InvoiceEInvoiceDeclared
+           && t.InvoiceAddressSameAsShipping == f.InvoiceAddressSameAsShipping
+           && SameAsServer(t.InvoiceCity, f.InvoiceCity, CityMax)
+           && SameAsServer(t.InvoiceDistrict, f.InvoiceDistrict, CityMax)
+           && SameAsServer(t.InvoiceAddress, f.InvoiceAddress, AddressMax);
+
+    /// <summary>Fatura bloğunu BÜTÜN yazar (sunucu <c>WriteInvoiceBlock</c>): vergi nosu boşsa sekiz parçanın hepsi boşalır
+    /// (vergi nosuz blok boştur; yanında gelen parçalar yazılmaz), değilse parçalar olduğu gibi (kırpma yok, bkz. sınıf
+    /// belgesi). "Kargo adresiyle aynı" bloğun fatura il/ilçe/adresini burada boşaltmaz: blok sunucuya yalnız itiş ucundan
+    /// girer ve orada normalleştirilir; bu kural onu satırlar arasında olduğu gibi taşır.</summary>
+    private static void WriteInvoiceBlock(CustomerSyncState t, CustomerSyncState f)
+    {
+        var taxNumber = Norm(f.InvoiceTaxNumber);
+        var present = taxNumber is not null;
+        t.InvoiceTaxNumber = taxNumber;
+        t.InvoiceTitle = present ? Norm(f.InvoiceTitle) : null;
+        t.InvoiceTaxOffice = present ? Norm(f.InvoiceTaxOffice) : null;
+        t.InvoiceEInvoiceDeclared = present ? f.InvoiceEInvoiceDeclared : null;
+        t.InvoiceAddressSameAsShipping = present ? f.InvoiceAddressSameAsShipping : null;
+        t.InvoiceCity = present ? Norm(f.InvoiceCity) : null;
+        t.InvoiceDistrict = present ? Norm(f.InvoiceDistrict) : null;
+        t.InvoiceAddress = present ? Norm(f.InvoiceAddress) : null;
+    }
+
     // ── doldurucular (yalnız damgasız hedefte çağrılır) ─────────────────
 
     /// <summary>Sunucudaki FillOrUpgradeName + istemci kuralı: gelen ad bir takma adsa
@@ -193,6 +240,16 @@ public static class CustomerUnitMerge
         return Fill(t.Address, address, v => t.Address = v)
              | Fill(t.City, city, v => t.City = v)
              | Fill(t.District, district, v => t.District = v);
+    }
+
+    /// <summary>Damgasız fatura bloğu yalnız vergi nosu boş (bloğu boş) hedefi, yalnız kendi vergi nosu doluysa ve BÜTÜN
+    /// doldurur (sunucu <c>FillInvoiceBlock</c>): dolu bloğun eksik parçası başka bir bloktan tamamlanmaz (başka şirketin
+    /// dairesi karışırdı).</summary>
+    private static bool FillInvoiceBlock(CustomerSyncState t, CustomerSyncState f)
+    {
+        if (!IsBlank(t.InvoiceTaxNumber) || IsBlank(f.InvoiceTaxNumber)) return false;
+        WriteInvoiceBlock(t, f);
+        return true;
     }
 
     /// <summary>Kara liste güvenlik bilgisidir: damgasız iki kayıt birleşirken kaybolmaz;

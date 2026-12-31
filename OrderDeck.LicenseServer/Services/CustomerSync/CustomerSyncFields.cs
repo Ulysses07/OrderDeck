@@ -24,14 +24,17 @@ public enum CustomerFieldUnits
     /// <summary>Kara liste bloğu: IsBlacklisted + BlacklistReason + BlacklistedAt, tek damga.</summary>
     Blacklist = 128,
     Notes = 256,
+    /// <summary>Fatura bloğu (şirket adına fatura, spec 2026-12-23 §9): sekiz parça, tek damga (InvoiceChangedAt).</summary>
+    Invoice = 512,
 }
 
 /// <summary>
 /// Bir müşterinin senkronlanan alanları ve her BİRİMİN damgası (istemcide
 /// düzenleme anı). Birim = tek alan, ya da ayrılırsa anlamsızlaşan blok:
-/// adres (Address+City+District, <see cref="AddressChangedAt"/>) ve kara
+/// adres (Address+City+District, <see cref="AddressChangedAt"/>), kara
 /// liste (IsBlacklisted+BlacklistReason+BlacklistedAt,
-/// <see cref="BlacklistChangedAt"/>).
+/// <see cref="BlacklistChangedAt"/>) ve fatura bloğu (sekiz Invoice* parçası,
+/// <see cref="InvoiceChangedAt"/>; vergi nosu boş blok boştur, spec 2026-12-23 §9).
 ///
 /// <para>Neden grup değil birim (2026-10-06, A3 kalite incelemesi): grup
 /// başına tek damgada, güncel veriyi henüz almamış bir bilgisayardaki TEK
@@ -39,8 +42,8 @@ public enum CustomerFieldUnits
 /// hiç dokunulmamış alanlarını da "şimdi değişti" diye gönderip başka
 /// bilgisayarın girdiği adresi/TCKN'yi boşla siliyordu.</para>
 ///
-/// <para><see cref="TcknProtected"/> HER ZAMAN şifreli metindir
-/// (TcknProtector) ve asla kırpılmaz.</para>
+/// <para><see cref="TcknProtected"/> ve <see cref="InvoiceTaxNumberProtected"/> HER
+/// ZAMAN şifreli metindir (TcknProtector) ve asla kırpılmaz.</para>
 /// </summary>
 public sealed record CustomerSyncFields
 {
@@ -77,6 +80,16 @@ public sealed record CustomerSyncFields
     public string? Notes { get; init; }
     public DateTimeOffset? NotesChangedAt { get; init; }
 
+    public string? InvoiceTitle { get; init; }
+    public string? InvoiceTaxNumberProtected { get; init; }
+    public string? InvoiceTaxOffice { get; init; }
+    public bool? InvoiceEInvoiceDeclared { get; init; }
+    public bool? InvoiceAddressSameAsShipping { get; init; }
+    public string? InvoiceCity { get; init; }
+    public string? InvoiceDistrict { get; init; }
+    public string? InvoiceAddress { get; init; }
+    public DateTimeOffset? InvoiceChangedAt { get; init; }
+
     public static CustomerSyncFields From(WpfCustomerProjection p) => new()
     {
         FullName = p.FullName, FullNameChangedAt = p.FullNameChangedAt,
@@ -92,13 +105,19 @@ public sealed record CustomerSyncFields
         IsBlacklisted = p.IsBlacklisted, BlacklistReason = p.BlacklistReason,
         BlacklistedAt = p.BlacklistedAt, BlacklistChangedAt = p.BlacklistChangedAt,
         Notes = p.Notes, NotesChangedAt = p.NotesChangedAt,
+        InvoiceTitle = p.InvoiceTitle, InvoiceTaxNumberProtected = p.InvoiceTaxNumberProtected,
+        InvoiceTaxOffice = p.InvoiceTaxOffice, InvoiceEInvoiceDeclared = p.InvoiceEInvoiceDeclared,
+        InvoiceAddressSameAsShipping = p.InvoiceAddressSameAsShipping,
+        InvoiceCity = p.InvoiceCity, InvoiceDistrict = p.InvoiceDistrict, InvoiceAddress = p.InvoiceAddress,
+        InvoiceChangedAt = p.InvoiceChangedAt,
     };
 
     /// <summary>Yalnız DAMGALI birimler (yayıncının kararı); damgasız birim —
     /// Shopper'ın açtığı kayıtta kişinin kendi beyanı — boş/false ve damgasız olur.
     /// Shopper akışları hiç damga yazmaz; damga yalnız yayıncı gönderiminden gelir.
     /// Boş/false ve damgasız birimi <see cref="CustomerFieldMerge.Apply"/> hiçbir
-    /// hedefe yazmaz (doldurma kipi boş değerle doldurmaz).</summary>
+    /// hedefe yazmaz (doldurma kipi boş değerle doldurmaz). Damgasız fatura bloğu
+    /// bütün boşalır: sekiz parça birlikte.</summary>
     public CustomerSyncFields StampedOnly() => this with
     {
         FullName = FullNameChangedAt is null ? null : FullName,
@@ -117,13 +136,21 @@ public sealed record CustomerSyncFields
         BlacklistReason = BlacklistChangedAt is null ? null : BlacklistReason,
         BlacklistedAt = BlacklistChangedAt is null ? null : BlacklistedAt,
         Notes = NotesChangedAt is null ? null : Notes,
+        InvoiceTitle = InvoiceChangedAt is null ? null : InvoiceTitle,
+        InvoiceTaxNumberProtected = InvoiceChangedAt is null ? null : InvoiceTaxNumberProtected,
+        InvoiceTaxOffice = InvoiceChangedAt is null ? null : InvoiceTaxOffice,
+        InvoiceEInvoiceDeclared = InvoiceChangedAt is null ? null : InvoiceEInvoiceDeclared,
+        InvoiceAddressSameAsShipping = InvoiceChangedAt is null ? null : InvoiceAddressSameAsShipping,
+        InvoiceCity = InvoiceChangedAt is null ? null : InvoiceCity,
+        InvoiceDistrict = InvoiceChangedAt is null ? null : InvoiceDistrict,
+        InvoiceAddress = InvoiceChangedAt is null ? null : InvoiceAddress,
     };
 
     /// <summary>ScrubPersonal'ın boşalttığı birimler (ad, takma ad, adres bloğu,
-    /// telefon, e-posta, TCKN, izinler) çıkarılır: silinmiş kaynaktaki "damgalı
-    /// boş" bunlarda bilinçli silme değildir, hedefin verisini silmemeli.
-    /// Kalan: GroupId, alıcı ödemeli, kara liste bloğu, notlar (bkz.
-    /// <see cref="WpfCustomerProjection.ScrubPersonal"/> — aynı liste).</summary>
+    /// telefon, e-posta, TCKN, izinler, fatura bloğu) çıkarılır: silinmiş
+    /// kaynaktaki "damgalı boş" bunlarda bilinçli silme değildir, hedefin
+    /// verisini silmemeli. Kalan: GroupId, alıcı ödemeli, kara liste bloğu,
+    /// notlar (bkz. <see cref="WpfCustomerProjection.ScrubPersonal"/> — aynı liste).</summary>
     public CustomerSyncFields WithoutScrubbedUnits() => this with
     {
         FullName = null, FullNameChangedAt = null,
@@ -134,6 +161,9 @@ public sealed record CustomerSyncFields
         TcknProtected = null, TcknChangedAt = null,
         WhatsAppConsent = false, WhatsAppConsentChangedAt = null,
         SmsConsent = false, SmsConsentChangedAt = null,
+        InvoiceTitle = null, InvoiceTaxNumberProtected = null, InvoiceTaxOffice = null,
+        InvoiceEInvoiceDeclared = null, InvoiceAddressSameAsShipping = null,
+        InvoiceCity = null, InvoiceDistrict = null, InvoiceAddress = null, InvoiceChangedAt = null,
     };
 
     /// <summary>Seçilen birimlerin değeri VE damgası boşalır (yazım düzeltme spec 2026-12-22 §7). Boş ve damgasız
@@ -156,6 +186,13 @@ public sealed record CustomerSyncFields
         if (units.HasFlag(CustomerFieldUnits.Blacklist))
             f = f with { IsBlacklisted = false, BlacklistReason = null, BlacklistedAt = null, BlacklistChangedAt = null };
         if (units.HasFlag(CustomerFieldUnits.Notes)) f = f with { Notes = null, NotesChangedAt = null };
+        if (units.HasFlag(CustomerFieldUnits.Invoice))
+            f = f with
+            {
+                InvoiceTitle = null, InvoiceTaxNumberProtected = null, InvoiceTaxOffice = null,
+                InvoiceEInvoiceDeclared = null, InvoiceAddressSameAsShipping = null,
+                InvoiceCity = null, InvoiceDistrict = null, InvoiceAddress = null, InvoiceChangedAt = null,
+            };
         return f;
     }
 }

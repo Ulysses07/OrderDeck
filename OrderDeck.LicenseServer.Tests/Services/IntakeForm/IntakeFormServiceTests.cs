@@ -210,6 +210,79 @@ public sealed class IntakeFormServiceTests : IClassFixture<ApiFactory>
         submission.KvkkAcknowledgedAt.Should().BeNull();
     }
 
+    /// <summary>Şirket adına fatura (spec 2026-12-23 §7): Kurumsal gönderimin bloğu sekiz kolona yazılır, vergi no
+    /// TCKN gibi şifreli (<see cref="OrderDeck.LicenseServer.Services.Privacy.TcknProtector"/>, ortak amaç).</summary>
+    [Fact]
+    public async Task SaveSubmissionAsync_kurumsal_blogu_sifreli_vergi_noyla_yazar()
+    {
+        var customer = await SeedCustomerAsync();
+        var cfg = await SeedConfigAsync(customer.Id);
+        var vkn = TestVkn.NewValid();
+        using var scope = _factory.Services.CreateScope();
+        var svc = scope.ServiceProvider.GetRequiredService<IntakeFormService>();
+
+        var submission = await svc.SaveSubmissionAsync(
+            cfg.Id,
+            youTubeUsername: null, instagramUsername: "ornek_hesap",
+            facebookUsername: null, tikTokUsername: null,
+            legacyUsername: "ornek_hesap", fullName: "Örnek Müşteri", address: "Atatürk Cad. No:12",
+            phone: null, email: null, tckn: null, whatsAppConsent: false, smsConsent: false,
+            ipAddress: null, userAgent: null,
+            invoice: new CompanyInvoice(
+                "Örnek Tekstil Ltd. Şti.", vkn, "Kozyatağı", EInvoiceDeclared: true, AddressSameAsShipping: false,
+                City: "Ankara", District: "Çankaya", Address: "Fatura Sk. No:3"));
+
+        using var s2 = _factory.Services.CreateScope();
+        var stored = await s2.ServiceProvider.GetRequiredService<LicenseDbContext>()
+            .IntakeFormSubmissions.AsNoTracking().SingleAsync(s => s.Id == submission.Id);
+        stored.InvoiceTitle.Should().Be("Örnek Tekstil Ltd. Şti.");
+        stored.InvoiceTaxNumberProtected.Should().StartWith("CfDJ8", "vergi no düz metin saklanmaz")
+            .And.NotContain(vkn);
+        s2.ServiceProvider.GetRequiredService<OrderDeck.LicenseServer.Services.Privacy.TcknProtector>()
+            .Unprotect(stored.InvoiceTaxNumberProtected).Should().Be(vkn);
+        stored.InvoiceTaxOffice.Should().Be("Kozyatağı");
+        stored.InvoiceEInvoiceDeclared.Should().BeTrue();
+        stored.InvoiceAddressSameAsShipping.Should().BeFalse();
+        stored.InvoiceCity.Should().Be("Ankara");
+        stored.InvoiceDistrict.Should().Be("Çankaya");
+        stored.InvoiceAddress.Should().Be("Fatura Sk. No:3");
+        stored.TcknProtected.Should().BeNull("vergi no TC Kimlik No kolonuna yazılmaz");
+    }
+
+    /// <summary>Faturasız gönderim (Bireysel, anahtar kapalı ya da eski çağrı): sekiz kolon boş; öbür alanlar bugünkü
+    /// gibi yazılır.</summary>
+    [Fact]
+    public async Task SaveSubmissionAsync_fatura_yoksa_sekiz_kolon_bos()
+    {
+        var customer = await SeedCustomerAsync();
+        var cfg = await SeedConfigAsync(customer.Id);
+        var tckn = TestTckn.NewValid();
+        using var scope = _factory.Services.CreateScope();
+        var svc = scope.ServiceProvider.GetRequiredService<IntakeFormService>();
+
+        var submission = await svc.SaveSubmissionAsync(
+            cfg.Id,
+            youTubeUsername: null, instagramUsername: "ornekhesap",
+            facebookUsername: null, tikTokUsername: null,
+            legacyUsername: "ornekhesap", fullName: "Örnek Müşteri", address: "Atatürk Cad. No:12",
+            phone: null, email: null, tckn: tckn, whatsAppConsent: false, smsConsent: false,
+            ipAddress: null, userAgent: null);
+
+        using var s2 = _factory.Services.CreateScope();
+        var stored = await s2.ServiceProvider.GetRequiredService<LicenseDbContext>()
+            .IntakeFormSubmissions.AsNoTracking().SingleAsync(s => s.Id == submission.Id);
+        stored.InvoiceTitle.Should().BeNull();
+        stored.InvoiceTaxNumberProtected.Should().BeNull();
+        stored.InvoiceTaxOffice.Should().BeNull();
+        stored.InvoiceEInvoiceDeclared.Should().BeNull();
+        stored.InvoiceAddressSameAsShipping.Should().BeNull();
+        stored.InvoiceCity.Should().BeNull();
+        stored.InvoiceDistrict.Should().BeNull();
+        stored.InvoiceAddress.Should().BeNull();
+        s2.ServiceProvider.GetRequiredService<OrderDeck.LicenseServer.Services.Privacy.TcknProtector>()
+            .Unprotect(stored.TcknProtected).Should().Be(tckn, "TCKN bugünkü gibi yazılır");
+    }
+
     /// <summary>
     /// <c>SaveSubmissionAsync</c> damgayı kendi koyuyor (hep "şimdi"), o yüzden
     /// imleç testleri satırları doğrudan DB'ye yazıyor: hem damga hem Id kontrol

@@ -971,6 +971,14 @@ public sealed class ShopperPurgeService
         entry.Property(x => x.District).IsModified = true;
         entry.Property(x => x.WhatsAppConsent).IsModified = true;
         entry.Property(x => x.SmsConsent).IsModified = true;
+        entry.Property(x => x.InvoiceTitle).IsModified = true;
+        entry.Property(x => x.InvoiceTaxNumberProtected).IsModified = true;
+        entry.Property(x => x.InvoiceTaxOffice).IsModified = true;
+        entry.Property(x => x.InvoiceEInvoiceDeclared).IsModified = true;
+        entry.Property(x => x.InvoiceAddressSameAsShipping).IsModified = true;
+        entry.Property(x => x.InvoiceCity).IsModified = true;
+        entry.Property(x => x.InvoiceDistrict).IsModified = true;
+        entry.Property(x => x.InvoiceAddress).IsModified = true;
     }
 
     /// <summary>Ödemelerin güncelleme anı kayıt anında: <c>max(tazelenen değer, kayıt anı)</c>. İşin başındaki an kilit beklemesi

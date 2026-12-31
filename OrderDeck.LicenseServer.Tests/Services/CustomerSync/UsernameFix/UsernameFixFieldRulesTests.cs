@@ -16,7 +16,7 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// kaydedilmez. Kuralın anı (<c>now</c>) testin verdiği sabittir: taze damga bu andır, saati ileri bir bilgisayarın damgası onu
 /// geçmişse onun 1 ms sonrası. Masaüstünün yönlendirmede yerel T'yi R'ye birim kuralıyla katması (<c>RekeyCore</c>) sunucunun
 /// aynı kuralıyla (<see cref="CustomerFieldMerge.Apply"/>) taklit edilir. Kişisel veri yoktur: adlar ve metinler kimliklerden
-/// üretilir, telefonlar <see cref="TestPhone"/>'dan, TCKN <see cref="TestTckn"/>'den.
+/// üretilir, telefonlar <see cref="TestPhone"/>'dan, TCKN <see cref="TestTckn"/>'den, VKN <see cref="TestVkn"/>'den.
 /// </summary>
 public sealed class UsernameFixFieldRulesTests
 {
@@ -364,6 +364,96 @@ public sealed class UsernameFixFieldRulesTests
         empty.FullName.Should().Be(wrong.FullName);
     }
 
+    // ── Fatura bloğu (şirket adına fatura, spec 2026-12-23 §9) ────────────────
+
+    /// <summary>
+    /// Fatura bloğu seçim birimi değildir, damga kuralıyla R'ye taşınır: T damgalı ve (R damgasız ya da T daha yeni) →
+    /// T'nin bloğu (damgalı boş blok kaldırmadır); değilse R damgalıysa R'ninki; ikisi de damgasızsa R doluysa R'ninki, değilse
+    /// T'ninki. Sonuç iki taraftan birinin bloğundan farklıysa blok bütün yazılır ve taze damgalanır (yönlendirmede T'nin
+    /// damgası onu geri almaz); iki taraf aynıysa — vergi no çözülmüş değeriyle, şifresi farklı olsa da — birim değişmez.
+    /// Vergi no şifreli metniyle kopyalanır, yeniden şifrelenmez: çözülemeyen (anahtar kaybı) vergi no da seçilen tarafın
+    /// şifreli metniyle birebir yazılır, boş değer yazılmaz. R'nin kaldırması (damgalı boş) T'nin damgasız bloğuna, eşit
+    /// damgada R'nin bloğu T'ninkine yenilmez.
+    /// </summary>
+    [Theory]
+    [InlineData("T yeni")]
+    [InlineData("R yeni")]
+    [InlineData("T damgalı boş ve yeni")]
+    [InlineData("ikisi damgasız, R boş")]
+    [InlineData("iki taraf aynı, şifresi farklı")]
+    [InlineData("R damgalı boş, T damgasız dolu")]
+    [InlineData("eşit damga, farklı blok")]
+    [InlineData("R yeni, vergi nosu çözülemez")]
+    [InlineData("T yeni, vergi nosu çözülemez")]
+    public void Fatura_blogu_damga_kuraliyla_tasinir_sonuc_farkliysa_taze_damgalanir(string scenario)
+    {
+        var (now, older, newer) = Moments();
+        var sameVkn = TestVkn.NewValid();
+        var (wrong, real, winner, stamp) = scenario switch
+        {
+            "T yeni" => (Row(r => SetInvoice(r, newer)), Row(r => SetInvoice(r, older)), "wrong", (DateTimeOffset?)now),
+            "R yeni" => (Row(r => SetInvoice(r, older)), Row(r => SetInvoice(r, newer)), "real", now),
+            "T damgalı boş ve yeni" => (Row(r => r.InvoiceChangedAt = newer), Row(r => SetInvoice(r, older)), "wrong", now),
+            "ikisi damgasız, R boş" => (Row(r => SetInvoice(r, null)), Row(), "wrong", now),
+            "iki taraf aynı, şifresi farklı" =>
+                (Row(r => SetInvoice(r, older, sameVkn)), Row(r => SetInvoice(r, newer, sameVkn)), "real", newer),
+            "R damgalı boş, T damgasız dolu" => (Row(r => SetInvoice(r, null)), Row(r => r.InvoiceChangedAt = newer), "real", now),
+            "eşit damga, farklı blok" => (Row(r => SetInvoice(r, older)), Row(r => SetInvoice(r, older)), "real", now),
+            "R yeni, vergi nosu çözülemez" => (Row(r => SetInvoice(r, older)), Row(r => SetInvoice(r, newer)), "real", now),
+            "T yeni, vergi nosu çözülemez" => (Row(r => SetInvoice(r, newer)), Row(r => SetInvoice(r, older)), "wrong", now),
+            _ => throw new ArgumentOutOfRangeException(nameof(scenario), scenario, "bilinmeyen senaryo"),
+        };
+        if (scenario == "iki taraf aynı, şifresi farklı")
+        {
+            (wrong.InvoiceTitle, wrong.InvoiceTaxOffice) = (real.InvoiceTitle, real.InvoiceTaxOffice);
+            (wrong.InvoiceCity, wrong.InvoiceDistrict, wrong.InvoiceAddress) =
+                (real.InvoiceCity, real.InvoiceDistrict, real.InvoiceAddress);
+            wrong.InvoiceTaxNumberProtected.Should().NotBe(real.InvoiceTaxNumberProtected, "ön koşul: şifreler farklı");
+        }
+        if (scenario.EndsWith("vergi nosu çözülemez", StringComparison.Ordinal))
+        {
+            // Anahtar kaybı: CfDJ8 önekli ama çözülemeyen yük, kazanan tarafta.
+            var winnerRow = winner == "wrong" ? wrong : real;
+            winnerRow.InvoiceTaxNumberProtected = $"CfDJ8{Guid.NewGuid():N}";
+            Tckn.Unprotect(winnerRow.InvoiceTaxNumberProtected).Should().BeNull("ön koşul: vergi no çözülemez");
+        }
+        var expected = InvoiceValues(winner == "wrong" ? wrong : real);
+
+        UsernameFixFieldRules.Write(wrong, real, NoChoices, Tckn, now);
+
+        InvoiceValues(real).Should().Equal(expected, "blok bütün: karışık blok yok");
+        real.InvoiceChangedAt.Should().Be(stamp);
+        CustomerFieldMerge.Apply(real, CustomerSyncFields.From(wrong));
+        InvoiceValues(real).Should().Equal(expected, "T'nin damgası yönlendirmede R'ninkini geçmez");
+    }
+
+    /// <summary>Fatura bloğu seçim birimi değildir (spec §9): iki dolu ve farklı blok çakışma sayılmaz, seçim istemez;
+    /// önizleme ve panel değişmez.</summary>
+    [Fact]
+    public void Fatura_blogu_secim_birimi_degildir()
+    {
+        var (now, older, newer) = Moments();
+        var wrong = Row(r => SetInvoice(r, older));
+        var real = Row(r => SetInvoice(r, newer));
+
+        UsernameFixFieldRules.ConflictsOf(wrong, real, Tckn).Should().BeEmpty("iki dolu ve farklı blok çakışma değildir");
+        UsernameFixFieldRules.MissingChoices(wrong, real, NoChoices, Tckn).Should().BeEmpty();
+        var write = () => UsernameFixFieldRules.Write(wrong, real, NoChoices, Tckn, now);
+        write.Should().NotThrow("blok seçim istemez");
+    }
+
+    /// <summary>Birleştirme çekirdeği bloğu alan kuralından çıkarır, onu <see cref="UsernameFixFieldRules.Write"/> yazar
+    /// (spec §9): çıkarılmasaydı çekirdeğin damga kuralı T'nin bloğunu Write'ın kararından sonra yeniden yazabilirdi.
+    /// Çıkarılanlar <see cref="CustomerFieldUnits"/>'in on biriminin hepsi.</summary>
+    [Fact]
+    public void ExcludedUnits_fatura_birimini_icerir()
+    {
+        UsernameFixFieldRules.ExcludedUnits.HasFlag(CustomerFieldUnits.Invoice).Should().BeTrue();
+        UsernameFixFieldRules.ExcludedUnits.Should().Be(
+            Enum.GetValues<CustomerFieldUnits>().Aggregate(CustomerFieldUnits.None, (all, unit) => all | unit),
+            "çekirdeğin damga kuralına yalnız izinler ve alıcı öder kalır");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private const string FullNameUnit = "fullName";
@@ -454,6 +544,24 @@ public sealed class UsernameFixFieldRulesTests
         AddressUnit => r.AddressChangedAt,
         _ => throw new ArgumentOutOfRangeException(nameof(unit), unit, "bilinmeyen birim"),
     };
+
+    /// <summary>Üretilmiş değerlerle tam fatura bloğu (ayrı fatura adresli, beyanı işaretli), damgasıyla; vergi no
+    /// <paramref name="vkn"/> ya da yeni bir <see cref="TestVkn"/>, şifrelenmiş.</summary>
+    private static void SetInvoice(WpfCustomerProjection r, DateTimeOffset? at, string? vkn = null)
+    {
+        (r.InvoiceTitle, r.InvoiceTaxNumberProtected, r.InvoiceTaxOffice) =
+            (NewText("unvan"), Tckn.Protect(vkn ?? TestVkn.NewValid()), NewText("daire"));
+        (r.InvoiceEInvoiceDeclared, r.InvoiceAddressSameAsShipping) = (true, false);
+        (r.InvoiceCity, r.InvoiceDistrict, r.InvoiceAddress) = (NewText("il"), NewText("ilce"), NewText("adres"));
+        r.InvoiceChangedAt = at;
+    }
+
+    /// <summary>Fatura bloğunun sekiz değeri (damga hariç), sabit sırayla.</summary>
+    private static object?[] InvoiceValues(WpfCustomerProjection r) =>
+    [
+        r.InvoiceTitle, r.InvoiceTaxNumberProtected, r.InvoiceTaxOffice, r.InvoiceEInvoiceDeclared,
+        r.InvoiceAddressSameAsShipping, r.InvoiceCity, r.InvoiceDistrict, r.InvoiceAddress,
+    ];
 
     private static UsernameFixChoices ChoicesOf(string unit, string choice) => unit switch
     {

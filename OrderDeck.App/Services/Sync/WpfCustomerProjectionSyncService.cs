@@ -281,8 +281,8 @@ public sealed class WpfCustomerProjectionSyncService
     /// Biçim-2 öğesi: tam alanlar + birim damgaları, sunucunun <c>SyncItem</c> adlarıyla.
     /// <see cref="WpfCustomerSyncItem"/>'in sondaki parametreleri isteğe bağlı: buradan unutulan
     /// bir argüman DERLENİR ve sessiz hata olur — değeri olmadan giden damga sunucuda değeri
-    /// siler, damgası olmadan giden değer yayılmaz (C5 incelemesi). Testi 33 özelliğin hepsini
-    /// doğrular.
+    /// siler, damgası olmadan giden değer yayılmaz (C5 incelemesi). Testi 42 özelliğin hepsini
+    /// (fatura bloğunun dokuzu dahil) doğrular.
     /// </summary>
     private static WpfCustomerSyncItem ToItem(Guid id, CustomerSyncRow c)
     {
@@ -325,7 +325,17 @@ public sealed class WpfCustomerProjectionSyncService
             BlacklistedAt: f.BlacklistedAt is long s ? DateTimeOffset.FromUnixTimeSeconds(s) : null,
             BlacklistChangedAt: Ms(f.BlacklistChangedAt),
             Notes: f.Notes,
-            NotesChangedAt: Ms(f.NotesChangedAt));
+            NotesChangedAt: Ms(f.NotesChangedAt),
+            // Fatura bloğu (göç 056): sekiz parça tek damgayla; vergi no DÜZ — sunucu şifreler.
+            InvoiceTitle: f.InvoiceTitle,
+            InvoiceTaxNumber: f.InvoiceTaxNumber,
+            InvoiceTaxOffice: f.InvoiceTaxOffice,
+            InvoiceEInvoiceDeclared: f.InvoiceEInvoiceDeclared,
+            InvoiceAddressSameAsShipping: f.InvoiceAddressSameAsShipping,
+            InvoiceCity: f.InvoiceCity,
+            InvoiceDistrict: f.InvoiceDistrict,
+            InvoiceAddress: f.InvoiceAddress,
+            InvoiceChangedAt: Ms(f.InvoiceChangedAt));
     }
 
     private static DateTimeOffset? Ms(long? unixMs)

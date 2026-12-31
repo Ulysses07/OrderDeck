@@ -164,9 +164,10 @@ internal static class BankSharedIbanS3bMigrationScenario
                 ]);
     }
 
-    /// <summary>EF tohumu: göç öncesi şema bugünkü modelin kolonlarını taşır (S3b yalnız indeks düşürür). Her müşterinin ayrı
-    /// özette bir bağı ve onu öğreten karar (öneri = karar = müşteri, IBAN'ı doğrulamış); bağ ve karar aynı SaveChanges'te
-    /// (<c>LearnIbanAsync</c>).</summary>
+    /// <summary>EF tohumu: göç öncesi şema bugünkü modelin havale, bağ ve karar kolonlarını taşır (S3b yalnız indeks düşürür);
+    /// projeksiyon fatura bloğu öncesi kolonlarla, hemen (sonraki bir göç, CustomerInvoiceBlock, ona kolon ekledi). Her
+    /// müşterinin ayrı özette bir bağı ve onu öğreten karar (öneri = karar = müşteri, IBAN'ı doğrulamış); bağ ve karar aynı
+    /// SaveChanges'te (<c>LearnIbanAsync</c>).</summary>
     private static async Task<Seed> SeedAsync(string connectionString, SqlConnection conn)
     {
         var account = await S2a.InsertAccountAsync(conn);
@@ -180,7 +181,7 @@ internal static class BankSharedIbanS3bMigrationScenario
             {
                 Id = Guid.NewGuid(), LicenseId = license, Platform = "tiktok", Username = $"m{Guid.NewGuid():N}", UpdatedAt = t0,
             };
-            db.WpfCustomerProjections.Add(row);
+            PreInvoiceBlockRows.InsertProjection(db, row);
             return row.Id;
         }
 

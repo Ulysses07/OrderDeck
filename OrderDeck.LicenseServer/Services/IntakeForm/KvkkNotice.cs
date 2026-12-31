@@ -38,10 +38,10 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// yeni sekmede giden bağlantıydı; <c>kvkk-2026-10-14</c> politika metni
 /// formun içinde açılan kutuda; <c>kvkk-2026-10-19</c> banka hesap
 /// hareketleri (politika Bölüm 1.4, saklama ve haklar) ve form paragrafında
-/// havale cümlesi. TASLAK: tarih yer tutucu, yayın günü gerçek tarihe
-/// çekilir (yürürlük tarihiyle birlikte).</para>
+/// havale cümlesi; <c>kvkk-2026-12-31</c> fatura bilgileri (Bölüm 1.3) ve
+/// form paragrafında fatura cümlesi.</para>
 /// </summary>
 public static class KvkkNotice
 {
-    public const string TextVersion = "kvkk-2026-10-19";
+    public const string TextVersion = "kvkk-2026-12-31";
 }

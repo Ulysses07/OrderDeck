@@ -212,7 +212,9 @@ public sealed class CustomerUsernameFixMigrationTests(SqlServerContainerFixture 
         CreatedAt = DateTimeOffset.UtcNow, CreatedByCustomerId = Guid.NewGuid(),
     };
 
-    /// <summary>Lisans (SQL ile, hesabıyla) ve aynı kişinin iki satırı: telefonlu asıl kayıt R ve ona yönlenmiş T.</summary>
+    /// <summary>Lisans (SQL ile, hesabıyla) ve aynı kişinin iki satırı: telefonlu asıl kayıt R ve ona yönlenmiş T. Satırlar
+    /// fatura bloğu öncesi sütunlarla, SQL ile: göç testi onları önceki şemaya yazar, bugünkü model sonraki göçün
+    /// (CustomerInvoiceBlock) sütunlarını da yazardı. Son şemada da aynı satırı verir.</summary>
     private static async Task<(Guid LicenseId, WpfCustomerProjection Wrong, WpfCustomerProjection Real)> SeedPairAsync(
         LicenseDbContext db, string connectionString)
     {
@@ -220,9 +222,8 @@ public sealed class CustomerUsernameFixMigrationTests(SqlServerContainerFixture 
         var real = Row(licenseId, "ornek_hesap", TestPhone.NewE164());
         var wrong = Row(licenseId, "ornekhesap");
         wrong.MergedIntoId = real.Id;
-        db.WpfCustomerProjections.AddRange(real, wrong);
-        await db.SaveChangesAsync();
-        db.ChangeTracker.Clear();
+        await PreInvoiceBlockRows.InsertProjectionAsync(db, real);
+        await PreInvoiceBlockRows.InsertProjectionAsync(db, wrong);
         return (licenseId, wrong, real);
     }
 

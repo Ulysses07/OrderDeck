@@ -42,7 +42,12 @@ public sealed record Customer(
     // SyncSeq ise yalnızca "bu satırın senkronlanma sırası" — tablo genelinde
     // kesin artan, saatten tamamen bağımsız. Göç 036'daki tetikleyiciler yazar,
     // uygulama kodu ASLA set etmez (bu yüzden Insert'te de gönderilmiyor).
-    long SyncSeq = 0)
+    long SyncSeq = 0,
+    // Şirket adına fatura bloğu (göç 056, spec 2026-12-23 §8): vergi nosu boşsa null. Tek damgalı tek birim;
+    // damga doluyken blok null ise kaldırılmış. Kart ve Dönem Raporu kişi düzeyinde InvoiceBlockRule ile okur.
+    // Insert bu iki alanı yazmaz.
+    InvoiceBlock? Invoice = null,
+    long? InvoiceChangedAt = null)
 {
     /// <summary>Operatöre gösterilecek ad: DisplayName varsa o, yoksa tanıtıcı
     /// (<see cref="CustomerIdentity.NameOf"/>). YouTube'da Username = channelId (kalıcı

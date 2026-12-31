@@ -464,11 +464,12 @@ public sealed class CustomerUnitMergeTests
     }
 
     [Fact]
-    public void WithoutScrubbedUnits_yedi_birimi_siler_kalanini_tasir()
+    public void WithoutScrubbedUnits_sekiz_birimi_siler_kalanini_tasir()
     {
-        // Doğrudan test: Apply'ın araya girmediği, yedi birimin HEPSİNİN silindiği ve
+        // Doğrudan test: Apply'ın araya girmediği, sekiz birimin (fatura bloğu dahil) HEPSİNİN silindiği ve
         // GroupId/alıcı ödemeli/kara liste/notların AYNEN kaldığı tek yerde pinlenir.
         var src = Dolu(T1);
+        InvoiceOf(src).Should().AllSatisfy(v => v.Should().NotBeNull(), "ön koşul: Dolu fatura bloğunu da doldurur");
         var s = src.WithoutScrubbedUnits();
 
         s.FullName.Should().BeNull();
@@ -489,6 +490,8 @@ public sealed class CustomerUnitMergeTests
         s.WhatsAppConsentChangedAt.Should().BeNull();
         s.SmsConsent.Should().BeFalse();
         s.SmsConsentChangedAt.Should().BeNull();
+        InvoiceOf(s).Should().AllSatisfy(v => v.Should().BeNull(), "fatura bloğunun sekiz değeri boşalır");
+        s.InvoiceChangedAt.Should().BeNull("silinmiş kaynağın blok damgası kaldırma değildir");
 
         s.GroupId.Should().Be(src.GroupId);
         s.GroupIdChangedAt.Should().Be(src.GroupIdChangedAt);
@@ -652,5 +655,169 @@ public sealed class CustomerUnitMergeTests
         SmsConsent = true, SmsConsentChangedAt = at,
         IsBlacklisted = true, BlacklistReason = "ödemedi", BlacklistedAt = 1_759_000_000, BlacklistChangedAt = at,
         Notes = "not", NotesChangedAt = at,
+        InvoiceTitle = InvoiceTitle, InvoiceTaxNumber = TestVkn.NewValid(), InvoiceTaxOffice = "Kadıköy",
+        InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
+        InvoiceCity = "Ankara", InvoiceDistrict = "Çankaya", InvoiceAddress = "Fatura Cd. 2", InvoiceChangedAt = at,
     };
+
+    // ── fatura bloğu: sekiz parça tek birim, tek damga (sunucudaki CustomerFieldMergeTests'in aynası) ──
+
+    private const string InvoiceTitle = "Örnek Tekstil Ltd. Şti.";
+
+    /// <summary>Ayrı fatura adresli, beyanı işaretli dolu blok (iki bayrak formun varsayılanının tersi).</summary>
+    private static CustomerSyncState WithSeparateInvoiceAddress(long? at) => new()
+    {
+        InvoiceTitle = InvoiceTitle, InvoiceTaxNumber = TestVkn.NewValid(), InvoiceTaxOffice = "Kadıköy",
+        InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
+        InvoiceCity = "İzmir", InvoiceDistrict = "Bornova", InvoiceAddress = "Fatura Cd. 1", InvoiceChangedAt = at,
+    };
+
+    /// <summary>Bloğun sekiz değeri (damga hariç), sabit sırayla.</summary>
+    private static object?[] InvoiceOf(CustomerSyncState s) =>
+    [
+        s.InvoiceTitle, s.InvoiceTaxNumber, s.InvoiceTaxOffice, s.InvoiceEInvoiceDeclared,
+        s.InvoiceAddressSameAsShipping, s.InvoiceCity, s.InvoiceDistrict, s.InvoiceAddress,
+    ];
+
+    [Fact]
+    public void Fatura_blogu_tek_birimdir_damgali_yeni_blok_butun_yazilir()
+    {
+        // Review Focus 1: şirket müşterisi yeni Kurumsal formla ayrı fatura adresinden "kargo adresiyle aynı"ya geçti.
+        // Eski fatura il/ilçe/adresi yeni blokla birlikte gider: karışık blok kalmaz.
+        var t = WithSeparateInvoiceAddress(T1);
+        var vkn = TestVkn.NewValid();
+
+        CustomerUnitMerge.Apply(t, new CustomerSyncState
+        {
+            InvoiceTitle = "Örnek Tekstil 2 Ltd. Şti.", InvoiceTaxNumber = vkn, InvoiceTaxOffice = "Bornova",
+            InvoiceEInvoiceDeclared = false, InvoiceAddressSameAsShipping = true,
+            InvoiceCity = null, InvoiceDistrict = null, InvoiceAddress = null, InvoiceChangedAt = T2,
+        }).Should().BeTrue();
+
+        (t.InvoiceTitle, t.InvoiceTaxNumber, t.InvoiceTaxOffice).Should().Be(("Örnek Tekstil 2 Ltd. Şti.", vkn, "Bornova"));
+        t.InvoiceEInvoiceDeclared.Should().BeFalse();
+        t.InvoiceAddressSameAsShipping.Should().BeTrue();
+        t.InvoiceCity.Should().BeNull("eski fatura ili yeni blokla gider");
+        t.InvoiceDistrict.Should().BeNull();
+        t.InvoiceAddress.Should().BeNull();
+        t.InvoiceChangedAt.Should().Be(T2);
+    }
+
+    [Fact]
+    public void Damgasiz_blok_yalniz_bos_damgasiz_hedefi_butun_doldurur()
+    {
+        var incoming = WithSeparateInvoiceAddress(at: null);
+
+        var blank = new CustomerSyncState();
+        CustomerUnitMerge.Apply(blank, incoming).Should().BeTrue();
+        InvoiceOf(blank).Should().Equal(InvoiceOf(incoming), "boş ve damgasız hedef bloğu bütün alır");
+        blank.InvoiceChangedAt.Should().BeNull("doldurma damgalamaz");
+
+        // Dolu damgasız hedefin eksik parçası gelen bloktan tamamlanmaz: başka bir şirketin dairesi karışırdı.
+        var filled = new CustomerSyncState { InvoiceTitle = "Örnek Tekstil 2 Ltd. Şti.", InvoiceTaxNumber = TestVkn.NewValid() };
+        var filledBefore = InvoiceOf(filled);
+        CustomerUnitMerge.Apply(filled, incoming).Should().BeFalse();
+        InvoiceOf(filled).Should().Equal(filledBefore);
+
+        // Damgalı boş hedef kaldırılmıştır: damgasız blok onu geri getirmez.
+        var removed = new CustomerSyncState { InvoiceChangedAt = T1 };
+        CustomerUnitMerge.Apply(removed, incoming).Should().BeFalse();
+        InvoiceOf(removed).Should().AllSatisfy(v => v.Should().BeNull());
+        removed.InvoiceChangedAt.Should().Be(T1);
+
+        // Damgalı dolu hedefe de karışmaz.
+        var stamped = WithSeparateInvoiceAddress(T1);
+        stamped.InvoiceTaxOffice = null;
+        var stampedBefore = InvoiceOf(stamped);
+        CustomerUnitMerge.Apply(stamped, incoming).Should().BeFalse();
+        InvoiceOf(stamped).Should().Equal(stampedBefore);
+
+        // Vergi nosuz damgasız blok boştur: yanındaki parçalar boş hedefi doldurmaz.
+        var noTaxIncoming = WithSeparateInvoiceAddress(at: null);
+        noTaxIncoming.InvoiceTaxNumber = "  ";
+        var noTax = new CustomerSyncState();
+        CustomerUnitMerge.Apply(noTax, noTaxIncoming).Should().BeFalse();
+        InvoiceOf(noTax).Should().AllSatisfy(v => v.Should().BeNull());
+    }
+
+    [Fact]
+    public void Damgali_bos_blok_kaldirmadir()
+    {
+        // Vergi nosu boş blok boştur: yanında gelen parçalar da yazılmaz (karışık blok yok). Damgalı boş blok bir
+        // değerdir — "Şirket faturasını kaldır".
+        var t = WithSeparateInvoiceAddress(T1);
+
+        CustomerUnitMerge.Apply(t, new CustomerSyncState
+        {
+            InvoiceTitle = "Örnek Tekstil 2 Ltd. Şti.", InvoiceTaxNumber = "   ", InvoiceTaxOffice = "artık daire",
+            InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
+            InvoiceCity = "Ankara", InvoiceDistrict = "Çankaya", InvoiceAddress = "artık adres", InvoiceChangedAt = T2,
+        }).Should().BeTrue();
+
+        InvoiceOf(t).Should().AllSatisfy(v => v.Should().BeNull());
+        t.InvoiceChangedAt.Should().Be(T2, "kaldırma damgasıyla taşınır");
+    }
+
+    [Fact]
+    public void Esit_damgada_vergi_nosuz_gelen_blok_yerel_blogu_silmez()
+    {
+        // TCKN S13 aynası: eşit damgada vergi nosuz (null ya da boş) gelen blok "silme" değildir; yerel blok kalır.
+        // Sunucu çözemediği bloğu zaten hiç göndermez (dokuz alan null, damga dahil — Review Focus 5); bu kural o
+        // sözleşmenin dışına düşen eşit damgalı boş bloğa karşı savunmadır.
+        foreach (var blankTax in new[] { null, "" })
+        {
+            var t = WithSeparateInvoiceAddress(T1);
+            var before = InvoiceOf(t);
+
+            CustomerUnitMerge.Apply(t, new CustomerSyncState { InvoiceTaxNumber = blankTax, InvoiceChangedAt = T1 },
+                    incomingWinsTie: true)
+                .Should().BeFalse($"vergi no {(blankTax is null ? "null" : "boş")} gelir, damga eşit");
+            InvoiceOf(t).Should().Equal(before);
+            t.InvoiceChangedAt.Should().Be(T1);
+        }
+    }
+
+    [Fact]
+    public void Esit_damgada_farkli_sunucu_blogu_yalniz_incomingWinsTie_iken_yazilir()
+    {
+        var server = WithSeparateInvoiceAddress(T1);
+        server.InvoiceTitle = "Örnek Tekstil 2 Ltd. Şti.";
+
+        // Kopya→asıl birleştirmesinde (incomingWinsTie YOK) eşit damga yankıdır: sunucuyla aynı.
+        var merged = WithSeparateInvoiceAddress(T1);
+        var mergedBefore = InvoiceOf(merged);
+        CustomerUnitMerge.Apply(merged, server).Should().BeFalse("eşit damga yankıdır");
+        InvoiceOf(merged).Should().Equal(mergedBefore);
+
+        // Sunucudan inen satırda eşit damgalı farklı blok sunucunun değeridir: BÜTÜN yazılır, damga aynı kalır.
+        var local = WithSeparateInvoiceAddress(T1);
+        CustomerUnitMerge.Apply(local, server, incomingWinsTie: true).Should().BeTrue();
+        InvoiceOf(local).Should().Equal(InvoiceOf(server), "sekiz parça sunucununki");
+        local.InvoiceChangedAt.Should().Be(T1, "damga zaten eşit — yeniden yazılmaz");
+
+        // Aynı blok kendi yankısıdır. Sunucunun kırptığı yankı da (unvan 200, daire 100) farklı sayılmaz.
+        var echo = local.Clone();
+        CustomerUnitMerge.Apply(local, echo, incomingWinsTie: true).Should().BeFalse("aynı blok kendi yankısıdır");
+        var longLocal = WithSeparateInvoiceAddress(T1);
+        longLocal.InvoiceTitle = new string('u', 250);
+        longLocal.InvoiceTaxOffice = new string('d', 150);
+        var clipped = longLocal.Clone();
+        clipped.InvoiceTitle = longLocal.InvoiceTitle[..200];
+        clipped.InvoiceTaxOffice = longLocal.InvoiceTaxOffice[..100];
+        CustomerUnitMerge.Apply(longLocal, clipped, incomingWinsTie: true)
+            .Should().BeFalse("sunucunun kırptığı yankı yerel uzun metni kırpmaz");
+        longLocal.InvoiceTitle.Should().HaveLength(250);
+    }
+
+    [Fact]
+    public void StampedOnly_damgasiz_fatura_blogunu_bosaltir_damgaliyi_tutar()
+    {
+        var unstamped = WithSeparateInvoiceAddress(at: null).StampedOnly();
+        InvoiceOf(unstamped).Should().AllSatisfy(v => v.Should().BeNull(), "damgasız blok bütün boşalır");
+
+        var source = WithSeparateInvoiceAddress(T1);
+        var stamped = source.StampedOnly();
+        InvoiceOf(stamped).Should().Equal(InvoiceOf(source), "damgalı blok sekiz parçasıyla kalır");
+        stamped.InvoiceChangedAt.Should().Be(T1);
+    }
 }
