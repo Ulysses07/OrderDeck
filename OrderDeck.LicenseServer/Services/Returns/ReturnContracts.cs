@@ -45,7 +45,10 @@ public sealed record VariantOptionDto(Guid Id, string? Size, string? Color);
 /// fiyatıdır (iptalli satırda 0 ₺). <paramref name="Cancelled"/> kargodan sonra iptal edilmiş satırdır: teslim
 /// alınır, alacak 0 ₺. <paramref name="Variants"/> boşsa yalnız değişim yapılamaz. <paramref name="Handle"/> kişinin
 /// birden çok hesabı varsa siparişin sahibi hesabın tanıtıcısı (silinmiş hesapta "(silinmiş hesap)"), değilse boş
-/// (telde yok; birleşik müşteri spec'i 2026-12-21 §6).
+/// (telde yok; birleşik müşteri spec'i 2026-12-21 §6). <paramref name="ProductBarcode"/> siparişin ürününün ve
+/// varyantının satıcı değerinin canlı hedefinin ürün barkodudur (<c>ProductBarcodeRules.Live</c>):
+/// satıcı ekseni yoksa ürünün <c>''</c> hedefi, satıcı eksenli üründe varyant bağı yoksa boş. Numara yoksa ya da
+/// <c>ProductBarcodes:Enabled</c> kapalıysa telde yoktur (ürün barkodu tasarımı §5.5–§5.6).
 /// </summary>
 public sealed record ReturnOrderDto(
     Guid OrderId,
@@ -60,7 +63,8 @@ public sealed record ReturnOrderDto(
     bool Cancelled,
     decimal EligibleAmount,
     VariantOptionDto[] Variants,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Handle = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Handle = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ProductBarcode = null);
 
 /// <summary>
 /// İade ekranının seçenekleri (<c>GET /api/panel/returns/customers/{id}/orders</c>). <paramref name="Fee"/> lisansın

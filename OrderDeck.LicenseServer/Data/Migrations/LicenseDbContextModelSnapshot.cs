@@ -3361,6 +3361,55 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.ToTable("ProductPhotos");
                 });
 
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.ProductTargetBarcode", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Barcode")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid>("LicenseId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("ProductId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("SellerAxisName")
+                        .IsRequired()
+                        .HasMaxLength(40)
+                        .HasColumnType("nvarchar(40)")
+                        .UseCollation("Latin1_General_100_BIN2");
+
+                    b.Property<string>("SellerAxisValue")
+                        .HasMaxLength(60)
+                        .HasColumnType("nvarchar(60)");
+
+                    b.Property<string>("SellerAxisValueNorm")
+                        .IsRequired()
+                        .HasMaxLength(60)
+                        .HasColumnType("nvarchar(60)")
+                        .UseCollation("Latin1_General_100_BIN2");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("LicenseId", "Barcode")
+                        .IsUnique()
+                        .HasDatabaseName("IX_ProductTargetBarcodes_LicenseId_Barcode");
+
+                    b.HasIndex("ProductId", "SellerAxisName", "SellerAxisValueNorm")
+                        .IsUnique()
+                        .HasDatabaseName("IX_ProductTargetBarcodes_ProductId_SellerAxisName_SellerAxisValueNorm");
+
+                    b.ToTable("ProductTargetBarcodes");
+                });
+
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.ProductVariant", b =>
                 {
                     b.Property<Guid>("Id")
@@ -5687,6 +5736,17 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.Navigation("Product");
                 });
 
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.ProductTargetBarcode", b =>
+                {
+                    b.HasOne("OrderDeck.LicenseServer.Domain.Product", "Product")
+                        .WithMany("TargetBarcodes")
+                        .HasForeignKey("ProductId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Product");
+                });
+
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.ProductVariant", b =>
                 {
                     b.HasOne("OrderDeck.LicenseServer.Domain.Product", "Product")
@@ -6092,6 +6152,8 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.Navigation("BroadcastCodes");
 
                     b.Navigation("Photos");
+
+                    b.Navigation("TargetBarcodes");
 
                     b.Navigation("Variants");
                 });

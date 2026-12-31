@@ -1,8 +1,11 @@
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.BroadcastPosts;
 using OrderDeck.LicenseServer.Services.Catalog;
@@ -26,15 +29,18 @@ public sealed class LicensesWpfCatalogPullController : ControllerBase
     private readonly LicenseDbContext _db;
     private readonly IBroadcastMediaStorage _storage;
     private readonly ILogger<LicensesWpfCatalogPullController> _log;
+    private readonly bool _productBarcodes;
 
     public LicensesWpfCatalogPullController(
         LicenseDbContext db,
         IBroadcastMediaStorage storage,
-        ILogger<LicensesWpfCatalogPullController> log)
+        ILogger<LicensesWpfCatalogPullController> log,
+        IOptions<ProductBarcodeOptions> productBarcodes)
     {
         _db = db;
         _storage = storage;
         _log = log;
+        _productBarcodes = productBarcodes.Value.Enabled;
     }
 
     // VariantCode/Axis1Code/Axis2Code alanları burada YOKTUR ve geri gelmemeli.
@@ -59,6 +65,12 @@ public sealed class LicensesWpfCatalogPullController : ControllerBase
     /// </summary>
     public sealed record CatalogBroadcastCodeDto(
         string? SellerAxisValue, string Code, string CodeNormalized, DateTimeOffset CreatedAt);
+
+    /// <summary>
+    /// Bir hedefin ürün barkodu (tasarım §5.1): satıcı ekseni değeri satırın ham yazımıyla, satıcı ekseni yoksa
+    /// <c>null</c>; numara 10 haneli, sayaçtan.
+    /// </summary>
+    public sealed record CatalogProductBarcodeDto(string? SellerAxisValue, string Barcode);
 
     public sealed record CatalogCategoryDto(
         Guid Id,
@@ -95,6 +107,11 @@ public sealed class LicensesWpfCatalogPullController : ControllerBase
     /// bilerek gönderiliyor: izleyici eski yayın videosundaki kodu bugün
     /// yazabilir ve o kod hâlâ aynı ürünü gösteriyor.
     /// </param>
+    /// <param name="ProductBarcodes">
+    /// Ürünün canlı hedeflerinin ürün barkodları (<see cref="ProductBarcodeRules"/>), normalize değere göre ordinal,
+    /// <c>""</c> önce. Bayrak (<c>ProductBarcodes:Enabled</c>) kapalıyken <c>null</c> ve telde yok; açıkken her zaman
+    /// dizi (boş olabilir). Alan ürün düzeyinde ve sonda: <c>Variants</c>'a girmez.
+    /// </param>
     public sealed record CatalogProductDto(
         Guid Id,
         Guid? CategoryId,
@@ -109,7 +126,8 @@ public sealed class LicensesWpfCatalogPullController : ControllerBase
         string? CoverPhotoKey,
         string? CoverPhotoUrl,
         List<CatalogVariantDto> Variants,
-        List<CatalogBroadcastCodeDto> BroadcastCodes);
+        List<CatalogBroadcastCodeDto> BroadcastCodes,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] List<CatalogProductBarcodeDto>? ProductBarcodes = null);
 
     /// <summary>
     /// Ürün kataloğunun sayfalı anlık görüntüsü. Sayfalama <b>Id üstünde keyset</b>:
@@ -141,38 +159,50 @@ public sealed class LicensesWpfCatalogPullController : ControllerBase
 
         // Maliyet (Cost) bilerek dışarda: WPF'in eşleştirme ve kart gösterimi
         // için gerekmiyor, kâr hesabı panelde yapılıyor.
-        var rows = await q
+        var page = await q
             .OrderBy(p => p.Id)
             .Take(take)
-            .Select(p => new CatalogProductDto(
-                p.Id, p.CategoryId, p.Code, p.Name, p.NameSearch,
-                p.DefaultPrice, p.ShelfLocation,
-                p.Axis1Name, p.Axis1Role == null ? null : (int?)p.Axis1Role,
-                p.Axis2Name, p.Axis2Role == null ? null : (int?)p.Axis2Role,
-                p.UpdatedAt,
-                // Kapak = en küçük SortOrder (ayrı IsCover bayrağı bilerek yok).
-                p.Photos.OrderBy(x => x.SortOrder)
-                        .Select(x => x.ObjectKey).FirstOrDefault(),
-                null,  // CoverPhotoUrl — ikinci aşamada, materyalizasyondan sonra imzalanarak doldurulur.
-                // Sıralama BİLEREK burada yok — SQL'e çevrilirdi ve sırayı
-                // veritabanının collation'ına bağlardı. Materyalizasyondan
-                // sonra, aşağıdaki döngüde bellekte SizeOrder ile sıralanıyor.
-                p.Variants
-                    .Select(v => new CatalogVariantDto(
-                        v.Id, v.Axis1Value, v.Axis2Value, v.Barcode, v.IsActive))
+            .Select(p => new
+            {
+                Card = new CatalogProductDto(
+                    p.Id, p.CategoryId, p.Code, p.Name, p.NameSearch,
+                    p.DefaultPrice, p.ShelfLocation,
+                    p.Axis1Name, p.Axis1Role == null ? null : (int?)p.Axis1Role,
+                    p.Axis2Name, p.Axis2Role == null ? null : (int?)p.Axis2Role,
+                    p.UpdatedAt,
+                    // Kapak = en küçük SortOrder (ayrı IsCover bayrağı bilerek yok).
+                    p.Photos.OrderBy(x => x.SortOrder)
+                            .Select(x => x.ObjectKey).FirstOrDefault(),
+                    null,  // CoverPhotoUrl — ikinci aşamada, materyalizasyondan sonra imzalanarak doldurulur.
+                    // Sıralama BİLEREK burada yok — SQL'e çevrilirdi ve sırayı
+                    // veritabanının collation'ına bağlardı. Materyalizasyondan
+                    // sonra, aşağıdaki döngüde bellekte SizeOrder ile sıralanıyor.
+                    p.Variants
+                        .Select(v => new CatalogVariantDto(
+                            v.Id, v.Axis1Value, v.Axis2Value, v.Barcode, v.IsActive))
+                        .ToList(),
+                    // Varyantların aksine bu sıralama SQL'de kalabiliyor: CreatedAt
+                    // bir tarih, sırası collation'dan bağımsız. Sıra yine de tel
+                    // sözleşmesinin parçası — WPF'e "en yeni başta" diye veriliyor
+                    // ve orada yeniden sıralanmıyor.
+                    p.BroadcastCodes
+                        .OrderByDescending(x => x.CreatedAt)
+                        // Guid tie-break'i belirsiz; kararın gerekçesi
+                        // PanelBroadcastCodesController.Get'te yazılı.
+                        .ThenByDescending(x => x.Id)
+                        .Select(x => new CatalogBroadcastCodeDto(
+                            x.SellerAxisValue, x.Code, x.CodeNormalized, x.CreatedAt))
+                        .ToList(),
+                    // ProductBarcodes — aşağıdaki döngüde bellekte, bayrağa göre doldurulur.
+                    // İfade ağacında isteğe bağlı parametre kullanılamaz (CS0854): açıkça null.
+                    null),
+                // Ürün barkodu satırları ürünle aynı projeksiyonda, aynı SQL deyiminde okunur
+                // (tasarım §5.6). Canlı süzgeç SQL'de değil bellekte: hedef anahtarının iki
+                // sütunu BIN2 ve SQL'de hiçbir sütunla karşılaştırılmıyor (ProductBarcodeRules).
+                Targets = p.TargetBarcodes
+                    .Select(t => new { t.SellerAxisName, t.SellerAxisValue, t.SellerAxisValueNorm, t.Barcode })
                     .ToList(),
-                // Varyantların aksine bu sıralama SQL'de kalabiliyor: CreatedAt
-                // bir tarih, sırası collation'dan bağımsız. Sıra yine de tel
-                // sözleşmesinin parçası — WPF'e "en yeni başta" diye veriliyor
-                // ve orada yeniden sıralanmıyor.
-                p.BroadcastCodes
-                    .OrderByDescending(x => x.CreatedAt)
-                    // Guid tie-break'i belirsiz; kararın gerekçesi
-                    // PanelBroadcastCodesController.Get'te yazılı.
-                    .ThenByDescending(x => x.Id)
-                    .Select(x => new CatalogBroadcastCodeDto(
-                        x.SellerAxisValue, x.Code, x.CodeNormalized, x.CreatedAt))
-                    .ToList()))
+            })
             .ToListAsync(ct);
 
         // Varyant sırası TEL SÖZLEŞMESİNİN parçası: CatalogPullDtos'ta yazdığı gibi
@@ -195,12 +225,34 @@ public sealed class LicensesWpfCatalogPullController : ControllerBase
         // normalleştiriyor: kolonu dolduran fonksiyonun ta kendisi
         // (LicenseDbContext.SyncDerivedColumns), yani sonuç kolonla birebir aynı ve
         // istemci sözleşmesi genişlemiyor.
-        for (var i = 0; i < rows.Count; i++)
+        //
+        // Ürün barkodları da burada kurulur: yalnız canlı satırlar, kural tek yardımcıda
+        // (ProductBarcodeRules.Live), sıra normalize değere göre ordinal. Alan BİLEREK
+        // ürün düzeyinde ve sonda, `variants`'a girmez: eski masaüstü oraya giren her
+        // satırı gerçek beden sayar (kart, etiket, sipariş hedefi). Bayrak kapalıyken
+        // null: alan telde hiç yok, masaüstü bugünkü gibi davranır.
+        var rows = new List<CatalogProductDto>(page.Count);
+        foreach (var item in page)
         {
-            rows[i] = rows[i] with
+            var card = item.Card;
+            rows.Add(card with
             {
-                Variants = [.. SizeOrder.Sort(rows[i].Variants, v => v.Axis1Value, v => v.Axis2Value, v => v.Id)]
-            };
+                Variants = [.. SizeOrder.Sort(card.Variants, v => v.Axis1Value, v => v.Axis2Value, v => v.Id)],
+                ProductBarcodes = _productBarcodes
+                    ? ProductBarcodeRules.Live(
+                            card.Axis1Name, (AxisRole?)card.Axis1Role, card.Axis2Name, (AxisRole?)card.Axis2Role,
+                            card.Variants.Select(v => (v.Axis1Value, v.Axis2Value)),
+                            item.Targets.Select(t => new ProductTargetBarcode
+                            {
+                                SellerAxisName = t.SellerAxisName,
+                                SellerAxisValue = t.SellerAxisValue,
+                                SellerAxisValueNorm = t.SellerAxisValueNorm,
+                                Barcode = t.Barcode,
+                            }))
+                        .Select(t => new CatalogProductBarcodeDto(t.SellerAxisValue, t.Barcode))
+                        .ToList()
+                    : null,
+            });
         }
 
         // İmzalama YEREL bir HMAC, ağ çağrısı değil — sayfa başına en çok 500

@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
@@ -33,15 +34,17 @@ public sealed partial class PanelProductsController : ControllerBase
     private readonly IBroadcastMediaStorage _storage;
     private readonly BarcodeAllocator _barcodes;
     private readonly ILogger<PanelProductsController> _log;
+    private readonly bool _productBarcodes;
 
     public PanelProductsController(
         LicenseDbContext db, IBroadcastMediaStorage storage, BarcodeAllocator barcodes,
-        ILogger<PanelProductsController> log)
+        ILogger<PanelProductsController> log, IOptions<ProductBarcodeOptions> productBarcodes)
     {
         _db = db;
         _storage = storage;
         _barcodes = barcodes;
         _log = log;
+        _productBarcodes = productBarcodes.Value.Enabled;
     }
 
     // DİKKAT — positional record'da doğrulama attribute'u PARAMETREYE yazılır,
@@ -85,6 +88,19 @@ public sealed partial class PanelProductsController : ControllerBase
     public sealed record VariantDto(
         Guid Id, string? Axis1Value, string? Axis2Value, string? Barcode, bool IsActive);
 
+    /// <summary>
+    /// Bir hedefin ürün barkodu (tasarım §5.1): satıcı ekseni değeri satırın ham yazımıyla, satıcı ekseni yoksa
+    /// <c>null</c>; numara 10 haneli, sayaçtan. Panelin kendi kaydı (<see cref="VariantDto"/> ile masaüstünün
+    /// <c>CatalogVariantDto</c>'su gibi ayrı); JSON biçimi masaüstü çekmesinin <c>CatalogProductBarcodeDto</c>'suyla
+    /// aynıdır ve testlerle sabittir.
+    /// </summary>
+    public sealed record ProductBarcodeDto(string? SellerAxisValue, string Barcode);
+
+    /// <param name="ProductBarcodes">
+    /// Ürünün canlı hedeflerinin ürün barkodları (<see cref="ProductBarcodeRules"/>), normalize değere göre ordinal,
+    /// <c>""</c> önce. Bayrak (<c>ProductBarcodes:Enabled</c>) kapalıyken <c>null</c> ve telde yok; açıkken her zaman
+    /// dizi (boş olabilir). Yalnız katalog görünümünde: stok kartı (<see cref="StockProductDto"/>) taşımaz.
+    /// </param>
     public sealed record ProductDto(
         Guid Id,
         Guid? CategoryId,
@@ -101,7 +117,8 @@ public sealed partial class PanelProductsController : ControllerBase
         bool IsArchived,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt,
-        IReadOnlyList<VariantDto> Variants);
+        IReadOnlyList<VariantDto> Variants,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<ProductBarcodeDto>? ProductBarcodes = null);
 
     public sealed record ProductRowDto(
         Guid Id,
@@ -207,9 +224,9 @@ public sealed partial class PanelProductsController : ControllerBase
                 && c.Path.StartsWith(path)));
         }
 
-        // Eşleşme satış aramasıyla ortak kuraldır (ad, SK kodu, tam varyant barkodu).
+        // Eşleşme satış aramasıyla ortak kuraldır (ad, SK kodu, tam varyant barkodu, canlı ürün barkodu).
         if (!string.IsNullOrWhiteSpace(q))
-            query = ProductSearch.Match(query, licenseId.Value, q);
+            query = await ProductSearch.MatchAsync(_db, query, licenseId.Value, q, ct);
 
         var total = await query.CountAsync(ct);
 
@@ -521,21 +538,38 @@ public sealed partial class PanelProductsController : ControllerBase
         // Yeni eksensiz kartta veya eksen kapatılınca bir kez ayır. Var olan
         // varyantın barkodu ve sayaç sıradan bir düzenlemede değişmez.
         var needsVariant = product.Axis1Name is null && product.Variants.Count == 0;
-        if (needsVariant)
+        // Satıcı ekseni olmayan ürünün '' hedefi (tasarım §5.3): satırı yoksa bu
+        // kayıtta numara alır, yayın kodunu beklemez (yeni kart, satıcı eksenini
+        // kapatan güncelleme). Satırı olan kartta sıradan güncelleme ayırmaz; eksen
+        // değişmeden eksik satır ancak özellikten önce açılmış kartta olur.
+        var needsTarget = product.SellerAxis == 0
+            && !await _db.ProductTargetBarcodes.AnyAsync(
+                t => t.ProductId == product.Id && t.SellerAxisName == "", ct);
+        if (needsVariant || needsTarget)
         {
-            // Yeni ürün ucuyla ortak yardımcı: istek başına tek ayırma.
-            var numbers = await NewProductNumbers.AllocateAsync(_barcodes, product.LicenseId, 1, ct);
-            var created = BuildAutoVariant(product, now, numbers.VariantBarcodes[0]);
-            // Önce navigasyona, sonra DbSet'e: EF'in fixup'ı koleksiyonda zaten varsa
-            // bir daha eklemez. Ters sırada aynı satır listeye İKİ kez giriyor ve
-            // yanıt DTO'su varyantı çift gösteriyordu (DB'de tek satır vardı).
-            product.Variants.Add(created);
-            _db.ProductVariants.Add(created);
+            // Yeni ürün ucuyla ortak yardımcı: istek başına tek ayırma. Otomatik
+            // satırın numarası önce, ürün barkodu ayırmanın sonunda; eksensiz kartın
+            // otomatik varyant numarası ürün barkodu yapılmaz, iki ayrı numaradır.
+            var numbers = await NewProductNumbers.AllocateAsync(
+                _barcodes, product.LicenseId, needsVariant ? 1 : 0, needsTarget, ct);
+            if (needsVariant)
+            {
+                var created = BuildAutoVariant(product, now, numbers.VariantBarcodes[0]);
+                // Önce navigasyona, sonra DbSet'e: EF'in fixup'ı koleksiyonda zaten varsa
+                // bir daha eklemez. Ters sırada aynı satır listeye İKİ kez giriyor ve
+                // yanıt DTO'su varyantı çift gösteriyordu (DB'de tek satır vardı).
+                product.Variants.Add(created);
+                _db.ProductVariants.Add(created);
+            }
+
+            if (needsTarget)
+                _db.ProductTargetBarcodes.Add(
+                    ProductBarcodeRules.NewRow(product, null, numbers.ProductBarcode!, now));
         }
 
         try
         {
-            // Sayaç, varyant ve kart aynı işlemde yazılır.
+            // Sayaç, varyant, hedef satırı ve kart aynı işlemde yazılır.
             await _db.SaveChangesAsync(ct);
             return null;
         }
@@ -545,8 +579,9 @@ public sealed partial class PanelProductsController : ControllerBase
                 detail: "Ürün kodu üretilirken çakışma oldu. Lütfen tekrar kaydet.",
                 statusCode: 409);
         }
-        catch (DbUpdateException ex) when (needsVariant &&
-            (CatalogWriteConflict.Counter(ex) || CatalogWriteConflict.Barcode(ex)))
+        catch (DbUpdateException ex) when ((needsVariant || needsTarget) &&
+            (CatalogWriteConflict.Counter(ex) || CatalogWriteConflict.Barcode(ex)
+             || CatalogWriteConflict.ProductBarcode(ex)))
         {
             return CatalogWriteConflict.CounterBusy(this);
         }
@@ -612,6 +647,13 @@ public sealed partial class PanelProductsController : ControllerBase
             .Where(x => x.LicenseId == product.LicenseId && x.ProductId == product.Id)
             .ToListAsync(ct);
         _db.ProductBroadcastCodes.RemoveRange(codes);
+
+        // Ürün barkodu satırları da aynı gerekçeyle açıkça siliniyor (FK yine
+        // Cascade). Ürün silme satırları silen TEK yol; numara bir daha verilmez.
+        var targetBarcodes = await _db.ProductTargetBarcodes
+            .Where(x => x.LicenseId == product.LicenseId && x.ProductId == product.Id)
+            .ToListAsync(ct);
+        _db.ProductTargetBarcodes.RemoveRange(targetBarcodes);
 
         _db.ProductVariants.RemoveRange(product.Variants);
         _db.Products.Remove(product);
@@ -835,6 +877,13 @@ public sealed partial class PanelProductsController : ControllerBase
     /// eklenen dördüncü çağrıda unutulurdu — kural atlanamayacağı tek noktada.
     /// Metot bu yüzden static değil: erişim istekten (<see cref="HidesCost"/>) okunuyor.
     /// Get, Create, Update ve arşiv/geri açma (erken dönüşler dahil) hep buradan geçer.
+    ///
+    /// <para><see cref="ProductDto.ProductBarcodes"/> da YALNIZ burada kurulur (tasarım §5.6): Get, Create, Update,
+    /// Archive, Unarchive ve tek ekran ucunun 201/200'ü buradan geçer; bayrağın ve canlı satır kuralının
+    /// atlanabileceği ikinci bir yer yok. Bayrak kapalıyken alan <c>null</c>, telde hiç yok. Açıkken ürünün satırları
+    /// izlemesiz okunur ve canlı süzgeç bellekte uygulanır (<see cref="ProductBarcodeRules.Live(Product, IEnumerable{ProductTargetBarcode})"/>):
+    /// hedef anahtarının iki sütunu BIN2 ve SQL'de hiçbir sütunla karşılaştırılmıyor. Uyuyan ve yetim satırlar düşer;
+    /// liste boş olabilir. Stok kartı (<see cref="ToStockDto"/>) numara taşımaz.</para>
     /// </summary>
     private async Task<ProductDto> ToDtoAsync(Product p, CancellationToken ct)
     {
@@ -849,6 +898,17 @@ public sealed partial class PanelProductsController : ControllerBase
                 photo.Id, photo.ObjectKey, photo.ContentType, photo.SizeBytes,
                 photo.Width, photo.Height, photo.SortOrder,
                 await _storage.CreateDownloadUrlAsync(photo.ObjectKey, ct)));
+
+        List<ProductBarcodeDto>? barcodes = null;
+        if (_productBarcodes)
+        {
+            var rows = await _db.ProductTargetBarcodes.AsNoTracking()
+                .Where(t => t.ProductId == p.Id)
+                .ToListAsync(ct);
+            barcodes = ProductBarcodeRules.Live(p, rows)
+                .Select(t => new ProductBarcodeDto(t.SellerAxisValue, t.Barcode))
+                .ToList();
+        }
 
         return new ProductDto(
             p.Id, p.CategoryId, p.Code, p.Name, p.DefaultPrice,
@@ -872,7 +932,8 @@ public sealed partial class PanelProductsController : ControllerBase
             OrderedVariants(p)
                 .Select(v => new VariantDto(
                     v.Id, v.Axis1Value, v.Axis2Value, v.Barcode, v.IsActive))
-                .ToList());
+                .ToList(),
+            ProductBarcodes: barcodes);
     }
 
     /// <summary>

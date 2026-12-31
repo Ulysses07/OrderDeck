@@ -314,6 +314,13 @@ services:
       # düşürüp deploy'u kilitlemesin. ActivePcWindowDays compose'da YOK: kod
       # varsayılanı 14 gün; boş string'le eklenirse int binder'ı ayrıştıramaz.
       PersonBalance__MinClientVersion: "${PersonBalance__MinClientVersion:-}"
+      # Ürün barkodu (tasarım 2026-12-28 §5.5): görünürlük bayrağı. Kapalıyken numaralar
+      # verilir, aramalar ve onarım işi çalışır; üç alan telde yok. Varsayılan "false"
+      # ZORUNLU (IntakeLogin dersi); yalnız true/false okunur, başka değer kapalı sayılır
+      # ve açılışta tek uyarı yazılır. ÖN KOŞUL: bütün lisansların etkin masaüstleri bu
+      # işi taşıyan sürümde (`product-barcode-readiness`, deploy/README.md "Ürün barkodu
+      # bayrağı"). Açıldıktan sonra kapatılırsa basılı ürün etiketleri çalışmaz olur.
+      ProductBarcodes__Enabled: "${ProductBarcodes__Enabled:-false}"
       # Kayıt formu "hesabınla bağlan" (PR #360, karanlık deploy). Bayraklar
       # yazılmadıkça uçlar 404 — Google doğrulaması ONAYLANMADAN
       # IntakeLogin__YouTubeEnabled açılmaz. Facebook için AYRI Consumer app
