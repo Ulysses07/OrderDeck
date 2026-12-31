@@ -19,7 +19,9 @@ public interface IBroadcastMediaStorage
     Task<IReadOnlyList<MediaDeleteFailure>> DeleteObjectsAsync(IReadOnlyList<string> keys, CancellationToken ct = default);
 }
 
-public sealed record MediaObjectInfo(long SizeBytes, string ContentType);
+/// <summary>Nesnenin HEAD bilgisi. <paramref name="LastModified"/> nesnenin son yazılma anı (UTC); tek ekran kaydı
+/// kart doğmadan yüklenen fotoğrafın yaşını bununla ölçer (<c>ProductPhotoProbe</c>). Boş = bilinmiyor.</summary>
+public sealed record MediaObjectInfo(long SizeBytes, string ContentType, DateTimeOffset? LastModified = null);
 
 /// <summary>Listeleme satırı. <paramref name="LastModified"/> ödemsiz süre
 /// (grace period) kıyasında kullanılıyor — yeni yüklenmiş ama henüz

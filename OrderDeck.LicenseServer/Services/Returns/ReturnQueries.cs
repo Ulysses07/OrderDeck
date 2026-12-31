@@ -435,10 +435,9 @@ public sealed class ReturnQueries
                 }
 
                 if (!product.IsArchived)
-                    options = own
-                        .Where(v => IsExchangeTarget(product.IsArchived, axisless: false, v.IsActive, v.Id, link.VariantId))
-                        .OrderBy(v => v.Axis1Norm, StringComparer.Ordinal)
-                        .ThenBy(v => v.Axis2Norm, StringComparer.Ordinal)
+                    options = SizeOrder.Sort(
+                            own.Where(v => IsExchangeTarget(product.IsArchived, axisless: false, v.IsActive, v.Id, link.VariantId)),
+                            v => v.Axis1Value, v => v.Axis2Value, v => v.Id)
                         .Select(v =>
                         {
                             var (optionSize, optionColor) = AxesOf(product, v);
