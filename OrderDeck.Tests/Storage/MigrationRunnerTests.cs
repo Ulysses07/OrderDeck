@@ -51,7 +51,7 @@ public class MigrationRunnerTests
         tables.Should().NotContain("LabelBackup");
 
         var version = conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1");
-        version.Should().Be(56);
+        version.Should().Be(57);
 
         // Göç 055: hedefi henüz yerelde olmayan müşteri yönlendirmesi bekletilir.
         tables.Should().Contain("CustomerPendingRedirect");
@@ -115,7 +115,7 @@ public class MigrationRunnerTests
 
         using var conn = db.Open();
         var version = conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1");
-        version.Should().Be(56);
+        version.Should().Be(57);
     }
 
     /// <summary>
@@ -140,7 +140,7 @@ public class MigrationRunnerTests
 
         new MigrationRunner(db).Run();
 
-        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(56);
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(57);
         SchemaDigest.Of(conn, columns).Should().Be(before, "tablolar eklenir; çekiş imleci dışında var olan satırlar değişmez");
         conn.Query<string>("SELECT name FROM pragma_table_info('CustomerPendingRedirect') ORDER BY cid")
             .Should().Equal("FromId", "ToId", "At");
@@ -153,7 +153,7 @@ public class MigrationRunnerTests
         conn.ExecuteScalar<long>("SELECT COUNT(*) FROM CustomerPurgedCanonical").Should().Be(0);
 
         new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(54)).Run();
-        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(56,
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(57,
             "önceki sürümün koşucusu yeni şemada no-op");
     }
 
@@ -189,6 +189,53 @@ public class MigrationRunnerTests
         cursors.Upsert(CustomerChangesPullService.CursorName, first, seq: 900);   // akış yeniden ilerledi
         new MigrationRunner(db).Run();                                           // ikinci açılış
         cursors.Get(CustomerChangesPullService.CursorName, first)!.Seq.Should().Be(900, "bir kez: ikinci açılışta geri sarılmaz");
+    }
+
+    [Fact]
+    public void Goc057_UrunBarkoduTablosunuKurar_VarOlanSatirlarDegismez()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(56)).Run();
+        using var conn = db.Open();
+        conn.Execute("""
+            INSERT INTO CatalogProduct (Id, Code, CodeNormalized, Name, DefaultPrice, UpdatedAt)
+            VALUES ('p1', 'SK00001', 'SK00001', 'Örnek Elbise', 100, 0);
+            INSERT INTO CatalogBroadcastCode (ProductId, SellerAxisValue, Code, CodeNormalized, CreatedAt, SortOrder)
+            VALUES ('p1', NULL, 'ATEŞ', 'ATES', 0, 0);
+            """);
+        var columns = SchemaDigest.Columns(conn);
+        var before = SchemaDigest.Of(conn, columns);
+
+        new MigrationRunner(db).Run();
+
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(57);
+        SchemaDigest.Of(conn, columns).Should().Be(before, "göç yalnız tablo ekler");
+        conn.Query<(string Name, string Type, long NotNull)>(
+                @"SELECT name, type, ""notnull"" FROM pragma_table_info('CatalogProductBarcode') ORDER BY cid")
+            .Should().Equal(("ProductId", "TEXT", 1L), ("SellerAxisValue", "TEXT", 0L), ("Barcode", "TEXT", 1L));
+        conn.Query<(string Name, long Unique)>(
+                @"SELECT name, ""unique"" FROM pragma_index_list('CatalogProductBarcode') ORDER BY name")
+            .Should().Equal(("IX_CatalogProductBarcode_Barcode", 0L), ("IX_CatalogProductBarcode_ProductId", 0L));
+        conn.Query<(string IndexName, string ColumnName)>(
+                @"SELECT il.name AS IndexName, ii.name AS ColumnName
+                  FROM pragma_index_list('CatalogProductBarcode') il, pragma_index_info(il.name) ii
+                  ORDER BY il.name, ii.seqno")
+            .Should().Equal(("IX_CatalogProductBarcode_Barcode", "Barcode"), ("IX_CatalogProductBarcode_ProductId", "ProductId"));
+        conn.ExecuteScalar<long>("SELECT COUNT(*) FROM pragma_foreign_key_list('CatalogProductBarcode')").Should().Be(0);
+
+        new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(56)).Run();
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1")
+            .Should().Be(57, "önceki sürümün koşucusu yeni şemada iş yapmaz");
+    }
+
+    [Fact]
+    public void GomuluGocNumaralari_TekilArdisikVeKendiSurumunuYazar()
+    {
+        var scripts = EmbeddedMigrationScripts.UpTo(int.MaxValue);
+
+        // MigrationRunner aynı numaralı ikinci betiği temiz kurulumda da sessizce atlar (MigrationRunner.cs:107-112).
+        scripts.Select(s => s.Version).Should().Equal(Enumerable.Range(1, scripts.Count));
+        scripts.Should().OnlyContain(s => s.Sql.Contains($"UPDATE _meta SET SchemaVersion = {s.Version} WHERE Id = 1"));
     }
 
     [Fact]

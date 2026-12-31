@@ -23,6 +23,12 @@ namespace OrderDeck.Licensing.Api.Models;
 /// Ürüne verilmiş yayın kodları; sunucu <b>en yeni önce</b> sıralayıp gönderiyor.
 /// Dizideki konum sıralamanın kendisidir (bkz. <c>027_catalog_broadcast_codes.sql</c>).
 /// </param>
+/// <param name="ProductBarcodes">
+/// Ürün barkodları: yalnız canlı hedefler, sunucunun gönderdiği sırayla.
+/// Alan yoksa (eski sunucu ya da <c>ProductBarcodes:Enabled</c> kapalı) null
+/// gelir ve boş liste sayılır. Satırlar <c>Variants</c>'a <b>asla karışmaz</b>:
+/// ürün barkodu bir beden değildir.
+/// </param>
 public sealed record CatalogProductPullItem(
     Guid Id,
     Guid? CategoryId,
@@ -39,7 +45,8 @@ public sealed record CatalogProductPullItem(
     string? CoverPhotoKey,
     string? CoverPhotoUrl,
     List<CatalogVariantPullItem> Variants,
-    List<CatalogBroadcastCodePullItem> BroadcastCodes);
+    List<CatalogBroadcastCodePullItem> BroadcastCodes,
+    List<CatalogProductBarcodePullItem>? ProductBarcodes = null);
 
 /// <summary>Bir ürünün tek varyantı; sırası taşıyıcı dizinin konumundan gelir.</summary>
 public sealed record CatalogVariantPullItem(
@@ -58,6 +65,15 @@ public sealed record CatalogBroadcastCodePullItem(
     string Code,
     string CodeNormalized,
     DateTimeOffset CreatedAt);
+
+/// <summary>
+/// Bir hedefin (ürün + satıcı ekseni değeri) ürün barkodu. <c>SellerAxisValue</c>
+/// null ise hedef ürünün tamamıdır (ürünün satıcı ekseni yok). Beden barkodu
+/// değildir; <c>Variants</c>'a asla karışmaz.
+/// </summary>
+public sealed record CatalogProductBarcodePullItem(
+    string? SellerAxisValue,
+    string Barcode);
 
 /// <summary>Kategori ağacının tek düğümü; <c>Path</c> sırası ata-önce dizer.</summary>
 public sealed record CatalogCategoryPullItem(

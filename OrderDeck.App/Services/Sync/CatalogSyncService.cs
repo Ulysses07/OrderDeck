@@ -176,7 +176,8 @@ public sealed class CatalogSyncService
                 {
                     ct.ThrowIfCancellationRequested();
                     return _licenseProvider.GetLicenseSelection() == selection;
-                });
+                },
+                pulled.SelectMany(ToProductBarcodes).ToList());
             if (!committed)
             {
                 _log.LogInformation("Lisans seçimi değişti. Önceki katalog turu kaydedilmedi.");
@@ -338,6 +339,15 @@ public sealed class CatalogSyncService
             c.CodeNormalized,
             c.CreatedAt.ToUnixTimeSeconds(),
             i));
+
+    // Alan yoksa (eski sunucu ya da bayrak kapalı) liste boş sayılır. Değer ham
+    // saklanır (ToVariants'ın kuralı). Gövdedeki null öğe ya da boş numara
+    // atlanır: tek bir bozuk öğe bütün turu düşürüp replikayı bayatlatmasın.
+    // Ayrı imleç yok: satırlar bugünkü tam anlık görüntüyle gelir.
+    private static IEnumerable<CatalogProductBarcode> ToProductBarcodes(CatalogProductPullItem p) =>
+        (p.ProductBarcodes ?? [])
+            .Where(b => b is not null && !string.IsNullOrWhiteSpace(b.Barcode))
+            .Select(b => new CatalogProductBarcode(p.Id.ToString("N"), b.SellerAxisValue, b.Barcode));
 
     private static CatalogCategory ToCategory(CatalogCategoryPullItem c) => new(
         c.Id.ToString("N"), c.ParentCategoryId?.ToString("N"),

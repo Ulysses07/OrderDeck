@@ -151,6 +151,53 @@ public class ProductCardViewModelTests
     }
 
     [Fact]
+    public void Kodsuz_hedefin_barkodu_yayin_kodu_yok_der()
+    {
+        static string Numara(int n) => n.ToString("D10");
+        var (vm, repo, _, _, _) = Make();
+        repo.Replace(
+            [Product("p1", "SK00001", "Örnek Elbise"),
+             new CatalogProduct("p2", null, "SK00002", "SK00002", "Örnek Kolye", 50m, null, null, null, null, null, null, 0)],
+            [V("v1", "p1", "Kırmızı", "M"), V("v2", "p1", "Mavi", "M", 1),
+             new CatalogVariant("v3", "p1", "Kırmızı", "L", Numara(7203), false, 2)],
+            [], [BroadcastCode("p1", "Kırmızı", "Ateş")],
+            [new CatalogProductBarcode("p1", "Mavi", Numara(7201)), new CatalogProductBarcode("p2", null, Numara(7202))]);
+
+        vm.Load(Numara(7202));
+        vm.IsUnknown.Should().BeTrue();
+        vm.UnknownTitle.Should().Be($"{Numara(7202)}: bu ürünün yayın kodu yok");
+        vm.UnknownHint.Should().Be("Panelden yayın kodu verin");
+        vm.Load(Numara(7201));
+        vm.UnknownTitle.Should().Be($"{Numara(7201)}: Mavi için yayın kodu yok");
+
+        var bildirilen = new List<string?>();
+        vm.PropertyChanged += (_, e) => bildirilen.Add(e.PropertyName);
+        vm.Load(Numara(7203));
+        vm.UnknownTitle.Should().Be($"{Numara(7203)} katalogda yok", "pasif beden barkodu bugünkü iletiyi korur");
+        vm.UnknownHint.Should().Be("Ürünü panelden ekleyin");
+        bildirilen.Should().Contain(new[] { nameof(ProductCardViewModel.UnknownTitle), nameof(ProductCardViewModel.UnknownHint) });
+        vm.Load("Z999");
+        vm.UnknownTitle.Should().Be("Z999 katalogda yok");
+
+        // Aynı ham metnin sebebi bir katalog turundan sonra değişir ("Kataloğu
+        // şimdi yenile"): Code eşit kaldığı için onun bildirimi susar, ilk iki
+        // satırı yalnız Load'un kendi bildirimi tazeler.
+        var gelecek = Numara(7206);
+        vm.Load(gelecek);
+        vm.UnknownTitle.Should().Be($"{gelecek} katalogda yok");
+        repo.Replace(
+            [new CatalogProduct("p3", null, "SK00003", "SK00003", "Örnek Çanta", 50m, null, null, null, null, null, null, 0)],
+            [], [], [], [new CatalogProductBarcode("p3", null, gelecek)]);
+        bildirilen.Clear();
+        vm.Load(gelecek);
+        vm.Code.Should().Be(gelecek);
+        vm.UnknownTitle.Should().Be($"{gelecek}: bu ürünün yayın kodu yok");
+        vm.UnknownHint.Should().Be("Panelden yayın kodu verin");
+        bildirilen.Should().NotContain(nameof(ProductCardViewModel.Code), "aynı metin: haberi Code değil Load verir");
+        bildirilen.Should().Contain(new[] { nameof(ProductCardViewModel.UnknownTitle), nameof(ProductCardViewModel.UnknownHint) });
+    }
+
+    [Fact]
     public void Known_code_loads_name_and_active_variants()
     {
         var (vm, repo, _, _, _) = Make();

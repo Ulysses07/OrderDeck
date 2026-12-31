@@ -21,7 +21,8 @@ namespace OrderDeck.App.ViewModels;
 /// <summary>
 /// Müşteri kartının "Ürün ekle" çekmecesi: yayın dışı satış (plan 2026-12-18 W06; tasarım §6 "Masaüstü ekranları").
 /// Ürün yerel katalog kopyasında aranır (<see cref="CatalogReplicaRepository.SearchForSale"/>: SK kodu, ad, tam
-/// barkod); barkodla bulunan ürünün bedeni seçili gelir. Her satır katalog fiyatıyla gelir ve değiştirilebilir. Boş,
+/// barkod); beden barkoduyla bulunan ürünün bedeni seçili gelir, ürün barkoduyla bulunanda beden seçilmez. Her satır
+/// katalog fiyatıyla gelir ve değiştirilebilir. Boş,
 /// okunamayan ya da eksi fiyat gönderilmez, 0 TL yalnız satırın açık onayıyla gider, eksenli üründe beden seçilmeden
 /// gönderilmez. Satırlar tek <c>add-sale</c> niyetiyle yönlendiriciden gider
 /// (<see cref="ILabelEditor.AddOffBroadcastSaleAsync"/>); yerel yazım ve çevrimdışı kuyruk yok.
@@ -73,7 +74,7 @@ public sealed partial class OffBroadcastSaleViewModel : ViewModelBase
     /// <summary>Arama kutusu: SK kodu, ürün adı ya da barkod. Her değişiklikte yerel kopyada aranır.</summary>
     [ObservableProperty] private string _searchText = "";
 
-    /// <summary>Aramanın sonuçları; barkodla bulunanda eşleşen beden.</summary>
+    /// <summary>Aramanın sonuçları; beden barkoduyla bulunanda eşleşen beden (ürün barkoduyla bulunanda yok).</summary>
     public ObservableCollection<OffBroadcastSaleSearchResult> Results { get; } = new();
 
     /// <summary>Arama yapıldı ve ürün bulunamadı.</summary>
@@ -165,7 +166,8 @@ public sealed partial class OffBroadcastSaleViewModel : ViewModelBase
     private bool CanAdd(OffBroadcastSaleSearchResult? result) => result is not null && CanEdit;
 
     /// <summary>Sonucu satır olarak ekler (aynı ürün iki kez eklenebilir: iki adet). Eksenli üründe yalnız etkin
-    /// bedenler sunulur; barkodla bulunanda o beden seçilidir. Arama temizlenir.</summary>
+    /// bedenler sunulur; beden barkoduyla bulunanda o beden seçilidir, ürün barkoduyla bulunanda beden seçilmez. Arama
+    /// temizlenir.</summary>
     [RelayCommand(CanExecute = nameof(CanAdd))]
     private void Add(OffBroadcastSaleSearchResult? result)
     {
@@ -316,7 +318,8 @@ public sealed partial class OffBroadcastSaleViewModel : ViewModelBase
     }
 }
 
-/// <summary>Arama sonucunun bir ürünü; <paramref name="MatchedVariantId"/> barkodla bulunan etkin beden.</summary>
+/// <summary>Arama sonucunun bir ürünü; <paramref name="MatchedVariantId"/> beden barkoduyla bulunan etkin beden, ürün
+/// barkoduyla bulunanda <c>null</c>.</summary>
 public sealed record OffBroadcastSaleSearchResult(CatalogProduct Product, string? MatchedVariantId)
 {
     private static readonly CultureInfo Tr = CultureInfo.GetCultureInfo("tr-TR");

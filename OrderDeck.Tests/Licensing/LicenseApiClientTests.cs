@@ -669,6 +669,56 @@ public sealed class LicenseApiClientTests
         p.BroadcastCodes[1].Code.Should().Be("BUZ");
     }
 
+    private static string Numara(int n) => n.ToString("D10");
+
+    [Fact]
+    public async Task GetCatalogProductsAsync_urun_barkodlarini_baglar_alan_yoksa_null_birakir()
+    {
+        var client = BuildClient(_ => FakeHttpMessageHandler.Json(200, $$"""
+            [{ "id":"{{Guid.NewGuid()}}", "code":"SK00001", "name":"Örnek Elbise", "nameSearch":"ORNEK ELBISE",
+               "defaultPrice":100, "updatedAt":"2026-12-30T10:00:00Z", "variants":[], "broadcastCodes":[],
+               "productBarcodes":[{ "sellerAxisValue":"Kırmızı", "barcode":"{{Numara(7501)}}" },
+                                  { "sellerAxisValue":null, "barcode":"{{Numara(7502)}}" }] },
+             { "id":"{{Guid.NewGuid()}}", "code":"SK00002", "name":"Örnek Etek", "nameSearch":"ORNEK ETEK",
+               "defaultPrice":100, "updatedAt":"2026-12-30T10:00:00Z", "variants":[], "broadcastCodes":[] }]
+            """));
+
+        var rows = await client.GetCatalogProductsAsync(Guid.NewGuid(), after: null);
+
+        rows[0].ProductBarcodes.Should().Equal(
+            new CatalogProductBarcodePullItem("Kırmızı", Numara(7501)),
+            new CatalogProductBarcodePullItem(null, Numara(7502)));
+        rows[0].Variants.Should().BeEmpty("ürün barkodu varyant dizisine girmez");
+        rows[1].ProductBarcodes.Should().BeNull("eski sunucu ya da kapalı bayrak: alan yok");
+    }
+
+    /// <summary>v0.9.15'teki kayıtların birebir kopyası: 16 konumsal alan, ProductBarcodes yok (tasarım §6).
+    /// DONDURULMUŞTUR: üretim tipine bağlanmaz; üretim kaydı değişse de "sahadaki eski sürüm" bu şekliyle kalır.</summary>
+    private sealed record CatalogProductPullItemV0915(Guid Id, Guid? CategoryId, string Code, string Name,
+        string NameSearch, decimal DefaultPrice, string? ShelfLocation, string? Axis1Name, int? Axis1Role,
+        string? Axis2Name, int? Axis2Role, DateTimeOffset UpdatedAt, string? CoverPhotoKey, string? CoverPhotoUrl,
+        List<VariantV0915> Variants, List<BroadcastCodeV0915> BroadcastCodes);
+    private sealed record VariantV0915(Guid Id, string? Axis1Value, string? Axis2Value, string? Barcode, bool IsActive);
+    private sealed record BroadcastCodeV0915(string? SellerAxisValue, string Code, string CodeNormalized, DateTimeOffset CreatedAt);
+
+    [Fact]
+    public void Surum_0915_kaydi_urun_barkodlu_govdeyi_hatasiz_okur()
+    {
+        // v0.9.15'in JsonOpts'u (LicenseApiClient.cs:12-16): yalnız harf duyarsızlığı ve camelCase.
+        var opts = new JsonSerializerOptions
+            { PropertyNameCaseInsensitive = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+        var body = $$"""
+            [{ "id":"{{Guid.NewGuid()}}", "code":"SK00001", "name":"Örnek Elbise", "nameSearch":"ORNEK ELBISE",
+               "defaultPrice":100, "updatedAt":"2026-12-30T10:00:00Z", "broadcastCodes":[],
+               "variants":[{ "id":"{{Guid.NewGuid()}}", "axis1Value":"M", "axis2Value":null, "barcode":null, "isActive":true }],
+               "productBarcodes":[{ "sellerAxisValue":null, "barcode":"{{Numara(7503)}}" }] }]
+            """;
+
+        var rows = JsonSerializer.Deserialize<List<CatalogProductPullItemV0915>>(body, opts);
+
+        rows.Should().ContainSingle().Which.Variants.Should().ContainSingle("ürün barkodu sahte beden üretmez");
+    }
+
     // ─── GetSalesChangesAsync (spec 2026-10-13 §4.4; W2-03) ────────────────
 
     private static string SalesSessionJson(Guid id, long seq) => $$"""

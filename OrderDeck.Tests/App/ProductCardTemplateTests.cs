@@ -128,6 +128,25 @@ public class ProductCardTemplateTests
         Assert.Null(error);
     }
 
+    [Fact]
+    public void KodsuzHedef_IlkIkiSatirDegisir_StokUyarisiKalir()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var numara = 7204.ToString("D10");
+            var texts = new List<string>();
+            CollectVisible(Lay(repo => repo.Replace(
+                [new CatalogProduct("p9", null, "SK00009", "SK00009", "Örnek Kolye", 50m, null, null, null, null, null, null, 0)],
+                [], [], [], [new CatalogProductBarcode("p9", null, numara)]), numara), texts);
+
+            Assert.Contains($"{numara}: bu ürünün yayın kodu yok", texts);
+            Assert.Contains("Panelden yayın kodu verin", texts);
+            Assert.Contains("Bu satış stoktan düşmeyecek", texts);
+            Assert.DoesNotContain(texts, t => t.Contains("katalogda yok") || t == "Ürünü panelden ekleyin");
+        });
+        Assert.True(error is null, error);
+    }
+
     /// <summary>
     /// 850px altındaki pencerede fotoğraf kısalır ki varyant listesi ekranda
     /// kalsın. Tetikleyicinin bağ yolu uzun ve kırılgan (ata <c>UserControl</c>

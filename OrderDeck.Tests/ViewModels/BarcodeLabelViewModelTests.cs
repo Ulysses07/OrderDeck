@@ -1,6 +1,7 @@
 using FluentAssertions;
 using OrderDeck.App.ViewModels;
 using OrderDeck.Core.Catalog;
+using OrderDeck.Labeling;
 using Xunit;
 
 namespace OrderDeck.Tests.ViewModels;
@@ -25,6 +26,9 @@ public class BarcodeLabelViewModelTests
             Elbise(), "ATES", "Siyah", "Beden", 2, variants, new[] { "M", "L" }));
         return sut;
     }
+
+    private static string Numara(int n) => n.ToString("D10");
+    private static CatalogProduct OrnekElbise() => Elbise() with { Name = "Örnek Elbise" };
 
     [Fact]
     public void Satir_secimi_degisince_CanPrint_bildirilir()
@@ -161,5 +165,75 @@ public class BarcodeLabelViewModelTests
         sut.ProductName.Should().Be("Pantolon");
         sut.BuildLabels().Should().ContainSingle()
             .Which.ProductName.Should().Be("Pantolon");
+    }
+
+    [Fact]
+    public void Urun_satiri_once_ve_secili_beden_satirlari_secili_degil()
+    {
+        var sut = new BarcodeLabelViewModel();
+        sut.Load(new BroadcastCodeResolution(OrnekElbise(), "ATEŞ", "Kırmızı", "Beden", 2,
+            new[] { V("v1", "Kırmızı", "M", Numara(7901)), V("v2", "Kırmızı", "L", Numara(7902)) },
+            new[] { "M", "L" }, ProductBarcode: Numara(7903)));
+
+        sut.Rows.Select(r => (r.Barcode, r.Display, r.IsSelected)).Should().Equal(
+            (Numara(7903), "Ürün etiketi · Kırmızı", true),
+            (Numara(7901), "Kırmızı · M", false),
+            (Numara(7902), "Kırmızı · L", false));
+        sut.CanPrint.Should().BeTrue();
+        sut.BuildLabels().Should().Equal(new BarcodeLabelDocument.Label(Numara(7903), "Örnek Elbise", "", "ATEŞ"));
+
+        // Kod yalnız ürün satırında: beden satırı elle seçilince beden etiketi
+        // olarak basılır (kod değil beden, 26 mm kapısı).
+        sut.Rows.Select(r => r.BroadcastCode).Should().Equal("ATEŞ", null, null);
+        sut.Rows[0].IsSelected = false;
+        sut.CanPrint.Should().BeFalse();
+        sut.Rows[1].IsSelected = true;
+        sut.CanPrint.Should().BeTrue();
+        sut.BuildLabels().Should().Equal(new BarcodeLabelDocument.Label(Numara(7901), "Örnek Elbise", "Kırmızı · M"));
+    }
+
+    [Fact]
+    public void Urun_barkodu_yoksa_bugunku_satirlar_eksensizde_tek_urun_satiri()
+    {
+        var kolye = new CatalogProduct("p2", null, "SK00002", "SK00002", "Örnek Kolye", 50m, null,
+            null, null, null, null, null, 0);
+        var otomatik = new[] { new CatalogVariant("v9", "p2", null, null, Numara(7904), true, 0) };
+        var sut = new BarcodeLabelViewModel();
+
+        sut.Load(new BroadcastCodeResolution(OrnekElbise(), "ATEŞ", "Kırmızı", "Beden", 2,
+            new[] { V("v1", "Kırmızı", "M", Numara(7901)), V("v2", "Kırmızı", "L", Numara(7902)) }, new[] { "M", "L" }));
+        sut.Rows.Should().HaveCount(2).And.OnlyContain(r => r.IsSelected, "ürün barkodu yoksa bugünkü davranış");
+
+        sut.Load(new BroadcastCodeResolution(kolye, "BUZ", null, null, 0, otomatik, Array.Empty<string>()));
+        sut.Rows.Should().ContainSingle().Which.Should().BeEquivalentTo(new { Barcode = Numara(7904), Display = "", IsSelected = true });
+
+        sut.Load(new BroadcastCodeResolution(kolye, "BUZ", null, null, 0, otomatik, Array.Empty<string>(), Numara(7905)));
+        sut.Rows.Should().ContainSingle("otomatik varyant satırı gizli: aynı ürünün adsız ikinci etiketi olmaz")
+            .Which.Should().BeEquivalentTo(new { Barcode = Numara(7905), Display = "Ürün etiketi", IsSelected = true });
+    }
+
+    [Fact]
+    public void Urun_etiketi_kodu_Turkce_buyuk_harfle_basar()
+    {
+        BroadcastCodeResolution Cozum(string kod) => new(OrnekElbise(), kod, "Kırmızı", "Beden", 2,
+            Array.Empty<CatalogVariant>(), Array.Empty<string>(), Numara(7906));
+        var sut = new BarcodeLabelViewModel();
+
+        sut.Load(Cozum("iğne"));
+        sut.BuildLabels().Single().BroadcastCode.Should().Be("İĞNE", "Türkçe kural: i → İ");
+        sut.Load(Cozum("Ateş"));
+        sut.BuildLabels().Single().BroadcastCode.Should().Be("ATEŞ", "katlanmış CodeNormalized değil");
+    }
+
+    [Fact]
+    public void Urun_etiketi_kartin_kodu_yerine_hedefin_guncel_kodunu_basar()
+    {
+        // Kutuya emekli kod elle yazıldı: kart "Ateş"le açık, hedefin güncel kodu "Kor" (§5.9).
+        var sut = new BarcodeLabelViewModel();
+        sut.Load(new BroadcastCodeResolution(OrnekElbise(), "Ateş", "Kırmızı", "Beden", 2,
+            Array.Empty<CatalogVariant>(), Array.Empty<string>(), Numara(7907), CurrentCode: "Kor"));
+
+        sut.Rows[0].BroadcastCode.Should().Be("KOR");
+        sut.BuildLabels().Should().Equal(new BarcodeLabelDocument.Label(Numara(7907), "Örnek Elbise", "", "KOR"));
     }
 }

@@ -45,7 +45,7 @@ public sealed class CustomerInvoiceBlockMigrationRollbackTests
         var id = Guid.NewGuid().ToString("N");
         using (var c = db.Open())
         {
-            c.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(56);
+            c.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(57);
             // Bu sürümün yazdığı dolu blok (ayrı fatura adresi, beyanlı), damgası açık.
             c.Execute(@"INSERT INTO Customer (Id, Platform, Username, DisplayName, FullName, Phone, FirstSeenAt, LastSeenAt,
                             InvoiceTitle, InvoiceTaxNumber, InvoiceTaxOffice, InvoiceEInvoiceDeclared,

@@ -30,8 +30,9 @@ public sealed class OffBroadcastSaleViewModelTests : IDisposable
 
     /// <summary>Mod On ve hazır lisans; sunucuda ve yerel katalog kopyasında aynı iki ürün: eksenli gömlek (M, XL
     /// etkin, S pasif) ve eksensiz kupa. <paramref name="inactiveS"/> pasif S bedeninin kimliğini ve barkodunu
-    /// değiştirir.</summary>
-    private Catalog Seed((Guid Id, string Barcode)? inactiveS = null)
+    /// değiştirir; <paramref name="shirtProductBarcode"/> doluysa gömleğin ürün barkodu olur (satıcı ekseni yok: ''
+    /// hedefi).</summary>
+    private Catalog Seed((Guid Id, string Barcode)? inactiveS = null, string? shirtProductBarcode = null)
     {
         _bed.ModeOn();
         _bed.Server.OffBroadcastReady = true;
@@ -57,7 +58,8 @@ public sealed class OffBroadcastSaleViewModelTests : IDisposable
                     inactiveS?.Barcode ?? "8690000000125", false, 2),
                 new CatalogVariant(N(Guid.NewGuid()), N(mug), null, null, null, true, 0),
             ],
-            [], []);
+            [], [],
+            shirtProductBarcode is null ? null : [new CatalogProductBarcode(N(shirt), null, shirtProductBarcode)]);
         return new Catalog(customer, shirt, m, xl, mug);
     }
 
@@ -129,6 +131,29 @@ public sealed class OffBroadcastSaleViewModelTests : IDisposable
 
         vm.AddCommand.Execute(byName);
         vm.Lines[1].SelectedVariant.Should().BeNull("adla bulunan eksenli üründe beden seçilir");
+    }
+
+    [Fact]
+    public void YerelArama_UrunBarkodu_UrunuBulur_BedenSecilmez()
+    {
+        var urunBarkodu = 7601.ToString("D10");
+        var c = Seed(shirtProductBarcode: urunBarkodu);
+        var vm = Sale(c.Customer);
+
+        vm.SearchText = $" {urunBarkodu} ";
+        var result = vm.Results.Should().ContainSingle().Subject;
+        result.ProductId.Should().Be(N(c.Shirt));
+        result.MatchedVariantId.Should().BeNull("ürün barkodu bir bedeni göstermez");
+
+        vm.AddCommand.Execute(result);
+        var line = vm.Lines.Should().ContainSingle().Subject;
+        line.Variants.Select(v => v.Text).Should().Equal(new[] { "M", "XL" }, "bütün etkin bedenler sunulur");
+        line.SelectedVariant.Should().BeNull("beden elle seçilir");
+
+        vm.SearchText = urunBarkodu[1..];
+        vm.Results.Should().BeEmpty("numara parça eşleşmez");
+        vm.SearchText = urunBarkodu[..^1];
+        vm.Results.Should().BeEmpty("baş parçası da eşleşmez");
     }
 
     [Fact]

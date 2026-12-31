@@ -10,6 +10,14 @@ public sealed class CatalogSaleTarget
     public static CatalogSaleTarget Empty { get; } = new();
     public string RawCode { get; } = "";
     public BroadcastCodeResolution? Resolution { get; }
+
+    /// <summary>
+    /// Barkod tanındı ama hedefinin yayın kodu yok: kart açılmaz, "yayın kodu
+    /// yok" der (tasarım 2026-12-28-urun-barkodu §5.8). Yalnız iç kurucudan
+    /// dolar; çözüm varken, metin hiç tanınmadığında ve pasif beden barkodunda
+    /// <c>null</c>.
+    /// </summary>
+    public UncodedTarget? Uncoded { get; }
     public string? Code => Resolution?.Code ?? (RawCode.Length == 0 ? null : RawCode);
     private readonly IReadOnlyDictionary<string, long> _generations = new Dictionary<string, long>();
     private readonly List<string> _binding = [];
@@ -17,10 +25,12 @@ public sealed class CatalogSaleTarget
 
     private CatalogSaleTarget() { }
 
-    internal CatalogSaleTarget(string rawCode, BroadcastCodeResolution? resolution, bool byBarcode, IDbTransaction tx)
+    internal CatalogSaleTarget(string rawCode, BroadcastCodeResolution? resolution, bool byBarcode, IDbTransaction tx,
+        UncodedTarget? uncoded = null)
     {
         RawCode = rawCode;
         Resolution = resolution;
+        Uncoded = uncoded;
         _binding.Add("code:" + SearchNormalizer.Normalize(rawCode));
         if (byBarcode) _binding.Add("barcode:" + rawCode);
         if (resolution is not null)

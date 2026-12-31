@@ -14,6 +14,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrderDeck.App.Services;
 using OrderDeck.App.Services.Sync;
+using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Licensing.Api;
@@ -603,6 +604,31 @@ public sealed class CatalogSyncServiceTests
         harness.Repo.FindByCode("Işıltı 1").Should().NotBeNull("karışık harf farkı önemsiz");
         harness.Repo.FindByCode("isilti 1").Should().NotBeNull("Türkçe harfler ASCII'ye katlanır");
         harness.Repo.FindByCode("ISILTI 1").Should().NotBeNull("ASCII + büyük harf");
+    }
+
+    [Fact]
+    public async Task UrunBarkodlari_ReplikayaIner_BosNumaraAtlanir_DusenUrununSatiriGider()
+    {
+        static string Numara(int n) => n.ToString("D10");
+        var elbise = CodedProduct(Guid.NewGuid(), "SK00011", []) with
+            { Name = "Örnek Elbise", ProductBarcodes = [new("Kırmızı", Numara(7401)), new("Mavi", Numara(7402)), new("Yeşil", "  "), null!] };
+        var kolye = CodedProduct(Guid.NewGuid(), "SK00012", []) with
+            { Name = "Örnek Kolye", Axis1Name = null, Axis1Role = null, ProductBarcodes = [new(null, Numara(7403))] };
+        var eski = CodedProduct(Guid.NewGuid(), "SK00013", []) with { Name = "Örnek Etek" };   // alan null (alansız gövde LicenseApiClientTests'te)
+        using var harness = Harness.WithCatalog([elbise, kolye, eski]);
+
+        (await harness.Service.SyncOnceAsync(CancellationToken.None)).Should().Be(3);
+        var id = elbise.Id.ToString("N");
+        harness.Repo.GetProductBarcodes(id).Should().Equal(
+            new CatalogProductBarcode(id, "Kırmızı", Numara(7401)), new CatalogProductBarcode(id, "Mavi", Numara(7402)));
+        harness.Repo.FindProductBarcode(Numara(7403))
+            .Should().Be(new CatalogProductBarcode(kolye.Id.ToString("N"), null, Numara(7403)));
+        harness.Repo.GetProductBarcodes(eski.Id.ToString("N")).Should().BeEmpty("alan yoksa boş liste");
+
+        harness.DropFirstProduct().Id.Should().Be(elbise.Id);
+        (await harness.Service.SyncOnceAsync(CancellationToken.None)).Should().Be(2);
+        harness.Repo.FindProductBarcode(Numara(7401)).Should().BeNull("silinen ya da arşivlenen ürünün numarası hayalet kalmaz");
+        harness.Repo.FindProductBarcode(Numara(7403)).Should().NotBeNull();
     }
 
     // ── Ya hep ya hiç ─────────────────────────────────────────────────────────
