@@ -131,6 +131,7 @@ public sealed class AppHost : IDisposable
             new OrderDeck.Core.Sales.ShipmentService(
                 sp.GetRequiredService<OrderDeck.Core.Storage.Repositories.ShipmentRepository>(),
                 sp.GetRequiredService<LabelRepository>(),
+                sp.GetRequiredService<CustomerRepository>(),
                 sp.GetRequiredService<IShippingSettingsProvider>()));
 
         // Domain

@@ -1,5 +1,6 @@
 using System.Windows;
 using OrderDeck.App.Services.Drawers;
+using OrderDeck.App.ViewModels;
 using OrderDeck.App.Views;
 using OrderDeck.App.Views.Drawers;
 using OrderDeck.Core.Storage.Repositories;
@@ -50,6 +51,9 @@ public sealed class WpfDialogService : IDialogService
 
     public Task ShowAsync(string message, string title, DialogSeverity severity = DialogSeverity.Info)
         => _drawers.ShowAsync(title, d => MessageDrawer.ForNotice(d, message, severity));
+
+    public Task<bool> ConfirmMergeAsync(MergeConfirmViewModel vm)
+        => _drawers.ShowAsync(MergeConfirmViewModel.Title, d => MergeConfirmDrawer.Create(d, vm));
 
     private static MessageBoxImage Icon(DialogSeverity severity) => severity switch
     {

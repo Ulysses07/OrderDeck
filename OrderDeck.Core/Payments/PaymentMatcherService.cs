@@ -58,7 +58,7 @@ public sealed class PaymentMatcherService
 
     public MatchResult Match(string customerId, string sessionId, decimal dekontAmount)
     {
-        var productTotal = _labels.GetCustomerSessionLabelTotal(customerId, sessionId);
+        var productTotal = _labels.GetCustomerSessionLabelTotalForRow(customerId, sessionId);
         var shipping = _shipping.Current().Settings;
 
         if (!shipping.IsEnabled)

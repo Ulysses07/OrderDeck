@@ -19,9 +19,9 @@ using Xunit;
 namespace OrderDeck.Tests.ViewModels;
 
 /// <summary>
-/// Müşteri kartının bakiye kimliği — spec 2026-10-11 §6.1-f, §8.4-6, §11 risk 4. Açılan satır GUID ("N") ise o satır
-/// (bugünkü gibi); değilse kişinin sahip satırı (<c>GetPaymentPerson(id).OwnerId</c>, sahip kuralı: GUID'li VE
-/// sunucunun kabul edeceği satır, spec §6.1-a). Sahip yoksa bugünkü "server eşlemesi yok" metni (W-havuz planı,
+/// Müşteri kartının bakiye kimliği — spec 2026-10-11 §6.1-f, §8.4-6, §11 risk 4; spec 2026-12-21 §6 (A2b). Her zaman
+/// kişinin temsil satırı (<c>GetPaymentPerson(id).OwnerId</c>, sahip kuralı: GUID'li VE sunucunun kabul edeceği satır,
+/// spec §6.1-a); sahip yoksa açılan GUID satırı. İkisi de yoksa bugünkü "server eşlemesi yok" metni (W-havuz planı,
 /// Spec ↔ kod farkı 19). Bakiye okuması ve "Bakiye Ekle" aynı Id'yi kullanır. <c>Load</c> bakiyeyi ateşle-unut çağırır;
 /// testler ayrıca <c>await ReloadBalanceAsync()</c> ile belirlenimli bekler, bu yüzden panel isteği iki kez kaydedilebilir.
 /// </summary>
@@ -156,8 +156,10 @@ public sealed class CustomerDetailOwnerBalanceTests
         hedef.Should().Be(beklenen, "Bakiye Ekle hedefini aynı yöntemden alır (AddBalanceDrawer.Create)");
     }
 
-    [Fact] // §6.1-f: açılan satır GUID'liyse bugünkü gibi o satır — sahibe düşmez
-    public async Task Guidli_satirdan_acilan_kart_bugunku_gibi_o_satiri_okur()
+    // Spec 2026-12-21 §6, A2b: bu test eskiden "açılan satır GUID'liyse o satır" diyordu. Sahip kararıyla bakiye anahtarı
+    // her zaman temsil satırıdır: kart A'dan da B'den de açılsa aynı tutarı gösterir, Bakiye Ekle aynı satıra yazar.
+    [Fact]
+    public async Task Guidli_satirdan_acilan_kart_temsil_satirini_okur()
     {
         var k = Kur();
         var a = Satir(k, GuidliId(), "instagram", KullaniciAdi(), TestPhone.NewE164());
@@ -167,11 +169,11 @@ public sealed class CustomerDetailOwnerBalanceTests
         k.Vm.Load(b.Id).Should().BeTrue();
         await k.Vm.ReloadBalanceAsync();
 
-        var beklenen = Guid.ParseExact(b.Id, "N");
+        var beklenen = Guid.ParseExact(a.Id, "N");
         var istekler = k.Stub.PanelBalanceRequests.ToArray();
         istekler.Should().NotBeEmpty();
         istekler.Should().OnlyContain(id => id == beklenen,
-            "açılan satır GUID'li: telefonlu sahip A olsa da kart B'nin kendi Id'siyle sorar");
+            "açılan satır GUID'li B olsa da kart kişinin temsil satırı (telefonlu A) ile sorar");
         k.Vm.TryGetProjectionId(out var hedef).Should().BeTrue();
         hedef.Should().Be(beklenen);
     }

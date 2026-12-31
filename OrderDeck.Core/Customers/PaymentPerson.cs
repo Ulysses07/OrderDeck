@@ -39,6 +39,47 @@ public sealed class PaymentPerson
         MemberIds = Members.Select(m => m.Id).ToList();
         MemberKey = KeyOf(MemberIds);
         OwnerId = PaymentOwnerRule.PickOwner(Members);
+        IsGrouped = Members.Count > 1;
+        ActionMemberIds = IsGrouped ? MemberIds : new[] { LeasedId };
+        ServerMemberIds = ServerMembersOf(LeasedId, Members, ActionMemberIds);
+    }
+
+    /// <summary>Kişide birden çok satır var mı (<see cref="CustomerGroup"/> ile bağlı üyeler).</summary>
+    public bool IsGrouped { get; }
+
+    /// <summary>Kargo bağlama, eşik ve karar havuzu, Elle gir, iade ve iptalin üyeleri (spec 2026-12-21 §8).
+    /// Tek üyeli kişide açılan satır (silinmiş olsa da, bugünkü davranış); gruplu kişide bütün üyeler, silinmişler
+    /// dahil (A3), sahip sırasıyla. A3'ten sonra her durumda <see cref="MemberIds"/> ile aynı küme; ad, kuralın tek
+    /// yeri olarak kalır (kural değişirse yalnız bu yüklem değişir). Satış hesabı bu kümeyi değil canlı üyeleri
+    /// kullanır (<see cref="SaleAccountRule"/>).</summary>
+    public IReadOnlyList<string> ActionMemberIds { get; }
+
+    /// <summary>Mod On'da sunucuya gönderilen aday kümesinin üyeleri: açılan satır GUID değilse yalnız o; değilse
+    /// <see cref="ActionMemberIds"/> içinden <see cref="PaymentOwnerRule.IsOwnerCandidate"/> olanlar (gruplu kişinin
+    /// silinmiş GUID üyeleri dahil, A3); hiçbiri değilse açılan satır. Gönderilemeyen yerel üyenin <c>GroupId</c>'si
+    /// sunucuya hiç ulaşmaz; onun etiketleri gönderilseydi kişinin her Elle gir'i <c>stale</c> dönerdi.
+    /// <para>Bilinen sınır (spec §8): yerelde ilk itişten önce silinmiş üye sunucuya hiç ulaşmaz ve burada ayırt
+    /// edilemez (itiş işareti yok); onun etiketleri mod On'da <c>stale</c> + tek yeniden denemeyle düşer.</para></summary>
+    public IReadOnlyList<string> ServerMemberIds { get; }
+
+    /// <summary>Küme seçimi: depoların kişi metotları ham Id listesi değil kişi + küme alır (spec §8, §10).</summary>
+    public IReadOnlyList<string> IdsOf(PersonSet set) => set switch
+    {
+        PersonSet.History => MemberIds,
+        PersonSet.Action => ActionMemberIds,
+        PersonSet.Server => ServerMemberIds,
+        _ => throw new ArgumentOutOfRangeException(nameof(set), set, "bilinmeyen kişi kümesi"),
+    };
+
+    private static IReadOnlyList<string> ServerMembersOf(
+        string leasedId, IReadOnlyList<PaymentPersonMember> members, IReadOnlyList<string> actionMemberIds)
+    {
+        if (!PaymentOwnerRule.IsOwnerCapable(leasedId)) return new[] { leasedId };
+        var candidates = actionMemberIds
+            .Where(id => members.Any(m => string.Equals(m.Id, id, StringComparison.Ordinal)
+                && PaymentOwnerRule.IsOwnerCandidate(m)))
+            .ToList();
+        return candidates.Count > 0 ? candidates : new[] { leasedId };
     }
 
     /// <summary>Tıklanan ve kiralanan satırın güncel Id'si (iletişim satırı).</summary>
@@ -93,6 +134,16 @@ public sealed class PaymentPerson
     /// <summary>Üye Id'lerinin sıradan bağımsız anahtarı.</summary>
     public static string KeyOf(IEnumerable<string> memberIds)
         => string.Join("|", memberIds.Distinct(StringComparer.Ordinal).OrderBy(i => i, StringComparer.Ordinal));
+}
+
+/// <summary>Kişinin hangi üye kümesi (<see cref="PaymentPerson.IdsOf"/>): <see cref="History"/> = bütün üyeler
+/// (<see cref="PaymentPerson.MemberIds"/>), <see cref="Action"/> = <see cref="PaymentPerson.ActionMemberIds"/>,
+/// <see cref="Server"/> = <see cref="PaymentPerson.ServerMemberIds"/>.</summary>
+public enum PersonSet
+{
+    History,
+    Action,
+    Server,
 }
 
 /// <summary>

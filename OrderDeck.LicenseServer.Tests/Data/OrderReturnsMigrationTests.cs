@@ -135,7 +135,7 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
         (await db.Database.GetPendingMigrationsAsync()).Should()
             .Equal(db.Database.GetMigrations().SkipWhile(m => m != target).Skip(1));
         // G10'un eklediği küme göçün KENDİSİNDEN, hedefte ölçülür: sonraki göçlerin eklemeleri (ör. SmsOptOutLink,
-        // DesktopSmsRevocationIndex) bu göçe yazılmasın, her yeni göç bu sınamayı kırmasın.
+        // DesktopSmsRevocationIndex, CustomerUsernameFix) bu göçe yazılmasın, her yeni göç bu sınamayı kırmasın.
         var schemaAtTarget = await SchemaAsync(db);
         await migrator.MigrateAsync();
         applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();

@@ -25,6 +25,11 @@ public enum IntakeApplyMode
 /// <param name="Ambiguous">Yazılan ad birden çok müşteriyle eşleşti: hiçbiri seçilmedi, işlem yapılmamalı.</param>
 public readonly record struct TypedHandleMatch(Customer? Customer, bool Ambiguous);
 
+/// <summary>Bir kişinin "Basılanlar" arama terimleri (<see cref="CustomerRepository.GetPersonSearchTerms"/>).</summary>
+/// <param name="Texts">Canlı üyelerin kullanıcı adı, ad soyadı ve görünen adı (boşlar hariç).</param>
+/// <param name="Phones">Canlı üyelerin <see cref="PhoneNormalizer.NormalizeTr"/> telefonları (geçersizler hariç).</param>
+public sealed record PersonSearchTerms(IReadOnlyList<string> Texts, IReadOnlyList<string> Phones);
+
 public sealed class CustomerRepository
 {
     private readonly IDbConnectionFactory _factory;
@@ -747,6 +752,15 @@ public sealed class CustomerRepository
         return ReadPaymentPerson(conn, null, customerId);
     }
 
+    /// <summary>
+    /// Kişinin tek girişi (spec 2026-12-21 §8): <paramref name="id"/>'nin (güncel Id'ye çözülür) kişisi —
+    /// <see cref="GetPaymentPerson(string, DbWrite?)"/> ile aynı okuma (<see cref="PaymentPersonSql"/>), ödeme ve ekranlar
+    /// aynı kişiyi görür. Depoların kişi metotları ham Id listesi değil bunun döndürdüğü <see cref="PaymentPerson"/> ile
+    /// küme seçimini (<see cref="PersonSet"/>) alır. <c>new PaymentPerson(</c> üretimde yalnız bu dosyada kurulur (kural
+    /// testi tarar). Yazma yolunda <paramref name="write"/> verilir: üyelik okuması ve sonraki etiket okuması aynı işlemde.
+    /// </summary>
+    public PaymentPerson GetPerson(string id, DbWrite? write = null) => GetPaymentPerson(id, write);
+
     /// <summary>Kartın gösterdiği hesaplar ve kaldırma onayının üyeleri aynı okuma işleminden gelir.
     /// Araya giren senkron, kartta görünmeyen bir üyeyi onaya ekleyemez.</summary>
     public (PaymentPerson Person, IReadOnlyList<Customer> Members) GetPaymentPersonForCard(string customerId)
@@ -759,6 +773,92 @@ public sealed class CustomerRepository
             new { ids = person.MemberIds }, tx).Select(Map).ToList();
         tx.Commit();
         return (person, members);
+    }
+
+    /// <summary>
+    /// "Basılanlar" araması kişi kapsamında (spec 2026-12-21 §6, plan Görev 16): her müşteri Id'sinin (güncel Id'ye
+    /// çözülür) kişisindeki CANLI üyelerin kullanıcı adı, ad soyadı, görünen adı ve normalize telefonu. Kişi eşitliği
+    /// <see cref="CustomerGroup"/> kuralıyla (ham <c>GroupId</c>, ordinal). Silinmiş üyenin adı ve telefonu terim
+    /// değildir. Bilinmeyen Id sözlükte yer almaz.
+    ///
+    /// <para>Toplu: <see cref="ResolveChunkSize"/>'lık parça başına sabit sayıda sorgu, kişi başına sorgu yok. Etiket
+    /// okumaz (yalnız <c>Customer</c>); depoların kişi metodu kuralı etiket, kargo ve çekiliş depolarını kapsar.</para>
+    /// </summary>
+    /// <returns>Girdi Id'si (çözülmeden önceki hâliyle) → kişinin terimleri.</returns>
+    public IReadOnlyDictionary<string, PersonSearchTerms> GetPersonSearchTerms(IReadOnlyCollection<string> customerIds)
+    {
+        var result = new Dictionary<string, PersonSearchTerms>(StringComparer.Ordinal);
+        var inputs = customerIds.Distinct(StringComparer.Ordinal).ToList();
+        if (inputs.Count == 0) return result;
+
+        using var conn = _factory.Open();
+        var resolved = inputs.ToDictionary(id => id, id => id, StringComparer.Ordinal);
+        foreach (var chunk in inputs.Chunk(ResolveChunkSize))
+            foreach (var (from, to) in conn.Query<(string From, string To)>(
+                         CustomerIdSql.ResolveMany("@ids"), new { ids = chunk }))
+                resolved[from] = to;
+
+        var rows = new Dictionary<string, SearchTermRow>(StringComparer.Ordinal);
+        foreach (var chunk in resolved.Values.Distinct(StringComparer.Ordinal).ToList().Chunk(ResolveChunkSize))
+            foreach (var r in conn.Query<SearchTermRow>(SearchTermColumns + " WHERE Id IN @ids", new { ids = chunk }))
+                rows[r.Id] = r;
+
+        // Grup üyeleri: SQL daraltır, kesin eşitlik bellekte (ordinal anahtar).
+        var groups = rows.Values
+            .Where(r => CustomerGroup.IsGrouped(r.GroupId))
+            .Select(r => r.GroupId!)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        var byGroup = new Dictionary<string, List<SearchTermRow>>(StringComparer.Ordinal);
+        foreach (var chunk in groups.Chunk(ResolveChunkSize))
+            foreach (var r in conn.Query<SearchTermRow>(SearchTermColumns + " WHERE GroupId IN @groups",
+                         new { groups = chunk }))
+            {
+                if (!byGroup.TryGetValue(r.GroupId!, out var list)) byGroup[r.GroupId!] = list = new();
+                list.Add(r);
+            }
+
+        var byPerson = new Dictionary<string, PersonSearchTerms>(StringComparer.Ordinal);
+        foreach (var (input, id) in resolved)
+        {
+            if (!rows.TryGetValue(id, out var row)) continue;
+            var key = CustomerGroup.PersonKey(row.Id, row.GroupId);
+            if (!byPerson.TryGetValue(key, out var terms))
+            {
+                IReadOnlyList<SearchTermRow> members =
+                    CustomerGroup.IsGrouped(row.GroupId) && byGroup.TryGetValue(row.GroupId!, out var list)
+                        ? list
+                        : new[] { row };
+                var live = members.Where(m => m.PurgedAt is null).ToList();
+                byPerson[key] = terms = new PersonSearchTerms(
+                    live.SelectMany(m => new[] { m.Username, m.FullName, m.DisplayName })
+                        .Where(t => !string.IsNullOrWhiteSpace(t))
+                        .Select(t => t!)
+                        .Distinct(StringComparer.Ordinal)
+                        .ToList(),
+                    live.Select(m => PhoneNormalizer.NormalizeTr(m.Phone))
+                        .Where(p => p is not null)
+                        .Select(p => p!)
+                        .Distinct(StringComparer.Ordinal)
+                        .ToList());
+            }
+            result[input] = terms;
+        }
+        return result;
+    }
+
+    private const string SearchTermColumns =
+        "SELECT Id, GroupId, PurgedAt, Username, FullName, DisplayName, Phone FROM Customer";
+
+    private sealed class SearchTermRow
+    {
+        public string Id { get; init; } = "";
+        public string? GroupId { get; init; }
+        public long? PurgedAt { get; init; }
+        public string? Username { get; init; }
+        public string? FullName { get; init; }
+        public string? DisplayName { get; init; }
+        public string? Phone { get; init; }
     }
 
     private static PaymentPerson ReadPaymentPerson(IDbConnection conn, IDbTransaction? tx, string customerId)
@@ -1721,6 +1821,16 @@ public sealed class CustomerRepository
     /// yazının <c>WHERE</c>'inde okunur. Yerel varsayılan 0 (sunucudan ilk
     /// <c>sales/state</c> gelene kadar etiketlere dokunulmaz); sunucunun
     /// varsayılanı açık (sahip kararı 8, 2026-10-23).</para>
+    ///
+    /// <para><b>Bekleyen kopyalar (göç 055, yazım düzeltmesi spec 2026-12-22 §9 son
+    /// paragraf):</b> silinen asıl kaydın Id'si verilirse, yerelde ona bekleyen
+    /// yönlendirmesi olan satırlar (farklı anahtarlı kopya; ayrıca yerel adı emekliye
+    /// ayrılmış her bekleyen kopya, bütün dal düzeltmesi madde 30: ad/anahtar eşlemesi
+    /// onları bulmaz) aynı kuralla boşaltılır — kişisel alanlar ve ayar açıkken etiket
+    /// metni. Zincir <c>CustomerRedirect</c>'ten ve bekleyen tablodan okunur. Farklı
+    /// anahtarlı kopyanın yazımına mezar taşı YAZILMAZ: o yazım başka bir gerçek hesabın
+    /// adı olabilir (spec §11, S5); karar kimliğe değil o satıra uygulanır. YouTube
+    /// tanıtıcı köprüsü (R12-D01) aynı kimlikli emekli kopyayı özgün adıyla okur.</para>
     /// </summary>
     /// <returns>Boşaltılan yerel satır sayısı; satır yoksa 0 — karar yine de yazılmıştır.</returns>
     public int RecordPurge(string platform, string username, long purgedAtUnix)
@@ -1737,7 +1847,10 @@ public sealed class CustomerRepository
     /// <inheritdoc cref="RecordPurge(string, string, long, out bool)"/>
     /// <param name="labelTextsScrubbed">Metni bu çağrıyla boşaltılan etiket sayısı (ayar kapalıyken ve
     /// tekrarda 0). Sıfırdan büyükse <paramref name="changed"/> da true.</param>
-    public int RecordPurge(string platform, string username, long purgedAtUnix, out bool changed, out int labelTextsScrubbed)
+    /// <param name="customerId">Silinen asıl kaydın sunucu Id'si (akışın silme öğesi); verilirse bekleyen
+    /// kopyaları da boşaltılır (göç 055). Null: yalnız ad/anahtar eşlemesi.</param>
+    public int RecordPurge(string platform, string username, long purgedAtUnix, out bool changed, out int labelTextsScrubbed,
+        string? customerId = null)
     {
         // Akıştan inen KVKK kararı bir DÜZENLEME değildir (kural 2): kilit altında
         // yazılır — boşaltılan birimler "şimdi" damgalanmaz, SyncSeq ilerlemez (sunucu
@@ -1762,17 +1875,29 @@ public sealed class CustomerRepository
         // takılmaz — yani handle'ı ileride alan BAŞKA biri kaydolabilir.
         // '[Silindi]' ve alias == Username elenir: tekrarlanan silme, kararı
         // boşaltma etiketine ya da kendi kimliğine genişletmesin.
+        //
+        // Emekli kopya (göç 055, bütün dal düzeltmesi madde 30; W7D inceleme K1):
+        // bekleyen yönlendirmeli kopyanın yerel adı "<ad>#<Id>" olur
+        // (CustomerIdentity.RetiredUsernameOf). Aynı kimlikli kopya (ör. iki
+        // bilgisayarda açılmış aynı kanal; yönlendirmesi asıl kaydın silme
+        // öğesinden önce indi) silinen kimliğin kendisidir: köprüsü özgün adıyla
+        // okunur. Yalnız özgün adı silinen adla aynı olan emekli satır girer;
+        // farklı anahtarlı kopyanın (başka yazım) adı ve köprüsü kararın kapsamı
+        // değildir. YouTube adı (kanal kimliği 24, tanıtıcı en çok 30 karakter)
+        // emeklilikte kırpılmaz: özgün ad birebir geri bulunur.
         if (string.Equals(platform, "youtube", StringComparison.OrdinalIgnoreCase))
         {
             var aliases = conn.Query<string>(
                 @"SELECT DISTINCT LTRIM(TRIM(DisplayName), '@') AS Alias
                   FROM Customer
-                  WHERE Platform = @platform AND Username = @username COLLATE NOCASE
+                  WHERE Platform = @platform
+                    AND (Username = @username COLLATE NOCASE
+                         OR Username = (@username || @retiredSeparator || Id) COLLATE NOCASE)
                     AND DisplayName IS NOT NULL
                     AND TRIM(DisplayName) <> '[Silindi]'
                     AND LENGTH(LTRIM(TRIM(DisplayName), '@')) > 0
                     AND LTRIM(TRIM(DisplayName), '@') <> @username COLLATE NOCASE",
-                new { platform, username }, tx);
+                new { platform, username, retiredSeparator = CustomerIdentity.RetiredSeparator.ToString() }, tx);
 
             foreach (var alias in aliases)
                 newTombstones += UpsertTombstone(conn, tx, platform, alias, purgedAtUnix) ? 1 : 0;
@@ -1810,6 +1935,15 @@ public sealed class CustomerRepository
             conn.Execute(ScrubPurgedAttemptTextSql, match, tx);
         }
 
+        // Göç 055: bekleyen kopyalar Id kümesiyle. Yukarıda zaten boşalan satır (aynı anahtarlı kopya) yeniden sayılmaz.
+        if (customerId is not null)
+        {
+            var (copyScrubbed, copyLabels) = ScrubPendingCopiesOf(conn, tx, customerId, purgedAtUnix);
+            newlyScrubbed += copyScrubbed;
+            scrubbed += copyScrubbed;
+            labels += copyLabels;
+        }
+
         scope.Commit();
         labelTextsScrubbed = labels;
         changed = newTombstones > 0 || newlyScrubbed > 0 || labels > 0;
@@ -1825,7 +1959,7 @@ public sealed class CustomerRepository
     /// (BEGIN IMMEDIATE — okuma ile yazma arasına başka yazıcı giremez). 0 iken (yerel varsayılan) hiçbir satır
     /// eşleşmez: etiketlere dokunulmaz.</para>
     ///
-    /// <para><b>Kilit altında, gönderilmez:</b> <see cref="RecordPurge(string, string, long, out bool, out int)"/>'un
+    /// <para><b>Kilit altında, gönderilmez:</b> <see cref="RecordPurge(string, string, long, out bool, out int, string)"/>'un
     /// <see cref="SyncApplyScope"/>'unda koşar — devredilmiş (<c>Authority = 'server'</c>) oturumun etiketinde
     /// <c>TR_Label_ServerAuthority_U</c> ABORT etmez. <c>DisplayName</c> ve <c>MessageText</c> kuyruğa alma
     /// tetikleyicisinin listesinde değil; <c>SyncedAt</c>, <c>StockSyncedAt</c>, <c>Revision</c> ve
@@ -1851,6 +1985,94 @@ public sealed class CustomerRepository
          WHERE Key IN (SELECT 'push-attempt:' || Id FROM Label WHERE {PurgedLabelFilter})
            AND (json_extract(Value, '$.DisplayName') IS NOT NULL OR json_extract(Value, '$.MessageText') <> '')
         """;
+
+    /// <summary>Göç 055: <see cref="PurgedLabelFilter"/>'ın bekleyen kopya eşi — silinen asıl kaydın bekleyen kopyalarına
+    /// (<c>@copies</c>, Id kümesi) bağlı etiketler. Ayar ve boşaltılan değerler aynı.</summary>
+    private const string PurgedCopyLabelFilter = @"
+        EXISTS (SELECT 1 FROM SalesSyncState WHERE Id = 1 AND ScrubOrderText = 1)
+        AND CustomerId IN @copies";
+
+    private const string ScrubPurgedCopyLabelTextSql = @"
+        UPDATE Label SET DisplayName = NULL, MessageText = ''
+         WHERE " + PurgedCopyLabelFilter + @" AND (DisplayName IS NOT NULL OR MessageText <> '')";
+
+    private const string ScrubPurgedCopyAttemptTextSql = $"""
+        UPDATE Settings SET Value = json_set(Value, '$.DisplayName', NULL, '$.MessageText', '')
+         WHERE Key IN (SELECT 'push-attempt:' || Id FROM Label WHERE {PurgedCopyLabelFilter})
+           AND (json_extract(Value, '$.DisplayName') IS NOT NULL OR json_extract(Value, '$.MessageText') <> '')
+        """;
+
+    /// <summary>
+    /// Silinen kişinin Id ile bilinen satırlarının (<paramref name="copies"/>) etiket metni ve belirsiz gönderim metni, silme
+    /// kararının kuralıyla (<see cref="PurgedCopyLabelFilter"/>: yalnız <c>ScrubOrderText = 1</c> iken). Çağıranın kilitli
+    /// (<see cref="SyncApplyScope"/>) işleminde: <see cref="RecordPurge(string, string, long, out bool, out int, string)"/>'ün
+    /// bekleyen kopyaları ve senkron deposunun silinmiş asıl kayda taşıdığı kopya (T19W inceleme K1: kopya kararın inişinde ona
+    /// bağlı değildi — satış akışı var olan etiketin metnini yazmadığı için taşımada boşalmasa hiç boşalmazdı).
+    /// </summary>
+    /// <returns>Metni boşaltılan etiket sayısı.</returns>
+    internal static int ScrubPurgedCopyLabelText(IDbConnection conn, IDbTransaction tx, IReadOnlyCollection<string> copies)
+    {
+        var labels = conn.Execute(ScrubPurgedCopyLabelTextSql, new { copies }, tx);
+        conn.Execute(ScrubPurgedCopyAttemptTextSql, new { copies }, tx);
+        return labels;
+    }
+
+    /// <summary>
+    /// Göç 055: silinen asıl kaydın (<paramref name="canonicalId"/>) bekleyen kopyalarını (<see cref="PendingCopiesOf"/>) silme
+    /// kararının kuralıyla boşaltır: kişisel alanlar (<see cref="ScrubAssignments"/>, <c>PurgedAt</c> ilk tarih korunur) ve ayar
+    /// açıkken etiket metni (<see cref="ScrubPurgedCopyLabelText"/>). Kopyanın yazımına mezar taşı yazılmaz. Çağıranın kilitli
+    /// (<see cref="SyncApplyScope"/>) işleminde: <see cref="RecordPurge(string, string, long, out bool, out int, string)"/> ve
+    /// senkron deposunun, silme kararı daha önce inmiş (yerelde açılmamış) asıl kayda bağladığı kopya (bütün dal düzeltmesi
+    /// madde 31).
+    /// </summary>
+    /// <returns>Bu çağrıyla boşalan satır sayısı (zaten silinmiş kopya sayılmaz) ve metni boşalan etiket sayısı.</returns>
+    internal static (int Rows, int Labels) ScrubPendingCopiesOf(IDbConnection conn, IDbTransaction tx, string canonicalId,
+        long purgedAtUnix)
+    {
+        var copies = PendingCopiesOf(conn, tx, canonicalId);
+        if (copies.Count == 0) return (0, 0);
+        var rows = conn.Execute(
+            "UPDATE Customer SET " + ScrubAssignments + @",
+                  PurgedAt        = COALESCE(PurgedAt, @purgedAtUnix)
+              WHERE Id IN @copies AND PurgedAt IS NULL",
+            new { copies, purgedAtUnix }, tx);
+        return (rows, ScrubPurgedCopyLabelText(conn, tx, copies));
+    }
+
+    /// <summary>
+    /// Göç 055: bekleyen yönlendirmesi <paramref name="canonicalId"/>'ye varan yerel satırlar. Her adım önce
+    /// <c>CustomerRedirect</c>'ten (U12) çözülür; çözülen Id yerelde kendisi de bekleyen bir kaynaksa onun hedefinden sürer
+    /// (T → R beklerken R de S'yi bekliyorsa T, S'nin kopyasıdır).
+    /// <para><b>Tablo taranmaz (W7I inceleme K1):</b> asıl kayıttan geriye yürünür. Bir satır, hedefi ileri çözümle asıl kayda ya da
+    /// bulunmuş bir kopyaya çözülüyorsa kopyadır; yürüyüş yeni kopya kalmayınca biter (döngü ve sonu asıl kayda varmayan zincir
+    /// kendiliğinden dışarıda kalır). Her adımın adayları dizinle okunur (<see cref="CustomerIdSql.PendingResolvingTo"/>), kesin
+    /// eşleşmeyi ileri çözüm süzer: küme eski tam taramayla (her satırdan ileri yürüyüş) aynıdır, iş yalnız kopyalar ve adaylar
+    /// kadardır. Silme öğesi başına koşar; bekleyen tablo lisansa katılan bilgisayarın ilk tam gönderiminde binlerce satıra
+    /// büyüyebilir.</para>
+    /// </summary>
+    private static List<string> PendingCopiesOf(IDbConnection conn, IDbTransaction tx, string canonicalId)
+    {
+        string Resolve(string id)
+            => conn.ExecuteScalar<string>($"SELECT {CustomerIdSql.Resolve("@id")}", new { id }, tx) ?? id;
+        var canonical = Resolve(canonicalId);
+        var copies = new List<string>();
+        var found = new HashSet<string>(StringComparer.Ordinal);
+        var walked = new HashSet<string>(StringComparer.Ordinal) { canonical };
+        var frontier = new Queue<string>();
+        frontier.Enqueue(canonical);
+        while (frontier.TryDequeue(out var at))
+        {
+            foreach (var (fromId, toId) in conn.Query<(string FromId, string ToId)>(
+                         CustomerIdSql.PendingResolvingTo("@id"), new { id = at }, tx).ToList())
+            {
+                if (found.Contains(fromId) || !string.Equals(Resolve(toId), at, StringComparison.Ordinal)) continue;
+                found.Add(fromId);
+                copies.Add(fromId);
+                if (walked.Add(fromId)) frontier.Enqueue(fromId);
+            }
+        }
+        return copies;
+    }
 
     /// <summary>Mezar taşını yazar (ilk tarih korunur); kimlik için ilk karar mıydı.</summary>
     private static bool UpsertTombstone(System.Data.IDbConnection conn, System.Data.IDbTransaction tx,

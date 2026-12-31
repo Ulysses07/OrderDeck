@@ -44,6 +44,14 @@ public sealed class BalanceApiStub : HttpMessageHandler
     /// <summary>Panel bakiye okumasının <c>balance.balance</c>'ı.</summary>
     public decimal PanelBalance { get; set; }
 
+    /// <summary>Panel bakiye okumasının <c>poolMode</c>'u (spec 2026-12-21 §6): null → alan yazılmaz (eski sunucu).</summary>
+    public bool? PanelPoolMode { get; set; }
+
+    /// <summary>Bakiye Ekle istekleri (<c>POST /api/panel/customers/{id}/balance/refund-full|refund-net</c>): yoldaki Id,
+    /// sırayla — kilit altında alınmış anlık görüntü.</summary>
+    public IReadOnlyList<Guid> RefundRequests { get { lock (_sync) return _refundRequests.ToArray(); } }
+    private readonly List<Guid> _refundRequests = new();
+
     /// <summary>true → panel bakiye okuması 404 problem döner (sahibin projeksiyonu sunucuda yok —
     /// <c>PanelCustomerBalanceController.cs:87</c>).</summary>
     public bool PanelFails { get; set; }
@@ -127,11 +135,21 @@ public sealed class BalanceApiStub : HttpMessageHandler
                 };
             var items = string.Join(",", members.Select(m =>
                 $$"""{"wpfCustomerId":"{{m.WpfCustomerId}}","balance":{{Dec(m.Balance)}},"purged":{{(m.Purged ? "true" : "false")}}}"""));
+            var poolMode = PanelPoolMode is { } pool ? ",\"poolMode\":" + (pool ? "true" : "false") : "";
             return Json($$"""
                 {"balance":{"wpfCustomerId":"{{id}}","licenseId":"{{_licenseId}}","balance":{{Dec(PanelBalance)}},
                   "updatedAt":"2030-01-01T00:00:00+00:00"},
-                 "transactions":[],"members":[{{items}}]}
+                 "transactions":[],"members":[{{items}}]{{poolMode}}}
                 """);
+        }
+
+        if (request.Method == HttpMethod.Post
+            && path.StartsWith("/api/panel/customers/", StringComparison.Ordinal)
+            && (path.EndsWith("/balance/refund-full", StringComparison.Ordinal)
+                || path.EndsWith("/balance/refund-net", StringComparison.Ordinal)))
+        {
+            lock (_sync) _refundRequests.Add(Guid.Parse(path.Split('/')[^3]));
+            return Json("{}");
         }
 
         return new HttpResponseMessage(HttpStatusCode.NotFound);

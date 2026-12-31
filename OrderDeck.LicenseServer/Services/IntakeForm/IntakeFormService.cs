@@ -13,12 +13,16 @@ public sealed class IntakeFormService
     private readonly LicenseDbContext _db;
     private readonly Iys.IysConsentCollector _iys;
     private readonly Privacy.TcknProtector _tckn;
+    private readonly CustomerSync.UsernameFix.UsernameFixForms _usernameFixForms;
 
-    public IntakeFormService(LicenseDbContext db, Iys.IysConsentCollector iys, Privacy.TcknProtector tckn)
+    public IntakeFormService(
+        LicenseDbContext db, Iys.IysConsentCollector iys, Privacy.TcknProtector tckn,
+        CustomerSync.UsernameFix.UsernameFixForms usernameFixForms)
     {
         _db = db;
         _iys = iys;
         _tckn = tckn;
+        _usernameFixForms = usernameFixForms;
     }
 
     public sealed class SlugAlreadyTakenException : Exception
@@ -155,7 +159,11 @@ public sealed class IntakeFormService
     ///
     /// <paramref name="dataControllerVersion"/>: formda gösterilen veri
     /// sorumlusu bloğunun sürümü (KVKK m. 10/1-a ispatı, karar 24); çağıran
-    /// doğrular.</summary>
+    /// doğrular.
+    ///
+    /// Alınış adımı, kayıt ya da commit hata atarsa işlem geri alınır, istek
+    /// kapsamındaki bağlamın izleyicisi temizlenir (çağıranın izlediği
+    /// varlıklar da ayrılır) ve hata çağırana çıkar.</summary>
     public async Task<IntakeFormSubmission> SaveSubmissionAsync(
         Guid configId,
         string? youTubeUsername, string? instagramUsername,
@@ -203,6 +211,10 @@ public sealed class IntakeFormService
         };
         _db.IntakeFormSubmissions.Add(sub);
 
+        // Formun yapılandırması her gönderimde okunur: kiracı (CustomerId) hem
+        // İYS kolunun hem takma ad adımının girdisi.
+        var config = await _db.IntakeFormConfigs.FirstOrDefaultAsync(c => c.Id == configId, ct);
+
         // İYS onay boru hattı — aynı transaction. Onay yazılıp İYS kaydı
         // yazılmazsa o onay üç iş günü içinde bildirilemez ve hukuken geçersiz
         // olur. İşaretsiz kutu için ÇAĞIRMIYORUZ: 6563'e göre sessizlik ret
@@ -213,9 +225,8 @@ public sealed class IntakeFormService
             // eşlemeyi panel tarafındaki mevcut çözümleyici yapıyor; müşterinin
             // aktif lisansı yoksa marka da yoktur ve collector "no-brand"
             // olayı yazıp satır açmaz — bu yol bilinçli olarak fail-closed.
-            var config = await _db.IntakeFormConfigs
-                .FirstOrDefaultAsync(c => c.Id == configId, ct)
-                ?? throw new InvalidOperationException($"Intake form config {configId} bulunamadı");
+            if (config is null)
+                throw new InvalidOperationException($"Intake form config {configId} bulunamadı");
 
             var licenseId = await Controllers.Panel.PanelLicenseScope.ResolveAsync(
                 _db, config.CustomerId, ct);
@@ -226,7 +237,33 @@ public sealed class IntakeFormService
                 ip: ipAddress, userAgent: userAgent, ct: ct);
         }
 
-        await _db.SaveChangesAsync(ct);
+        // Yazım düzeltmesinin takma adı (spec 2026-12-22 §9 #7) — aynı kayıt.
+        // Eski yazımla gelen gönderim telefonu R'ninkine eşitse düzeltme
+        // kaydının listesine girer (akış onu R'nin adıyla verir), dolu ve
+        // farklıysa takma ada çakışma işareti düşer. Yapılandırma yoksa adım
+        // atlanır. Adım takma adı okumadan önce yazımın anahtar kilidini
+        // paylaşımlı alır ve kilit commit'e dek tutulur (düzeltme aynı kaynağı
+        // özel alır): bu yüzden açık işlemde; işlem yalnız ilişkisel
+        // sağlayıcıda açılır (InMemory'de kilit de yok).
+        await using var transaction = config is not null && _db.Database.IsRelational()
+            ? await _db.Database.BeginTransactionAsync(ct)
+            : null;
+        try
+        {
+            if (config is not null)
+                await _usernameFixForms.OnSubmissionAsync(sub, config.CustomerId, ct);
+
+            await _db.SaveChangesAsync(ct);
+            if (transaction is not null) await transaction.CommitAsync(ct);
+        }
+        catch
+        {
+            // İşlem geri alınır (ör. anahtar kilidinin meşgul yolu, SalesCommandRejection). İstek kapsamındaki bağlam
+            // reddedilen gönderimi ve İYS onayını izlemeye devam etmesin: aynı istekte sonradan yapılan bir kayıt onları
+            // diske indirirdi.
+            _db.ChangeTracker.Clear();
+            throw;
+        }
         return sub;
     }
 

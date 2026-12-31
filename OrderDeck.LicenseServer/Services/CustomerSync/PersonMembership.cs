@@ -14,8 +14,9 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync;
 /// </summary>
 public static class PersonMembership
 {
-    /// <summary>Kişinin bir üyesi: asıl kayıt Id'si ve KVKK ile silinmiş mi.</summary>
-    public sealed record MemberRow(Guid Id, bool Purged);
+    /// <summary>Kişinin bir üyesi: asıl kayıt Id'si, KVKK ile silinmiş mi ve projeksiyondaki telefon (temsil satırı
+    /// kuralı için, <see cref="PersonRepresentativeRule"/>; iletişim alanı olarak kullanılmaz).</summary>
+    public sealed record MemberRow(Guid Id, bool Purged, string? Phone = null);
 
     public static bool IsGrouped(string? groupId) => !string.IsNullOrWhiteSpace(groupId);
 
@@ -26,11 +27,11 @@ public static class PersonMembership
     {
         var rows = await db.WpfCustomerProjections.WithHoldLock(hold).AsNoTracking()
             .Where(p => p.LicenseId == licenseId && p.MergedIntoId == null && p.GroupId == groupId)
-            .Select(p => new { p.Id, p.GroupId, p.PurgedAt })
+            .Select(p => new { p.Id, p.GroupId, p.PurgedAt, p.Phone })
             .ToListAsync(ct);
         return rows
             .Where(r => string.Equals(r.GroupId, groupId, StringComparison.Ordinal))
-            .Select(r => new MemberRow(r.Id, r.PurgedAt is not null))
+            .Select(r => new MemberRow(r.Id, r.PurgedAt is not null, r.Phone))
             .ToList();
     }
 }

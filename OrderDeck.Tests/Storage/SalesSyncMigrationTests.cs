@@ -54,7 +54,7 @@ public sealed class SalesSyncMigrationTests : IDisposable
     public void Taze_veritabani_sema_49_ve_kopya_kimligi_32_kucuk_onaltilik()
     {
         using var c = _db.Open();
-        c.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(54);
+        c.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(55);
         var replica = c.ExecuteScalar<string>("SELECT ReplicaId FROM _meta WHERE Id = 1");
         replica.Should().MatchRegex("^[0-9a-f]{32}$");
         Guid.TryParseExact(replica, "N", out _).Should().BeTrue("hello ve sunucu kimliği Guid olarak taşır");
@@ -154,7 +154,7 @@ public sealed class SalesSyncMigrationTests : IDisposable
         new MigrationRunner(db).Run();
 
         using var conn = db.Open();
-        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(54);
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(55);
         SchemaDigest.Of(conn, columns).Should().Be(before,
             "yalnız ekleyici: var olan kolonların içeriği (SyncedAt, Revision, StockSyncedAt dahil) değişmez — tohum yazımları tetikleyicilerden önce");
         conn.Query<(string Origin, string Authority)>("SELECT Origin, Authority FROM StreamSession")
@@ -519,7 +519,7 @@ public sealed class SalesSyncMigrationTests : IDisposable
         var settings = new AppSettings();
         settings.Shipping.FreeShippingThreshold = 500m;
         settings.Shipping.ShippingFee = 60m;
-        var shipping = new ShipmentService(_shipments, _labels,
+        var shipping = new ShipmentService(_shipments, _labels, new CustomerRepository(_db),
             new ShippingSettingsProvider(new SalesSyncStateRepository(_db), settings), () => 1000L);
 
         // Canlı yayın (§5.1): sohbetten etiket, yedek, baskı, FİYAT kutusu, iptal ve geri alma, yedek onayı.

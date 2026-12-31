@@ -74,11 +74,12 @@ Both live next to this one under `source/repos/`.
   (`TestHelpers/ShardingTestFramework.cs`, stable SHA-256 split); the gatherer
   checks every test was picked by exactly one shard, matches `--list-tests`,
   and actually shows up in that shard's TRX. To reproduce one CI shard locally
-  (PowerShell; use the counts from the `changes` job):
-  `$env:ORDERDECK_TEST_SHARD='relational:0/4'; dotnet test ...` (it sticks to
+  (PowerShell; `<n>` is `RELATIONAL_SHARDS` from the `changes` job, `<i>` the
+  shard index):
+  `$env:ORDERDECK_TEST_SHARD='relational:<i>/<n>'; dotnet test ...` (it sticks to
   the session: `Remove-Item Env:ORDERDECK_TEST_SHARD` afterwards, or the next
   "full" run is a slice) — bash, per command:
-  `ORDERDECK_TEST_SHARD=relational:0/4 dotnet test ...`. Relational shards need
+  `ORDERDECK_TEST_SHARD=relational:<i>/<n> dotnet test ...`. Relational shards need
   Docker like the full run (if Testcontainers can't reach Docker Desktop, set
   `DOCKER_HOST` to the answering pipe, two slashes: `npipe://./pipe/...`).
   Without the variable it's a full run. PRs that only touch `docs/**`, root

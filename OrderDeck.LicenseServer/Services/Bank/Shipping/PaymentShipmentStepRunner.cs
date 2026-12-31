@@ -159,8 +159,10 @@ public enum StepRunOutcome
 /// görüntüsü ondan sonra okunur: karar sırasında commit eden kardeş, geri alma ya da devir bayat okumaya bırakılmaz
 /// (<see cref="ShortageTracker"/>, "Okuma sırası"). (d) Eşik:
 /// karar yok ya da <c>normal</c>, dosya açık, havuz (müşteri satırının
-/// <c>Pending</c>/<c>Held</c> dosyaları) lisansın bugünkü eşiğinde ⇒ <c>BoundNeedsDecision(Threshold)</c>
-/// (<see cref="PaymentShipmentStepRules.AsksThreshold"/>; ayar kilitsiz okunur). (e) <c>Bound</c>. Başarılı koşuda deneme sayısı 0.
+/// <c>Pending</c>/<c>Held</c> dosyaları ∪ kişinin eylem üyelerininkiler; birleşik müşteri spec'i 2026-12-21 §7.1,
+/// <see cref="PersonThresholdPool"/>) lisansın bugünkü eşiğinde ⇒ <c>BoundNeedsDecision(Threshold)</c>
+/// (<see cref="PaymentShipmentStepRules.AsksThreshold"/>; ayar kilitsiz okunur). Saklı karar (c) satırda kalır
+/// (<see cref="PoolScope.Rows"/>). (e) <c>Bound</c>. Başarılı koşuda deneme sayısı 0.
 /// Bağlanan, devir bekleyen ve nedenine göre düşen sayıları <c>ShipmentBound</c> olayına yazılır (bir şey bağlandıysa ya da adım
 /// beklemekten çıktıysa).</para>
 ///
@@ -217,6 +219,7 @@ public sealed class PaymentShipmentStepRunner(
     PaymentExpectationReader expectations,
     ShortageTracker shortages,
     LabelRuleApplier labels,
+    PersonThresholdPool thresholdPool,
     ILogger<PaymentShipmentStepRunner> log)
 {
     /// <summary>Koşu başına deneme sayısı.</summary>
@@ -994,7 +997,9 @@ public sealed class PaymentShipmentStepRunner(
         if (decision == PaymentShipmentStepDecision.Normal || !IsOpen(file)) return default;
 
         var wire = PaymentShipmentStepRules.Wire(decision);
-        var applied = await ShipmentDecisionCore.ApplyAsync(scope, customer, file, wire, ct);
+        // Banka kararı satırda kalır (birleşik müşteri spec'i 2026-12-21 §7.1): kişinin öbür satırlarının kardeş adımları kendi
+        // kararını verir.
+        var applied = await ShipmentDecisionCore.ApplyAsync(scope, PoolScope.Rows(customer, file.CustomerId), file, wire, ct);
         AddEvent(step, BankDecisionActions.ShipmentDecisionApplied, now, new AppliedDetails(
             wire, ShipmentDecisionEffects.ToDetails(ShipmentDecisionEffects.Collect(db, scope.TrackedShipments.Values))));
         return new StoredDecision(applied.StatusChanged ? customer : null, Lifted: false);
@@ -1020,11 +1025,15 @@ public sealed class PaymentShipmentStepRunner(
     }
 
     /// <summary>(d) Eşik (sınıf özeti, "Yeni hâl"; <see cref="PaymentShipmentStepRules.AsksThreshold"/>): karar yok ya da <c>normal</c>,
-    /// dosya açık, havuz (müşteri satırının açık dosyaları ve dosya) lisansın bugünkü eşiğinde. Ayar kilitsiz okunur.</summary>
+    /// dosya açık, havuz lisansın bugünkü eşiğinde. Havuz kişinindir (birleşik müşteri spec'i 2026-12-21 §7.1,
+    /// <see cref="PersonThresholdPool"/>): müşteri satırının açık dosyaları ve dosya ∪ kişinin eylem üyelerinin açık dosyaları; karar
+    /// yine yalnız adımın satırına uygulanır. Ayar ve öbür üyelerin dosyaları kilitsiz okunur.</summary>
     private async Task<bool> AsksThresholdAsync(PaymentShipmentStep step, Shipment file, IEnumerable<Shipment> open, CancellationToken ct)
     {
         var settings = await LicenseShippingSettingsStore.ReadAsync(db, step.LicenseId, ct);
-        var pool = open.Append(file).DistinctBy(s => s.Id).Where(IsOpen).Sum(s => s.CumulativeAmount);
+        if (!IsOpen(file)) return false;
+        var customer = await CanonicalAsync(step.LicenseId, step.CustomerKey, ct);
+        var pool = await thresholdPool.SumAsync(step.LicenseId, customer, open.Append(file), ct);
         return PaymentShipmentStepRules.AsksThreshold(step.Decision, IsOpen(file), pool, settings);
     }
 

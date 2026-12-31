@@ -761,7 +761,81 @@ public sealed class ReturnNotificationJobTests : IAsyncLifetime
         (await WaMessageCountAsync(s)).Should().Be(0);
     }
 
+    /// <summary>
+    /// Birleşik müşteri (spec 2026-12-21 §7.3): paketin çapası (temsil satırı) telefonsuzsa mesaj kişinin canlı
+    /// üyelerinden temsil sırasıyla ilk geçerli ve WhatsApp izinli telefona gider.
+    /// </summary>
+    [Fact]
+    public async Task Capa_telefonsuzsa_kisinin_izinli_telefonuna_gider()
+    {
+        var s = await SeedAsync();
+        var anchor = await GroupWithAsync(s, purgeCustomer: false);
+        var draft = RefundDraft();
+        var batch = NewBatch(s, ReturnMessageStatus.Pending, draft, s.Line);
+        batch.WpfCustomerId = anchor;
+        await s.Kit.WithDbAsync(db =>
+        {
+            db.ReturnBatches.Add(batch);
+            return Task.CompletedTask;
+        });
+
+        var sender = new FakeSender();
+        await RunAsync(sender, ApprovedCatalog(), new TestClock());
+
+        sender.Templates.Should().ContainSingle().Which.To.Should().Be(s.Recipient, "çapa telefonsuz, kişinin izinli telefonu");
+        (await BatchAsync(s, batch.Id)).MessageStatus.Should().Be(ReturnMessageStatus.Sent);
+    }
+
+    /// <summary>Kişinin telefonu yalnız silinmiş (KVKK) üyedeyse mesaj gitmez: kopyaya düşer.</summary>
+    [Fact]
+    public async Task Silinmis_uyenin_telefonu_kullanilmaz()
+    {
+        var s = await SeedAsync();
+        var anchor = await GroupWithAsync(s, purgeCustomer: true);
+        var draft = RefundDraft();
+        var batch = NewBatch(s, ReturnMessageStatus.Pending, draft, s.Line);
+        batch.WpfCustomerId = anchor;
+        await s.Kit.WithDbAsync(db =>
+        {
+            db.ReturnBatches.Add(batch);
+            return Task.CompletedTask;
+        });
+
+        var sender = new FakeSender();
+        await RunAsync(sender, ApprovedCatalog(), new TestClock());
+
+        sender.Templates.Should().BeEmpty("silinmiş üyeden telefon alınmaz");
+        await AssertCopyOnlyAsync(s, batch.Id, draft);
+    }
+
     // ── Yardımcılar ──────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// <see cref="Setup.Customer"/>'ı (izinli telefonlu) yeni bir grupta telefonsuz, izinli ve canlı bir çapa satırıyla
+    /// birleştirir; istenirse müşteriyi silinmiş işaretler (telefonu ve izni yerinde kalır). Çapanın Id'si döner.
+    /// </summary>
+    private static async Task<Guid> GroupWithAsync(Setup s, bool purgeCustomer)
+    {
+        var group = $"g{Guid.NewGuid():N}";
+        var anchor = Guid.NewGuid();
+        await s.Kit.WithDbAsync(async db =>
+        {
+            var customer = await db.WpfCustomerProjections.SingleAsync(p => p.LicenseId == s.Kit.LicenseId && p.Id == s.Customer);
+            customer.GroupId = group;
+            if (purgeCustomer) customer.PurgedAt = DateTimeOffset.UtcNow.AddMinutes(-5);
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = anchor,
+                LicenseId = s.Kit.LicenseId,
+                Platform = "youtube",
+                Username = Generated("u"),
+                GroupId = group,
+                WhatsAppConsent = true,
+                UpdatedAt = DateTimeOffset.UtcNow,
+            });
+        });
+        return anchor;
+    }
 
     private sealed record Line(Guid AccountId, string WabaId, string PhoneNumberId);
 

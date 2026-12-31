@@ -67,6 +67,49 @@ public sealed class PiiMaskerTests
         PiiMasker.MaskPhone(input).Should().Be("***");
     }
 
+    // ── Son 2 karakter (yazım düzeltme spec 2026-12-22 §13) ──────────────
+
+    [Fact]
+    public void Son_iki_hane_gorunur()
+    {
+        var national = TestPhone.NewNational();
+        PiiMasker.PhoneLast2("+90" + national).Should().Be("*** ** " + national[^2..]);
+        PiiMasker.PhoneLast2($"0 ({national[..3]}) {national[3..6]} {national[6..8]} {national[8..]}")
+            .Should().Be("*** ** " + national[^2..], "yalnız rakamlar sayılır");
+
+        var tckn = TestTckn.NewValid();
+        PiiMasker.TcknLast2(tckn).Should().Be("*** ** " + tckn[^2..]);
+        PiiMasker.TcknLast2($" {tckn} ").Should().Be("*** ** " + tckn[^2..]);
+    }
+
+    [Fact]
+    public void Epostada_yerel_bolumun_son_iki_karakteri_gorunur()
+    {
+        PiiMasker.EmailLast2("ornek42@example.com").Should().Be("***42@***.com");
+        PiiMasker.EmailLast2(" ornek.hesap@mail.example.org ").Should().Be("***ap@***.org");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void Bos_deger_null(string? value)
+    {
+        PiiMasker.PhoneLast2(value).Should().BeNull();
+        PiiMasker.TcknLast2(value).Should().BeNull();
+        PiiMasker.EmailLast2(value).Should().BeNull();
+    }
+
+    [Fact]
+    public void Uc_karakterden_kisa_deger_tamamen_yildiz()
+    {
+        PiiMasker.PhoneLast2("12").Should().Be("***");
+        PiiMasker.PhoneLast2("abc").Should().Be("***", "rakamsız değerde gösterilecek hane yok");
+        PiiMasker.TcknLast2("12").Should().Be("***");
+        PiiMasker.EmailLast2("ab@example.com").Should().Be("***@***.com");
+        PiiMasker.EmailLast2("ornek").Should().Be("***", "biçimi bozuk adreste hiçbir karakter görünmez");
+    }
+
     // ── MaskName ──────────────────────────────────────────────────────────
 
     [Theory]

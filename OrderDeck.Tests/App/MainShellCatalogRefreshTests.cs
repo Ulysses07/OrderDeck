@@ -510,7 +510,7 @@ public class MainShellCatalogRefreshTests
             productVariantId: b.Variants[0].Id.ToString("N"));
         h.Labels.MarkPrintedAndRecord([current.Id]);
         var labels = new LabelRepository(h.Db);
-        var shipments = new OrderDeck.Core.Sales.ShipmentService(new ShipmentRepository(h.Db), labels, LocalShipping.Off());
+        var shipments = new OrderDeck.Core.Sales.ShipmentService(new ShipmentRepository(h.Db), labels, new CustomerRepository(h.Db), LocalShipping.Off());
         var file = shipments.GetOrCreateOpenShipment(current.CustomerId);
         shipments.AttachLabels(file.Id, [current.Id]);
         shipments.ApplyDecision(file.Id, OrderDeck.Core.Sales.ShipmentDecision.ShipNow);

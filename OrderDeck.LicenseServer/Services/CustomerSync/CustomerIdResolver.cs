@@ -17,7 +17,7 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync;
 /// </summary>
 public sealed class CustomerIdResolver
 {
-    private const int MaxHops = 3;
+    public const int MaxHops = 3;
     private readonly LicenseDbContext _db;
     public CustomerIdResolver(LicenseDbContext db) => _db = db;
 

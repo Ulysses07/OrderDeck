@@ -45,15 +45,18 @@ namespace OrderDeck.LicenseServer.Services.ShopperLinking;
 /// <see cref="TryRederivePaymentsAsync"/>, denetimde gönderimin 12b adımı yakalar; dekont kesenin değerinde kalır. Plan
 /// ilişkisiz EXISTS'i dekontun kilidinden önce sınarsa, kesen aynı kayıtta dekontu bağlantıdan ya da shopper'dan önce
 /// yazdığında (milisaniye altı) yazım kesmeyi görmeden dekontun kilidinde bekler ve commit'ten sonra yazar. Kesenler (silme,
-/// <c>ReproveLinksAsync</c>, birleştirme işi) tek SaveChanges'te dekontu bağlantıdan ve shopper'dan önce yazar (EF komutları
-/// tablo adına göre sıralar, bu tablolar arasında yabancı anahtar yok); <c>DeleteMe</c> dekont yazmaz. Kanıt kaybının iki keseni
-/// ise S3b'den beri kayıttan sonra, aynı işlemde, bağlantının kilidini tutarken dekontlara küme UPDATE'i yazar
-/// (<c>CustomerIdentityMerger.ClearUnboundPaymentsAsync</c>; okuma→kayıt penceresini kapatır): kilitlenme dalı onlarla doğabilir.
-/// Kurban çoğunlukla günlüğe hiç yazmamış denetimdir (gönderimin 12b adımı ya da <see cref="TryRederivePaymentsAsync"/> yakalar),
-/// dekontu kesmenin UPDATE'i boşaltır; kesme kurban olursa müşteri senkronu bir kez yeniden dener, birleştirme işi grubu geri
-/// alır ve sayar. Aynı UPDATE silmeyle de döngü kurabilir: silme shopper'ın dekontlarını bağlantısından önce kilitler, kesmenin
-/// işlemi bağlantıyı tutarken dekontları ister. Kesme kurban olursa aynı yollar; silme kurban olursa 1205 yakalanmaz, silme
-/// geri alınır ve talep işlenmemiş kalır (<c>CustomerIdentityMerger.ClearUnboundPaymentsAsync</c> özeti). Kesenlerle kalan
+/// <c>ReproveLinksAsync</c>, birleştirme işi, yazım düzeltmesinin ikinci kaydı ve geç yazım süpürmesi) tek SaveChanges'te
+/// dekontu bağlantıdan ve shopper'dan önce yazar (EF komutları tablo adına göre sıralar, bu tablolar arasında yabancı anahtar
+/// yok); <c>DeleteMe</c> dekont yazmaz. Kanıt kaybının kesenleri (müşteri senkronu, birleştirme işi, yazım düzeltmesi ve onun
+/// geç yazım süpürmesi) ise S3b'den beri kayıttan sonra, aynı işlemde, bağlantının kilidini tutarken dekontlara küme UPDATE'i
+/// yazar (<c>CustomerIdentityMerger.ClearUnboundPaymentsAsync</c>; okuma→kayıt penceresini kapatır): kilitlenme dalı onlarla
+/// doğabilir. Kurban çoğunlukla günlüğe hiç yazmamış denetimdir (gönderimin 12b adımı ya da
+/// <see cref="TryRederivePaymentsAsync"/> yakalar), dekontu kesmenin UPDATE'i boşaltır; kesme kurban olursa müşteri senkronu
+/// bir kez yeniden dener, birleştirme işi grubu geri alır ve sayar, yazım düzeltmesi işlemini geri alıp 409 <c>stale</c> döner
+/// (hiçbir şey yazılmaz), süpürmenin zamanlanmış işini Hangfire yeniden dener. Aynı UPDATE silmeyle de döngü kurabilir: silme
+/// shopper'ın dekontlarını bağlantısından önce kilitler, kesmenin işlemi bağlantıyı tutarken dekontları ister. Kesme kurban
+/// olursa aynı yollar; silme kurban olursa 1205 yakalanmaz, silme geri alınır ve talep işlenmemiş kalır
+/// (<c>CustomerIdentityMerger.ClearUnboundPaymentsAsync</c> özeti). Kesenlerle kalan
 /// pencere yine ikinci daldır: küme UPDATE'i commit'ten önce koşar, commit'ten sonra yazan yeniden yazımı yakalamaz.</para>
 /// </summary>
 public static class ShopperCustomerResolver

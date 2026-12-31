@@ -1046,4 +1046,66 @@ public class CustomerRepositoryTests
         c.FullName.Should().Be("Örnek Müşteri");    // gerçek isim ayrı kolonda saklandı
         c.Phone.Should().Be(phone);
     }
+
+    // ---- Basılan Etiketler araması: kişinin arama terimleri (spec 2026-12-21 §6, plan Görev 16) ----
+
+    private static string NewGuidId() => Guid.NewGuid().ToString("N");
+
+    private static string InsertMember(CustomerRepository repo, string platform, string username,
+        string? displayName = null, string? fullName = null, string? phone = null, string? groupId = null)
+    {
+        var id = NewGuidId();
+        repo.Insert(new Customer(id, platform, username, displayName, null, 100, 100, false, null, null, 0, 0m,
+            null, null, phone, GroupId: groupId, FullName: fullName));
+        return id;
+    }
+
+    [Fact]
+    public void GetPersonSearchTerms_kisinin_canli_uyelerinin_adlarini_ve_telefonlarini_toplar()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var repo = new CustomerRepository(db);
+        var groupId = NewGuidId();
+        var phone = TestPhone.NewE164();
+        var purgedPhone = TestPhone.NewE164();
+        InsertMember(repo, "form", "form_hesabi", fullName: "Form Kişi", phone: phone, groupId: groupId);
+        var b = InsertMember(repo, "instagram", "b_hesap", displayName: "B Görünen", groupId: groupId);
+        var purged = InsertMember(repo, "tiktok", "silinen_hesap", fullName: "Silinen Kişi", phone: purgedPhone,
+            groupId: groupId);
+        using (var conn = db.Open())
+            conn.Execute("UPDATE Customer SET PurgedAt = 1 WHERE Id = @purged", new { purged });
+        var solo = InsertMember(repo, "instagram", "tek_hesap");
+        var spaced = InsertMember(repo, "instagram", "bosluklu_grup", groupId: " " + groupId);
+
+        var terms = repo.GetPersonSearchTerms(new[] { b, solo, spaced, NewGuidId() });
+
+        terms.Keys.Should().BeEquivalentTo(new[] { b, solo, spaced }, "bilinmeyen Id terimsiz kalır");
+        terms[b].Texts.Should().Contain(new[] { "form_hesabi", "Form Kişi", "b_hesap", "B Görünen" })
+            .And.NotContain(new[] { "silinen_hesap", "Silinen Kişi" }, "silinmiş üyenin adı terim değil")
+            .And.NotContain("bosluklu_grup", "\" g\" ile \"g\" ayrı kişi (ham GroupId)");
+        terms[b].Phones.Should().Equal(PhoneNormalizer.NormalizeTr(phone));
+        terms[solo].Texts.Should().Equal("tek_hesap");
+        terms[solo].Phones.Should().BeEmpty();
+        terms[spaced].Texts.Should().Equal("bosluklu_grup");
+    }
+
+    [Fact]
+    public void GetPersonSearchTerms_yonlendirilmis_kimligi_guncel_satira_cozer()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var repo = new CustomerRepository(db);
+        var groupId = NewGuidId();
+        InsertMember(repo, "form", "form_hesabi", groupId: groupId);
+        var b = InsertMember(repo, "instagram", "b_hesap", groupId: groupId);
+        var alias = NewGuidId();
+        using (var conn = db.Open())
+            conn.Execute("INSERT INTO CustomerRedirect (FromId, ToId, At) VALUES (@alias, @b, 1)", new { alias, b });
+
+        var terms = repo.GetPersonSearchTerms(new[] { alias });
+
+        terms.Should().ContainKey(alias);
+        terms[alias].Texts.Should().Contain(new[] { "form_hesabi", "b_hesap" });
+    }
 }

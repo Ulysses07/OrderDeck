@@ -88,7 +88,9 @@ public sealed record ShippingCandidateSet(bool TooMany, IReadOnlyList<ShippingCa
 /// sıra: adım (lisansın değilse <see cref="ShippingCandidatesKind.NotFound"/>), mod (Off ise <see cref="ShippingCandidatesKind.ModeOff"/>),
 /// hâl ve neden (<see cref="ShippingCandidatesKind.Stale"/>), tavan. Ücret girdisi lisansın bugünkü kargo ayarı ve kişinin alıcı-öder
 /// bayrağı (kişinin herhangi bir asıl kaydında); ön işaret ve işaretsiz bilgi <see cref="ShippingPreMark"/>'tan. Yayınlar en yenisi önce;
-/// toplamları ücret satırını ve <c>paidRequest</c>'i saymaz. Kullanıcı adı, ad ve mesaj metni dönmez. Yazmaz; izlediği siparişleri
+/// toplamları ücret satırını ve <c>paidRequest</c>'i saymaz. Ad ve mesaj metni dönmez; kullanıcı adı yalnız adaylar kişinin birden
+/// çok müşteri satırından geliyorsa adayın tanıtıcısında (<see cref="CustomerIdentity.HandleOrPurged"/>; birleşik müşteri spec'i
+/// 2026-12-21 §9.2). Yazmaz; izlediği siparişleri
 /// izleyiciden ayırır (çağıranın bağlamına izlenen satır bırakmaz).</para>
 /// </summary>
 public sealed class ShippingStepCandidates(
@@ -131,7 +133,8 @@ public sealed class ShippingStepCandidates(
                 .Select(p => p.Amount)
                 .SingleAsync(ct);
             var shipping = await ShippingOfAsync(licenseId, loaded.Members, ct);
-            return new ShippingCandidatesResult(ShippingCandidatesKind.Ok, Wire(step, loaded, payment, shipping));
+            var handles = await HandlesAsync(licenseId, loaded.Rows.Values, ct);
+            return new ShippingCandidatesResult(ShippingCandidatesKind.Ok, Wire(step, loaded, payment, shipping, handles));
         }
         finally
         {
@@ -314,8 +317,36 @@ public sealed class ShippingStepCandidates(
     internal static bool? IsPaidRequest(AllocationRow? row) =>
         row?.Remaining is { } remaining ? remaining <= 0m : null;
 
-    /// <summary>Tel (sınıf özeti, "Tel"): adaylar, yayınlar, ön işaret ve işaretsiz bilgi.</summary>
-    private static ShippingCandidatesDto Wire(PaymentShipmentStep step, Loaded loaded, decimal payment, ShippingRulesDto shipping)
+    /// <summary>
+    /// Adayların müşteri satırlarının tanıtıcıları (sınıf özeti, "Tel"; birleşik müşteri spec'i 2026-12-21 §9.2), satırın adım
+    /// anahtarı biçimiyle: yalnız adaylar birden çok satırdan geliyorsa, tek toplu projeksiyon sorgusuyla
+    /// (<see cref="CustomerIdentity.HandleOrPurged"/>; silinmiş üyede "(silinmiş hesap)", kimlik alanları taşınmaz). GUID'siz yerel
+    /// müşterinin ve projeksiyonu olmayan satırın tanıtıcısı yok. İzlemesiz okur.
+    /// </summary>
+    private async Task<IReadOnlyDictionary<string, string?>> HandlesAsync(Guid licenseId, IEnumerable<string> rows,
+        CancellationToken ct)
+    {
+        var distinct = rows.Distinct(StringComparer.Ordinal).ToList();
+        var result = new Dictionary<string, string?>(StringComparer.Ordinal);
+        if (distinct.Count < 2) return result;
+        var ids = distinct
+            .Select(k => Guid.TryParseExact(k, "N", out var id) ? id : (Guid?)null)
+            .OfType<Guid>()
+            .ToList();
+        if (ids.Count == 0) return result;
+        foreach (var p in await db.WpfCustomerProjections.AsNoTracking()
+                     .Where(p => p.LicenseId == licenseId && ids.Contains(p.Id))
+                     .Select(p => new { p.Id, p.Platform, p.Username, p.DisplayName, p.FullName, p.PurgedAt })
+                     .ToListAsync(ct))
+            result[p.Id.ToString("N")] = CustomerIdentity.HandleOrPurged(
+                p.PurgedAt is not null, p.Platform, p.Username, null, p.DisplayName, p.FullName);
+        return result;
+    }
+
+    /// <summary>Tel (sınıf özeti, "Tel"): adaylar, yayınlar, ön işaret ve işaretsiz bilgi; adayın tanıtıcısı
+    /// <paramref name="handles"/>'tan (<see cref="HandlesAsync"/>).</summary>
+    private static ShippingCandidatesDto Wire(PaymentShipmentStep step, Loaded loaded, decimal payment, ShippingRulesDto shipping,
+        IReadOnlyDictionary<string, string?> handles)
     {
         var orders = loaded.Set.Orders;
         var marks = orders
@@ -338,7 +369,7 @@ public sealed class ShippingStepCandidates(
         var wire = orders
             .Select(c => new ShippingCandidateDto(c.Order.Id, c.Order.SyncVersion, loaded.Rows[c.Order.Id], c.Order.Platform,
                 c.Order.Code, c.Order.Price, c.Order.SessionId!.Value, c.Order.IsShippingFee, c.InRequest, c.UnallocatedRequest,
-                c.PaidRequest, c.Blocked, c.Live))
+                c.PaidRequest, c.Blocked, c.Live, handles.GetValueOrDefault(loaded.Rows[c.Order.Id])))
             .ToList();
         return new ShippingCandidatesDto(step.Version, step.Reason!.Value.ToString().ToLowerInvariant(), payment, shipping, streams,
             wire, preMark.PreMarked, preMark.ShortBy, preMark.OldestPrefix, preMark.LastStream);
