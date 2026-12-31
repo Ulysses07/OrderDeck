@@ -26,10 +26,11 @@ namespace OrderDeck.LicenseServer.Services.Catalog;
 /// barkodlarına (<see cref="ProductTargetBarcode"/>), ama yalnız KAYDEDİLMİŞ
 /// satırları görür. Aynı istekte elle yazılan, henüz kaydedilmemiş beden
 /// barkodlarını çağıran <c>reserved</c> ile verir; ayırıcı onları aday saymaz.
-/// Aynı istek içinde iki ayrı ayırma yapılıp arada kaydedilmezse ikincisi
-/// birincinin numaralarını görmez. Her istek tek ayırma yapar, beden ve hedef
-/// numaraları toplanıp tek çağrıda alınır; bu kalıp bozulursa burası da
-/// bozulur.</para>
+/// Aynı istekte sayaçtan çıkmış numaralar bu sorguya muhtaç değil: sayaç satırı
+/// <c>FindAsync</c> ile izleyiciden alınır, aynı istekteki ikinci bir çağrı
+/// ilerlemiş <c>Next</c>'ten devam eder. Yine de her istek tek ayırma yapar
+/// (tasarım §5.3): beden ve hedef numaraları toplanıp tek çağrıda alınır,
+/// istekteki elle değerler o çağrıya <c>reserved</c> olarak gider.</para>
 ///
 /// <para><b>Sayaç, yineleme denetiminden önce okunur:</b> istekte elle yazılan
 /// barkodun alınmış olup olmadığına bakan sorgudan ÖNCE sayaç satırı bu iş
@@ -81,9 +82,9 @@ public sealed class BarcodeAllocator
     /// <remarks>
     /// <b>Görünmez satır uyarısı:</b> "alınmış numara" sorgusu yalnızca
     /// <i>kaydedilmiş</i> (<c>SaveChanges</c> çağrılmış) varyantları ve ürün
-    /// barkodlarını görür. Aynı istek içinde iki kez çağrılıp arada kayıt
-    /// yapılmazsa ikinci çağrı birincinin ayırdığı numaraları çakışmış saymaz —
-    /// çift tahsis riski oluşur. Ayrıntı için sınıf düzeyindeki "DİKKAT —
+    /// barkodlarını görür. Aynı istekte elle yazılan, henüz kaydedilmemiş bir
+    /// değer <paramref name="reserved"/> ile verilmezse aday sayılabilir — aynı
+    /// numara iki satıra gider. Ayrıntı için sınıf düzeyindeki "DİKKAT —
     /// görülmeyen satırlar" paragrafına bakın.
     /// </remarks>
     public async Task<IReadOnlyList<string>> AllocateAsync(

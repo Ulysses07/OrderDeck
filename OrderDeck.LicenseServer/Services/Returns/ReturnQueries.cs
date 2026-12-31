@@ -425,8 +425,9 @@ public sealed class ReturnQueries
     /// <para>Ürün barkodu (bayrak açıkken; ürün barkodu tasarımı §5.6): değer siparişin ürününün ve varyantının satıcı
     /// değerinin canlı hedefidir (<see cref="ProductBarcodeRules"/>'un <c>Live</c> kuralı; pasif varyantlar ve arşivdeki
     /// ürün dahil). Satıcı ekseni yoksa ürünün <c>''</c> hedefi; satıcı ekseni varsa
-    /// <paramref name="link"/>'in varyantının satıcı değeri. Varyant bağı yoksa alan yok: <c>order.ProductVariantId</c>
-    /// okunmaz, doğrulanmış kesin yedekte boştur ve bağ asıl satıştan <paramref name="link"/>'e gelir.</para>
+    /// <paramref name="link"/>'in varyantının satıcı değeri. Satıcı eksenli üründe varyant bağı yoksa alan yok:
+    /// <c>order.ProductVariantId</c> okunmaz, doğrulanmış kesin yedekte boştur ve bağ asıl satıştan <paramref name="link"/>'e
+    /// gelir.</para>
     /// </summary>
     private static ReturnOrderDto ToDto(
         Order order, Shipment shipment, CatalogLink link, CatalogView catalog)

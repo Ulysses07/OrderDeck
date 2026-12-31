@@ -731,9 +731,11 @@ public sealed class PanelProductVariantsController : ControllerBase
 
     private IActionResult CounterBusy(DbUpdateException ex)
     {
-        // SQL iletisi anahtar değeri taşıyabilir. Yalnız tür ve numarayı yaz.
+        // SQL iletisi anahtar değeri taşıyabilir. Yalnız tür, numara ve hangi
+        // sınıflandırıcının tuttuğunu yaz: sayaç mı, ürün barkodu indeksi mi.
         _log.LogWarning(
-            "Varyant kaydında barkod sayacı yazılamadı ({ExceptionType}, SqlError={SqlError}); barcode-counter-busy dönülüyor",
+            "Varyant kaydında barkod yazımı çakıştı ({Cause}; {ExceptionType}, SqlError={SqlError}); barcode-counter-busy dönülüyor",
+            CatalogWriteConflict.Counter(ex) ? "sayaç" : "ürün barkodu indeksi",
             ex.GetType().Name, (ex.InnerException as Microsoft.Data.SqlClient.SqlException)?.Number);
         return CatalogWriteConflict.CounterBusy(this);
     }

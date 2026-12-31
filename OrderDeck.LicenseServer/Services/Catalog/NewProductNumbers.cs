@@ -16,8 +16,8 @@ public sealed record NewProductNumbers(IReadOnlyList<string> VariantBarcodes, st
     /// ise <c>''</c> hedefinin ürün barkodunu <b>tek</b> <see cref="BarcodeAllocator.AllocateAsync"/>
     /// çağrısıyla ayırır. Sıra: önce bedenler (istek sırası), ürün barkodu ayırmanın sonunda;
     /// böylece tek istekteki beden numaraları ürün barkodu yokkenki numaralarla aynı kalır.
-    /// İkinci bir ayırma aynı istekte kaydedilmemiş numaraları görmez ve sayaç satırı olmayan
-    /// lisansta ikinci bir <c>BarcodeCounter</c> izlemeye kalkardı.
+    /// Tek çağrı tasarımın kuralıdır (barkod tasarımı §5.3, tek ekran §6.1.8): istekteki bütün numaralar
+    /// bir ayırmadan, yukarıdaki sırayla çıkar.
     /// Kaydetmez: sayaç, satırlar ve kart çağıranın aynı <c>SaveChanges</c>'inde yazılır.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">
