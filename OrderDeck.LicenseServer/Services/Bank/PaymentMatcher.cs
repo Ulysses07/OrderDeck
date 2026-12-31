@@ -228,8 +228,9 @@ public sealed class PaymentMatcher
             var ibanInPerson = ibanPersons.Any(p => p.PersonKey == byUsername[0].PersonKey);
             var row = UsernameRow(byUsername, ibanPersons);
             var key = row.Key;
-            // Kanıttaki kullanıcı adı biçimleri KVKK silmesinde (ShopperPurgeService 3b) tam anahtarla aranır: anahtardan sonra
-            // son, ';' ya da ','. Biçim değişirse orası da değişir. Yeniden değerlendirme eki ';' ile başlar.
+            // Kanıttaki kullanıcı adı biçimleri KVKK silmesinde tam anahtarla aranır (ShopperPurgeService.EvidenceNamesKey, 3b'nin
+            // iki araması): anahtardan sonra son, ';' ya da ','. Biçim değişirse orası da değişir. Yeniden değerlendirme eki ';' ile
+            // başlar. Önerili biçimin anahtarı önerilen satırınkidir: 3b'nin yazım düzeltmesi işareti kişiye bağlı satıra bakmaz.
             if (ibanPersons.Count > 0 && !ibanInPerson) return WithoutProposal($"conflict:username={key},iban-memory");
             // Küme birden çok kişi olsa da kullanıcı adının kişisi içindeyse öneri odur; küme büyüklüğü kanıta girmez.
             return WithProposal(row.Id, row.PersonKey, PaymentMatchLayer.UsernameInDescription,

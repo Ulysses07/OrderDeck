@@ -278,7 +278,9 @@ public sealed record ShippingSettingsPutRequest(
 /// <param name="Priors"><c>already-requested</c>: <c>confirmedPriorIds</c> dışındaki öncüller.</param>
 /// <param name="PriorsDigest"><c>already-requested</c>: öncül kümesinin özeti; onay turunda
 /// <see cref="PaymentRequestBeginRequest.ConfirmedPriorsDigest"/> olarak aynen geri gider. #523 öncesi sunucuda null.</param>
-/// <param name="Members"><c>members-stale</c>: sunucunun grubu.</param>
+/// <param name="Members"><c>members-stale</c>: sunucunun grubu, iki yolda da (istemcinin kümesi grubu kapsamıyor; kişi kilit
+/// altında yeniden kurulurken yeniden deneme tükendi): sahibin bugünkü asıl kaydının grubundaki asıl kayıtlar, "N" hex,
+/// silinmişler dahil; grupsuz kişide boş. İstemcinin kendi üyeleri değildir.</param>
 /// <param name="ServerTotal"><c>stale-total</c>: sunucunun toplamı.</param>
 /// <param name="LiveElsewhere"><c>stale-total</c>: farkı açıklayan, başka kopyanın devredilmemiş yayınları; yoksa null.</param>
 /// <param name="Current"><c>settings-stale</c> ve kargo ayarı <c>stale</c>'i: güncel ayar.</param>

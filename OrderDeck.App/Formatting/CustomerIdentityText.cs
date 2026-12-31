@@ -31,9 +31,13 @@ public static class CustomerIdentityText
     /// <para>Kanal kimlikli YouTube satırında ortak kural çalışır (<see cref="CustomerIdentity.HandleOf"/>:
     /// handle, yoksa Ad Soyad, yoksa yer tutucu — kimliğin kendisi hiçbir zaman). Öbür bütün satırlarda sonuç
     /// bu kuraldan önceki hâliyle aynıdır: YouTube'da gösterilen ad, öbür platformlarda kullanıcı adı.</para>
+    ///
+    /// <para>Bekleyen yönlendirmeli kopyanın emekli yerel adı (göç 055) özgün adıyla basılır
+    /// (<see cref="CustomerIdentity.UnretiredUsernameOf"/>); "@"lı yazım ve hesap metinleri de.</para>
     /// </summary>
     public static string Handle(Customer customer)
-        => Handle(customer.Platform, customer.Username, customer.DisplayName, customer.FullName);
+        => Handle(customer.Platform, CustomerIdentity.UnretiredUsernameOf(customer.Username, customer.Id), customer.DisplayName,
+            customer.FullName);
 
     private static string Handle(string? platform, string? username, string? displayName, string? fullName)
         => CustomerIdentity.IsYouTubeChannelId(platform, username)
@@ -48,7 +52,8 @@ public static class CustomerIdentityText
     /// başına "@" gelmez. Öbür bütün satırlarda eskisi gibi.
     /// </summary>
     public static string AtHandle(Customer customer)
-        => AtHandle(customer.Platform, customer.Username, customer.DisplayName, customer.FullName);
+        => AtHandle(customer.Platform, CustomerIdentity.UnretiredUsernameOf(customer.Username, customer.Id), customer.DisplayName,
+            customer.FullName);
 
     private static string AtHandle(string? platform, string? username, string? displayName, string? fullName)
     {
@@ -75,7 +80,8 @@ public static class CustomerIdentityText
         if (account.Purged) return PurgedAccountText;
         if (account.Platform is null && account.Username is null) return UnknownAccountText;
         return PlatformLabel(account.Platform) + " "
-               + AtHandle(account.Platform, account.Username, account.DisplayName, account.FullName);
+               + AtHandle(account.Platform, CustomerIdentity.UnretiredUsernameOf(account.Username, account.CustomerId),
+                   account.DisplayName, account.FullName);
     }
 
     /// <summary>

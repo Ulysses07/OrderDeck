@@ -310,12 +310,16 @@ public sealed class CustomerIdentityMerger
     /// Payments'tadır, bağlantı tablosuna birleşim yok; izlenen boşaltmanın yazdığı tek sütunu yazar: UpdatedAt (payments/since
     /// imleci) ilerlemez, Status jetonuna dokunulmaz, damga yok. ExecuteUpdate: Source'un metin dönüşümünü EF yapar.
     /// <para>Çağıran kesmenin işleminde, kayıttan sonra ve commit'ten önce çağırır: müşteri senkronu kesme olan partide işlem
-    /// açar, birleştirme işi grubun işleminde. İşlem düşerse UPDATE de geri alınır.</para>
+    /// açar, birleştirme işi grubun işleminde, yazım düzeltmesi (<c>UsernameFixService</c>) düzeltmenin işleminde, ikinci
+    /// kaydından sonra; düzeltmenin geç yazım süpürmesi (<c>UsernameFixSweepJob</c>) de kendi işleminde, kaydından sonra. İşlem
+    /// düşerse UPDATE de geri alınır.</para>
     /// <para><b>Kilit sırası.</b> UPDATE bağlantının X kilidi tutulurken shopper'ın dekontlarında U kilidi ister (RCSI'da da:
     /// güncellemenin satır seçimi kilitli tarar). Gönderimin denetimi önce dekontu U kilidiyle okuyup bağlantıyı sonra kilitli
     /// okursa (plan) iki işlem birbirini bekler, SQL Server birini kilitlenme kurbanı seçer (1205). Kurban çoğunlukla günlüğe hiç
     /// yazmamış denetimdir (gönderimin 12b adımı yakalar); dekont bu UPDATE'le boşalır. Kesme kurban olursa müşteri senkronu
-    /// partiyi bir kez yeniden dener, birleştirme işi grubu geri alır ve sayar. İkinci eş aynı shopper'ın KVKK silmesidir
+    /// partiyi bir kez yeniden dener, birleştirme işi grubu geri alır ve sayar; yazım düzeltmesinin işlemi geri alınır ve 409
+    /// <c>stale</c> döner, hiçbir şey yazılmaz (yeniden denemek güvenlidir); süpürme atar, hemen koşusunu düzeltme günlüğe
+    /// yazar, zamanlanmış işi Hangfire yeniden dener. İkinci eş aynı shopper'ın KVKK silmesidir
     /// (ShopperPurgeService): tek SaveChanges'i EF'in tablo adı sırasıyla önce shopper'ın bütün dekontlarını (adım 2), sonra
     /// bağlantılarını yazar, yani bu işlemin tersine kilitler. Bu UPDATE yokken (S3b'den önce) silme de kesme de Payments'ı
     /// bağlantıdan önce yazıyordu, bu çiftte döngü yoktu. SQL Server geri alması en ucuz olanı (günlüğe en az yazmışı) seçer:

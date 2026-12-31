@@ -640,6 +640,27 @@ public class CustomerDetailViewModelTests
             new(id, "youtube", channelId, DisplayName: "", null, 100, 200, false, null, null, 0, 0m, null, null, null);
     }
 
+    [Fact]
+    public void Retired_local_name_is_shown_as_the_original_name_never_the_channel_id()
+    {
+        // Göç 055, bütün dal düzeltmesi madde 30 (W7D inceleme K2): bekleyen yönlendirmeli kopyanın yerel adı "<ad>#<Id>" olur; bu
+        // ad yalnız yerel bir işarettir. Kartın rozeti ve başlığı özgün adı basar: kanal kimlikli satırda Ad Soyad, öbüründe ad.
+        var h = Build();
+        var channelId = YouTubeChannelId("Zq_7");
+        h.Customers.Insert(new Customer("c1", "youtube", CustomerIdentity.RetiredUsernameOf(channelId, "c1"), DisplayName: "",
+            null, 100, 200, false, null, null, 0, 0m, null, null, null) with { FullName = "Örnek Müşteri" });
+        SeedCustomer(h, id: "c2", username: CustomerIdentity.RetiredUsernameOf("ornek.tasarim", "c2"), displayName: null);
+
+        h.Vm.Load("c1").Should().BeTrue();
+        h.Vm.Identities.Should().ContainSingle().Which.Should().Be("YouTube: Örnek Müşteri");
+        h.Vm.Display.Should().Be("Örnek Müşteri");
+
+        h.Vm.Load("c2").Should().BeTrue();
+        h.Vm.Identities.Should().ContainSingle().Which.Should().Be("Instagram: ornek.tasarim");
+        h.Vm.Display.Should().Be("ornek.tasarim");
+        h.Vm.HeaderName.Should().Be("ornek.tasarim");
+    }
+
     // ─── Section title (active session vs lifetime) ──────────────────────────
 
     [Fact]

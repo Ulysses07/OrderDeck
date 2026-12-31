@@ -111,10 +111,18 @@ public sealed class CustomerChangesPullServiceTests
     /// <param name="changes">(lisans Id'si, afterSeq) → sayfa yanıtı.</param>
     /// <param name="sync">Gönderim yanıtı (varsayılan: yönlendirmesiz).</param>
     /// <param name="licenseProvider">Verilirse servisler bunu okur (<see cref="Fixture.License"/> kullanılmaz).</param>
+    /// <param name="before055">Verilirse veritabanı önce göç 054'e kadar kurulur ve bu geri çağrı önceki sürümün dünyasını ekler;
+    /// sonra kalan göçler koşar (055'li ilk açılış).</param>
     private static Fixture Build(Func<Guid, long, HttpResponseMessage> changes, Func<HttpResponseMessage>? sync = null,
-        bool license = true, CustomerBusySet? busy = null, ICurrentLicenseProvider? licenseProvider = null)
+        bool license = true, CustomerBusySet? busy = null, ICurrentLicenseProvider? licenseProvider = null,
+        Action<InMemorySqlite>? before055 = null)
     {
         var db = new InMemorySqlite();
+        if (before055 is not null)
+        {
+            new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(54)).Run();
+            before055(db);
+        }
         new MigrationRunner(db).Run();
         var customers = new CustomerRepository(db);
         var faults = new FaultyFactory(db);
@@ -156,10 +164,10 @@ public sealed class CustomerChangesPullServiceTests
         => Build((_, after) => changes(after), sync, license, busy, licenseProvider);
 
     private static Fixture Build(Func<long, string> changes, Func<string>? sync = null, bool license = true,
-        CustomerBusySet? busy = null, ICurrentLicenseProvider? licenseProvider = null)
+        CustomerBusySet? busy = null, ICurrentLicenseProvider? licenseProvider = null, Action<InMemorySqlite>? before055 = null)
         => Build((_, after) => FakeHttpMessageHandler.Json(200, changes(after)),
             sync is null ? null : () => FakeHttpMessageHandler.Json(200, sync()),
-            license, busy, licenseProvider);
+            license, busy, licenseProvider, before055);
 
     /// <summary><c>/api/v1/licenses/{id}/wpf-customers/changes</c></summary>
     private static Guid LicenseOf(HttpRequestMessage r) => Guid.Parse(r.RequestUri!.AbsolutePath.Split('/')[4]);
@@ -206,6 +214,14 @@ public sealed class CustomerChangesPullServiceTests
         using var c = fx.Db.Open();
         return c.ExecuteScalar<long>("SELECT COALESCE(MAX(SyncSeq), 0) FROM Customer");
     }
+
+    /// <summary>Senkron deposunun bundan sonraki <paramref name="nth"/>'inci bağlantı açılışı bir kez fırlatır (1: bir sonraki).</summary>
+    private static void FailOpen(FaultyFactory faults, int nth, Exception ex)
+        => faults.OnNextOpen(() =>
+        {
+            if (nth == 1) faults.FailNextOpen(ex);
+            else FailOpen(faults, nth - 1, ex);
+        });
 
     // ── temel ───────────────────────────────────────────────────────────
 
@@ -599,6 +615,646 @@ public sealed class CustomerChangesPullServiceTests
 
         Exists(fx, local).Should().BeFalse();
         fx.Customers.GetById(canonical.ToString("N"))!.Notes.Should().Be("sunucu notu");
+    }
+
+    [Fact]
+    public async Task Farkli_anahtarli_kopyanin_hedefi_sonra_silinmis_inerse_kopya_bosalir_ve_silinmis_asil_kayda_tasinir()
+    {
+        // Yazım düzeltmesi (spec 2026-12-22 §9 son paragraf, göç 055): kopyanın anahtarı asılınkinden farklı, yönlendirmesi asıl
+        // kayıttan önce gelir; asıl kaydın son hâli KVKK silmesi ve bu bilgisayara hiç inmedi. Silme kararı bekleyen kopyaya da
+        // ulaşır: asıl kayıt silinmiş satır olarak açılır, kopyanın etiketi ona taşınır, kişisel verisi kalmaz.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        using var fx = Build(after => after == 0
+            ? Page(6, Alias(copy, "ornekhesap", canonical, 4), Item(canonical, "ornek_hesap", 6) with { PurgedAt = T1 })
+            : Page(after));
+        var local = copy.ToString("N");
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+        using (var conn = fx.Db.Open())
+        {
+            conn.Execute("INSERT INTO StreamSession (Id, StartedAt) VALUES ('s1', 1)");
+            conn.Execute(@"INSERT INTO Label (Id, SessionId, CustomerId, Platform, Username, MessageText, Price, AddedAt)
+                           VALUES (@id, 's1', @local, 'tiktok', 'ornekhesap', 'A1', 10, 1)",
+                new { id = Guid.NewGuid().ToString("N"), local });
+        }
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        var real = canonical.ToString("N");
+        Exists(fx, local).Should().BeFalse("kopya silinmiş asıl kayda taşındı");
+        var c = fx.Customers.GetById(local)!;
+        c.Id.Should().Be(real, "kopyanın Id'si asıl kayda çözülür (U12)");
+        c.Phone.Should().BeNull();
+        c.FullName.Should().BeNull();
+        c.DisplayName.Should().Be("[Silindi]");
+        fx.Count("SELECT COUNT(*) FROM Label WHERE CustomerId = @real", new { real }).Should().Be(1);
+        fx.Count("SELECT COUNT(*) FROM CustomerPendingRedirect").Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Gec_baglanan_kopyanin_KVKK_bosaltmasi_turun_gunlugunde_ayri_satirda_sayilir_yalniz_sayi()
+    {
+        // Bütün dal düzeltmesi madde 72 (W7D inceleme K5): asıl kaydın silme öğesi kopyanın ona bağlanmasından ÖNCE iner; asıl
+        // kayıt yerelde açılmaz, Id'si hatırlanır (madde 31). Sonraki turda kopyanın yönlendirmesi gelir ve kopya bağlandığı
+        // işlemde silme kuralıyla boşalır. Bu boşaltma o turun günlüğünde kendi satırında sayılır (silme kararı sayısına
+        // eklenmez: o sayı öğe sırasına bağlı olurdu, W7I inceleme K3) ve etiket metni sayımına girer.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var redirectArrived = false;
+        using var fx = Build(after => after switch
+        {
+            0 => Page(6, Item(canonical, "ornek_hesap", 6) with { PurgedAt = T1 }),
+            6 when redirectArrived => Page(8, Alias(copy, "ornekhesap", canonical, 8)),
+            _ => Page(after),
+        });
+        var local = copy.ToString("N");
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+        var label = SoldLabel(fx, local, "ornekhesap", remote: true);
+        SetScrubOrderText(fx, true);
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        fx.Customers.GetById(local)!.Phone.Should().NotBeNull("ön koşul: silme kararı inişinde kopya asıl kayda bağlı değil");
+        var before = fx.Log.Entries.Count;
+
+        redirectArrived = true;
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        var c = fx.Customers.GetById(local)!;
+        (c.Phone, c.FullName).Should().Be(((string?)null, (string?)null), "kopya bağlandığı işlemde silme kuralıyla boşalır");
+        LabelText(fx, label).MessageText.Should().Be("", "ayar açıkken kopyanın etiket metni de");
+        var round = fx.Log.Entries.Skip(before).ToList();
+        round.Should().ContainSingle(e => e.Message.Contains("KVKK silme: 1 geç bağlanan kopya"),
+            "geç bağlanan kopyanın boşaltılması turun günlüğünde görünür");
+        round.Should().NotContain(e => e.Message.Contains("silme kararı uygulandı"),
+            "bu turda yeni silme kararı inmedi: geç bağlanan kopya karar sayısına eklenmez");
+        round.Should().ContainSingle(e => e.Message.Contains("KVKK metin boşaltma: 1"));
+        round.Should().NotContain(e => e.Message.Contains(local) || e.Message.Contains(canonical.ToString("N")),
+            "günlük yalnız sayı taşır");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Silme_karari_sayimi_ayni_sayfada_silme_ogesi_ile_yonlendirmenin_sirasina_bagli_degil(bool purgeFirst)
+    {
+        // W7I inceleme K3: sunucunun silme işi silinmişliği ve zincirin yönlendirmesini tek kayıtta yazar, rowversion sırası sabit
+        // değil. Asıl kaydın silme öğesi ile kopyanın yönlendirmesi aynı sayfada iki sırayla gelir; son hâl aynı (kopyanın kişisel
+        // verisi boşaldı). "Silme kararı" satırı iki sırada da 1 der. Silme öğesi önce gelirse kopya bağlandığı işlemde boşalır
+        // (geç bağlanan kopya): bu kendi satırında sayılır, karar sayısına eklenmez.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var purge = Item(canonical, "ornek_hesap", purgeFirst ? 4 : 6) with { PurgedAt = T1 };
+        var alias = Alias(copy, "ornekhesap", canonical, purgeFirst ? 6 : 4);
+        var items = purgeFirst ? new[] { purge, alias } : new[] { alias, purge };
+        using var fx = Build(after => after == 0 ? Page(6, items) : Page(after));
+        var local = copy.ToString("N");
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        var c = fx.Customers.GetById(local)!;
+        (c.Phone, c.FullName).Should().Be(((string?)null, (string?)null), "son hâl aynı: kopyanın kişisel verisi boşaldı");
+        fx.Log.Entries.Should().ContainSingle(e => e.Message.Contains("silme kararı uygulandı"))
+            .Which.Message.Should().Contain("KVKK silme: 1 silme kararı uygulandı", "karar sayısı öğe sırasına bağlı değil");
+        fx.Log.Entries.Count(e => e.Message.Contains("geç bağlanan kopya")).Should().Be(purgeFirst ? 1 : 0,
+            "kopya yalnız silme öğesi önce geldiyse bağlandığı işlemde boşalır");
+    }
+
+    [Fact]
+    public async Task Yerelde_silinmis_asil_kayda_zincirle_tasinan_kopyanin_etiket_metni_turun_sayimina_girer()
+    {
+        // W7I inceleme S2: T, yerelde olmayan R'yi bekler; S yerelde. S'nin silme öğesi R → S zincir yönlendirmesinden ÖNCE iner:
+        // karar T'yi bulmaz (T'nin bekleyen satırı R'yi gösterir). R → S inince T silinmiş S'ye taşınır ve etiket metni silme
+        // kuralıyla boşalır (T19W inceleme K1); bu boşaltma turun KVKK metin boşaltma sayımına girer.
+        var copy = Guid.NewGuid();
+        var middle = Guid.NewGuid();
+        var final = Guid.NewGuid();
+        var stage = 0;
+        using var fx = Build(after => (stage, after) switch
+        {
+            (0, 0) => Page(4, Alias(copy, "ornekhesap", middle, 2), Item(final, "ornek.hesap", 4)),
+            (1, 4) => Page(6, Item(final, "ornek.hesap", 6) with { PurgedAt = T1 }),
+            (2, 6) => Page(8, Alias(middle, "ornek_hesap", final, 8)),
+            _ => Page(after),
+        });
+        var local = copy.ToString("N");
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+        var label = SoldLabel(fx, local, "ornekhesap", remote: true);
+        SetScrubOrderText(fx, true);
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        stage = 1;
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        LabelText(fx, label).MessageText.Should().Be("MAVI XL aldım", "ön koşul: S'nin silme kararı T'yi bulmadı");
+        var before = fx.Log.Entries.Count;
+        stage = 2;
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, local).Should().BeFalse("T silinmiş S'ye taşındı");
+        LabelText(fx, label).Should().Be(new LabelTextRow(null, "", "A1", final.ToString("N"), 2, 300),
+            "taşınan etiketin metni silme kuralıyla boşaldı");
+        fx.Log.Entries.Skip(before).Should().ContainSingle(e => e.Message.Contains("KVKK metin boşaltma: 1"),
+            "taşımadaki boşaltma da turun sayımına girer");
+    }
+
+    [Fact]
+    public async Task Bekleyen_kopya_odeme_akisindayken_asil_kaydin_silmesi_ogede_kalir_kira_bitince_kopyayi_tasir()
+    {
+        // T19W inceleme K3: silme anında bekleyen kopya ödeme akışında (U13). Karar kopyayı boşaltır; taşıma olmadığı için öğe
+        // meşgul döner, imleç öğede kalır — silinmiş kopya gönderilmez (C6), taşımayı sonradan başka bir yol yapmazdı. Kira
+        // bitince aynı öğe kopyayı silinmiş asıl kayda taşır.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var busy = new CustomerBusySet();
+        var purge = Item(canonical, "ornek_hesap", 6) with { PurgedAt = T1 };
+        using var fx = Build(after => after switch
+        {
+            0 => Page(6, Alias(copy, "ornekhesap", canonical, 4), purge),
+            4 => Page(6, purge),
+            _ => Page(after),
+        }, busy: busy);
+        var local = copy.ToString("N");
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+        var lease = await busy.EnterAsync(local);
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.Busy);
+
+        fx.FeedCursor.Should().Be(4, "silme öğesinde kalır");
+        Exists(fx, local).Should().BeTrue();
+        fx.Customers.GetById(local)!.Phone.Should().BeNull("karar kopyaya ulaştı");
+        Exists(fx, canonical.ToString("N")).Should().BeFalse("taşıma olmadı: açılan satır geri alındı");
+
+        lease.Dispose();
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, local).Should().BeFalse("kopya silinmiş asıl kayda taşındı");
+        fx.Customers.GetById(local)!.Id.Should().Be(canonical.ToString("N"));
+        fx.Count("SELECT COUNT(*) FROM CustomerPendingRedirect").Should().Be(0);
+        fx.FeedCursor.Should().Be(6);
+    }
+
+    [Fact]
+    public async Task Takilan_akisin_ilerisindeki_silme_bekleyen_kopyayi_bosaltir_tasimaz_imlec_varinca_tasir()
+    {
+        // T19W inceleme K4: bekleyen kopyanın (göç 055) asıl kaydının silmesi takılan öğenin ilerisinde (I-1). Erken uygulanan
+        // karar kopyayı boşaltır ama taşımaz (öğenin kendi sırası değil); imleç öğeye varınca kopya silinmiş asıl kayda taşınır.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var busy = new CustomerBusySet();
+        using var fx = Build(after => after switch
+        {
+            0 => Page(4, Alias(copy, "ornekhesap", canonical, 4)),
+            4 => Page(9, Item(other, "ornek", 5), Item(canonical, "ornek_hesap", 9) with { PurgedAt = T1 }),
+            _ => Page(after),
+        }, busy: busy);
+        var local = copy.ToString("N");
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+        var holder = LocalRow(fx, "Ornek");
+        var lease = await busy.EnterAsync(holder);
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.Busy);
+
+        var early = fx.Customers.GetById(local)!;
+        early.Id.Should().Be(local, "erken silme kopyayı taşımaz");
+        (early.Phone, early.FullName).Should().Be(((string?)null, (string?)null), "erken silme bekleyen kopyayı boşaltır");
+        Exists(fx, canonical.ToString("N")).Should().BeFalse();
+        fx.Count("SELECT COUNT(*) FROM CustomerPendingRedirect").Should().Be(1);
+        fx.FeedCursor.Should().Be(4);
+
+        lease.Dispose();
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, local).Should().BeFalse("imleç öğeye varınca kopya silinmiş asıl kayda taşınır");
+        fx.Customers.GetById(local)!.Id.Should().Be(canonical.ToString("N"));
+        fx.Count("SELECT COUNT(*) FROM CustomerPendingRedirect").Should().Be(0);
+        fx.FeedCursor.Should().Be(9);
+    }
+
+    [Theory]
+    [InlineData("durma")]
+    [InlineData("mesgul")]
+    public async Task Takilan_ogenin_ilerisinde_erken_uygulanan_silme_karari_tam_bir_kez_sayilir(string block)
+    {
+        // W8D madde 33 (w8 inceleme R4-3): T, R'yi bekler (R yerelde yok). Sayfada takılan bir öğe — gönderilmemiş kimlik sahibi
+        // (durma, U5: ikinci geçiş aynı turda) ya da ödeme akışındaki kimlik sahibi (meşgul, U13: sonraki tur) — ilerisinde R'nin
+        // silme öğesi. Erken uygulanan karar T'yi boşaltır; imleç öğeye varınca silme sırasıyla yeniden uygulanır: karar yeni bir şey
+        // yapmaz, silinmiş R açılır ve T ona taşınır. Karar günlükte tam bir kez sayılır; taşınan kopya kendi satırında.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var busy = new CustomerBusySet();
+        var posts = 0;
+        using var fx = Build(after => FakeHttpMessageHandler.Json(200, after switch
+            {
+                0 => Page(4, Alias(copy, "ornekhesap", canonical, 4)),
+                4 => Page(9, Item(other, "ornek", 5), Item(canonical, "ornek_hesap", 9) with { PurgedAt = T1 }),
+                _ => Page(after),
+            }),
+            // Durma: turun başındaki gönderim düşer, kimlik sahibi gönderilmemiş kalır; durmadan sonraki gönderim götürür.
+            sync: () => block == "durma" && Interlocked.Increment(ref posts) == 1
+                ? FakeHttpMessageHandler.Empty(503)
+                : FakeHttpMessageHandler.Json(200, """{"synced":1,"retroactiveMatches":0,"redirects":[]}"""),
+            busy: busy);
+        var local = copy.ToString("N");
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+        var holder = LocalRow(fx, "Ornek");
+        var lease = block == "mesgul" ? await busy.EnterAsync(holder) : null;
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(
+            block == "durma" ? CustomerPullOutcome.CaughtUp : CustomerPullOutcome.Busy);
+        if (lease is not null)
+        {
+            fx.Customers.GetById(local)!.Phone.Should().BeNull("ön koşul: erken uygulanan karar T'yi boşalttı");
+            lease.Dispose();
+            (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        }
+
+        Exists(fx, local).Should().BeFalse("imleç öğeye varınca kopya silinmiş asıl kayda taşındı");
+        fx.Customers.GetById(local)!.Id.Should().Be(canonical.ToString("N"));
+        fx.Log.Entries.Where(e => e.Message.Contains("silme kararı uygulandı")).Should().ContainSingle(
+                "erken uygulanan karar imleç varınca yeniden sayılmaz")
+            .Which.Message.Should().Contain("KVKK silme: 1 silme kararı uygulandı");
+        fx.Log.Entries.Where(e => e.Message.Contains("silinmiş asıl kayda taşınan kopya")).Should().ContainSingle(
+                "taşınan kopya karar sayısına girmez, kendi satırında")
+            .Which.Message.Should().Contain("KVKK silme: 1 silinmiş asıl kayda taşınan kopya");
+    }
+
+    [Fact]
+    public async Task Kendi_sirasinda_mesgul_kalan_silme_karari_indigi_turda_bir_kez_sayilir()
+    {
+        // W8D madde 33 (w8 inceleme R4-3 doğrulayıcı notu): silme anında bekleyen kopya ödeme akışında (U13). Karar kopyayı boşaltır;
+        // taşıma olmadığı için öğe meşgul döner, akış öğede kalır. Karar indiği turda sayılır. Kira bitince aynı öğe yeni bir karar
+        // vermez, yalnız kopyayı silinmiş asıl kayda taşır: o tur karar saymaz, taşınan kopyayı kendi satırında yazar.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var busy = new CustomerBusySet();
+        var purge = Item(canonical, "ornek_hesap", 6) with { PurgedAt = T1 };
+        using var fx = Build(after => after switch
+        {
+            0 => Page(6, Alias(copy, "ornekhesap", canonical, 4), purge),
+            4 => Page(6, purge),
+            _ => Page(after),
+        }, busy: busy);
+        var local = copy.ToString("N");
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+        var lease = await busy.EnterAsync(local);
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.Busy);
+        var landed = fx.Log.Entries.ToList();
+        fx.Customers.GetById(local)!.Phone.Should().BeNull("ön koşul: karar kopyaya ulaştı");
+        lease.Dispose();
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        var later = fx.Log.Entries.Skip(landed.Count).ToList();
+
+        Exists(fx, local).Should().BeFalse("kira bitince kopya silinmiş asıl kayda taşındı");
+        landed.Should().ContainSingle(e => e.Message.Contains("silme kararı uygulandı"),
+                "karar öğe meşgul dönse de indiği turda sayılır")
+            .Which.Message.Should().Contain("KVKK silme: 1 silme kararı uygulandı");
+        later.Should().NotContain(e => e.Message.Contains("silme kararı uygulandı"), "kararın tekrarı yeni bir şey yapmaz");
+        later.Should().ContainSingle(e => e.Message.Contains("KVKK silme: 1 silinmiş asıl kayda taşınan kopya"),
+            "taşınan kopya kendi satırında");
+    }
+
+    [Fact]
+    public async Task Yerelde_silinmis_asil_kayda_tasinan_kopyanin_KVKK_etkisi_turun_gunlugunde_tek_satirda_gorunur()
+    {
+        // W8D madde 34 (w7b W7I R1, kaygı 2): S yerelde açık ve silinmiş (silme öğesi önceki turda indi, kopyayı tanımıyordu);
+        // kopyanın yönlendirmesi sonra gelir ve kopya silinmiş S'ye taşınır. Kopyanın kişisel verisi düşer (silinmiş kayda
+        // yazılmaz, kopya satırı silinir): silme kuralının kopyaya uygulanışıdır. Ayar kapalıyken de (etiket metni boşalmaz) turun
+        // günlüğünde tek satırda görünür — geç bağlanan kopya satırı; yeni karar değildir, taşınan kopya satırına da girmez.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var redirectArrived = false;
+        using var fx = Build(after => after switch
+        {
+            0 => Page(6, Item(canonical, "ornek_hesap", 6) with { PurgedAt = T1 }),
+            6 when redirectArrived => Page(8, Alias(copy, "ornekhesap", canonical, 8)),
+            _ => Page(after),
+        });
+        var local = copy.ToString("N");
+        var real = LocalRow(fx, "ornek_hesap", canonical);
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        fx.Customers.GetById(real)!.DisplayName.Should().Be("[Silindi]", "ön koşul: S yerelde silinmiş");
+        fx.Customers.GetById(local)!.Phone.Should().NotBeNull("ön koşul: karar kopyayı tanımıyordu");
+        var before = fx.Log.Entries.Count;
+
+        redirectArrived = true;
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, local).Should().BeFalse("kopya silinmiş S'ye taşındı");
+        var c = fx.Customers.GetById(local)!;
+        (c.Id, c.Phone, c.FullName).Should().Be((real, (string?)null, (string?)null), "silinmiş asıl kayda kişisel veri taşınmaz");
+        fx.Log.Entries.Skip(before).Where(e => e.Message.Contains("KVKK")).Should().ContainSingle(
+                "taşınan kopyanın KVKK etkisi turun günlüğünde tek satırda")
+            .Which.Message.Should().Contain("KVKK silme: 1 geç bağlanan kopya");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Yerel_bakim_hedefi_yerelde_olan_takili_bekleyen_satiri_surec_basina_bir_kez_uygular(bool purgedTarget)
+    {
+        // W8D madde 31 (w8 inceleme R4-1; T19W kaygı 2 (iii)): bekleyen yönlendirmenin hedefi yerelde açık ama satır uygulanmamış —
+        // ör. önceki sürüme dönüşte o sürüm hedefi bekleyen satırı uygulamadan açtı; silindiyse kararı yalnız ad ve anahtarla eşledi,
+        // emekli kopyaya ulaşmadı. Satırı kendiliğinden tetikleyen yol yoktu: süreç başına bir kez koşan yerel bakım adımı onu
+        // uygular. Silinmiş hedefe taşıma kopyanın kişisel verisini düşürür; günlükte yalnız sayı.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        using var fx = Build(after => Page(after));
+        var local = copy.ToString("N");
+        var real = canonical.ToString("N");
+        fx.Customers.Insert(new Customer(local, "tiktok", "ornekhesap", "takma", null, 100, 200, false, null, null, 0, 0m,
+            null, "Adres", TestPhone.NewE164(), FullName: $"ad-{Guid.NewGuid():N}"));
+        var label = SoldLabel(fx, local, "ornekhesap", remote: true);
+        SetScrubOrderText(fx, true);
+        new CustomerSyncRepository(fx.Db).ApplyFeedRedirect(local, real, long.MaxValue, 1_791_000_000)
+            .Should().Be(FeedApplyResult.Ignored, "ön koşul: R yerelde yok, T bekler");
+        LocalRow(fx, "ornek_hesap", canonical);                  // eski sürüm R'yi bekleyen satırı uygulamadan açtı
+        if (purgedTarget) fx.Customers.RecordPurge("tiktok", "ornek_hesap", 1_790_000_000);
+        await fx.Push.SyncOnceAsync(CancellationToken.None);     // T gönderilmiş: filigranın altında
+        fx.Count("SELECT COUNT(*) FROM CustomerPendingRedirect").Should().Be(1, "ön koşul: satır takılı");
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, local).Should().BeFalse("yerel bakım bekleyen satırı uyguladı: T R'ye taşındı");
+        fx.Customers.GetById(local)!.Id.Should().Be(real);
+        fx.Count("SELECT COUNT(*) FROM CustomerPendingRedirect").Should().Be(0);
+        var row = LabelText(fx, label);
+        row.CustomerId.Should().Be(real, "T'nin etiketi R'ye geçti");
+        var sweep = fx.Log.Entries.Should().ContainSingle(e => e.Message.Contains("Yerel bakım")).Which;
+        sweep.Message.Should().Contain("1 bekleyen kopya");
+        sweep.Message.Should().NotContain(local).And.NotContain(real, "günlük yalnız sayı taşır");
+        if (purgedTarget)
+        {
+            fx.Customers.GetById(real)!.Phone.Should().BeNull("silinmiş asıl kayda kişisel veri taşınmaz");
+            row.MessageText.Should().Be("", "ayar açıkken taşınan etiketin metni silme kuralıyla boşalır");
+            sweep.Message.Should().Contain("KVKK: 1 kopya").And.Contain("1 etiketin metni");
+        }
+        else
+        {
+            row.MessageText.Should().Be("MAVI XL aldım", "silinmemiş asıl kayıtta etiket metnine dokunulmaz");
+            sweep.Message.Should().Contain("KVKK: 0 kopya");
+        }
+
+        // Süreç başına bir kez: ikinci turda yeni takılı satır bakımda uygulanmaz.
+        var stuck = LocalRow(fx, "ornekhesap2");
+        using (var conn = fx.Db.Open())
+            conn.Execute("INSERT INTO CustomerPendingRedirect (FromId, ToId, At) VALUES (@stuck, @real, 1)", new { stuck, real });
+        await fx.Push.SyncOnceAsync(CancellationToken.None);
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        Exists(fx, stuck).Should().BeTrue("bakım adımı süreç başına bir kez koşar");
+        fx.Log.Entries.Count(e => e.Message.Contains("Yerel bakım")).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Yerel_bakim_odeme_akisi_yuzunden_tuttugu_hedefi_sonraki_turlarda_yalniz_onun_icin_yeniden_dener()
+    {
+        // Bütün dal düzeltmesi W9D madde 19, 24 (W8D inceleme K1, K7): yerel bakımın hedefi yerelde, ama kaynak ödeme akışında (U13):
+        // taşınamaz, hedef tutulur ve bayrak kurulmaz. Kira bitince sonraki turda yalnız tutulan hedef yeniden denenir, kopya taşınır;
+        // bütün aday taraması yinelenmez (arada takılan başka bir satır bu süreçte bakımda uygulanmaz). Tutulan hedef kalmayınca bayrak
+        // kurulur: bakım bu süreçte yeniden koşmaz.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var busy = new CustomerBusySet();
+        using var fx = Build(after => Page(after), busy: busy);
+        var local = LocalRow(fx, "ornekhesap", copy);
+        var real = canonical.ToString("N");
+        new CustomerSyncRepository(fx.Db).ApplyFeedRedirect(local, real, long.MaxValue, 1_791_000_000)
+            .Should().Be(FeedApplyResult.Ignored, "ön koşul: R yerelde yok, T bekler");
+        LocalRow(fx, "ornek_hesap", canonical);                  // eski sürüm R'yi bekleyen satırı uygulamadan açtı
+        await fx.Push.SyncOnceAsync(CancellationToken.None);     // T gönderilmiş: filigranın altında
+        var lease = await busy.EnterAsync(local);
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        Exists(fx, local).Should().BeTrue("ödeme akışındaki kaynak taşınmaz, hedef tutulur");
+
+        var stuck = LocalRow(fx, "ornekhesap2");
+        var other = LocalRow(fx, "baska_hesap");
+        using (var conn = fx.Db.Open())
+            conn.Execute("INSERT INTO CustomerPendingRedirect (FromId, ToId, At) VALUES (@stuck, @other, 1)", new { stuck, other });
+        await fx.Push.SyncOnceAsync(CancellationToken.None);
+        lease.Dispose();
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, local).Should().BeFalse("kira bitti: tutulan hedef yeniden denendi, T R'ye taşındı");
+        fx.Customers.GetById(local)!.Id.Should().Be(real);
+        Exists(fx, stuck).Should().BeTrue("yalnız tutulan hedef yeniden denenir: bütün aday taraması yinelenmez");
+        fx.Log.Entries.Should().ContainSingle(e => e.Message.Contains("Yerel bakım"))
+            .Which.Message.Should().Contain("1 bekleyen kopya");
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        Exists(fx, stuck).Should().BeTrue("tutulan hedef kalmadı: bayrak kuruldu, bakım bu süreçte yeniden koşmaz");
+        fx.Log.Entries.Count(e => e.Message.Contains("Yerel bakım")).Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Yerel_bakimda_uygulanamayan_hedef_geri_alinir_atlanir_obur_hedef_tasinir_gunlukte_sayi_ve_yigin_izi(bool badFirst)
+    {
+        // Bütün dal düzeltmesi W9D madde 21 (W8D inceleme K3): yerel bakımın hedefleri tek tek uygulanır (hedef başına SAVEPOINT). Bir
+        // hedefin uygulaması fırlatırsa — burada silinmiş hedefin kopyasının etiketine ait belirsiz gönderim kaydı bozuk JSON, ayar
+        // açıkken metin boşaltması onu okur — yalnız o hedef geri alınır ve atlanır, öbürü taşınır. Günlükte atlanan hedef sayısı ve
+        // serinin ilk hatasının yığın izi; Id yok. W10D madde 9 (W9D inceleme K3): hedefler Id'lerinin ordinal sırasıyla uygulanır,
+        // iki sıra da koşar. İyi hedef önce gelince geri alma, onun bırakılmış (RELEASE) yazımlarını bozmamalı.
+        var (first, second) = OrdinalPair();
+        var (goodTarget, badTarget) = badFirst ? (second, first) : (first, second);
+        using var fx = Build(after => Page(after));
+        SetScrubOrderText(fx, true);
+        var repo = new CustomerSyncRepository(fx.Db);
+        var goodCopy = LocalRow(fx, "ornekhesap");
+        repo.ApplyFeedRedirect(goodCopy, goodTarget.ToString("N"), long.MaxValue, 1_791_000_000)
+            .Should().Be(FeedApplyResult.Ignored, "ön koşul: R1 yerelde yok, T1 bekler");
+        LocalRow(fx, "ornek_hesap", goodTarget);                 // eski sürüm R1'i bekleyen satırı uygulamadan açtı
+        var badCopy = LocalRow(fx, "ornekhesap2");
+        repo.ApplyFeedRedirect(badCopy, badTarget.ToString("N"), long.MaxValue, 1_791_000_000)
+            .Should().Be(FeedApplyResult.Ignored, "ön koşul: R2 yerelde yok, T2 bekler");
+        LocalRow(fx, "ornek_hesap2", badTarget);
+        fx.Customers.RecordPurge("tiktok", "ornek_hesap2", 1_790_000_000);   // R2 yerelde silinmiş, karar T2'ye ulaşmadı
+        var label = SoldLabel(fx, badCopy, "ornekhesap2", remote: true);
+        BrokenAttempt(fx, label);
+        await fx.Push.SyncOnceAsync(CancellationToken.None);     // iki kopya da gönderilmiş
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, goodCopy).Should().BeFalse("öbür hedef uygulandı: T1 R1'e taşındı");
+        fx.Customers.GetById(goodCopy)!.Id.Should().Be(goodTarget.ToString("N"));
+        Exists(fx, badCopy).Should().BeTrue("uygulanamayan hedef geri alındı ve atlandı");
+        fx.Count("SELECT COUNT(*) FROM CustomerPendingRedirect WHERE FromId = @badCopy", new { badCopy }).Should().Be(1);
+        LabelText(fx, label).MessageText.Should().Be("MAVI XL aldım", "atlanan hedefin yazımları geri alındı");
+        var skipped = fx.Log.Entries.Should().ContainSingle(e => e.Level == LogLevel.Warning && e.Message.Contains("Yerel bakım")).Which;
+        skipped.Message.Should().Contain("1 hedef");
+        skipped.Exception.Should().BeOfType<SqliteException>("serinin ilk hatasında yığın izi: bozuk belirsiz gönderim kaydı");
+        skipped.Message.Should().NotContain(badCopy).And.NotContain(badTarget.ToString("N"), "günlük yalnız sayı taşır");
+        fx.Log.Entries.Should().ContainSingle(e => e.Level == LogLevel.Information && e.Message.Contains("Yerel bakım"))
+            .Which.Message.Should().Contain("1 bekleyen kopya");
+    }
+
+    [Fact]
+    public async Task Yerel_bakim_adimi_firlatinca_bayrak_kurulmaz_sonraki_turda_yeniden_denenir_yigin_izi_seride_bir_kez()
+    {
+        // Bütün dal düzeltmesi W9D madde 22(c), 21 (W8D inceleme K5 c, K3): bakım adımı fırlatırsa (burada adayları okuyan bağlantı
+        // açılamaz) bayrak kurulmaz; sonraki turda adım yeniden koşar ve takılı satırı uygular. Hata serisinde yığın izi bir kez
+        // (akış servisindeki N-2 deseni).
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        using var fx = Build(after => Page(after));
+        var local = LocalRow(fx, "ornekhesap", copy);
+        var real = canonical.ToString("N");
+        new CustomerSyncRepository(fx.Db).ApplyFeedRedirect(local, real, long.MaxValue, 1_791_000_000)
+            .Should().Be(FeedApplyResult.Ignored, "ön koşul: R yerelde yok, T bekler");
+        LocalRow(fx, "ornek_hesap", canonical);                  // eski sürüm R'yi bekleyen satırı uygulamadan açtı
+        await fx.Push.SyncOnceAsync(CancellationToken.None);
+
+        // Senkron deposunun bağlantıları turda sırayla: kimlik anahtarı onarımı (yalnız ilk tur), kalmış kilit satırı temizliği, bakımın
+        // aday okuması. İlk turda üçüncüsü, ikinci turda ikincisi düşer.
+        FailOpen(fx.Faults, 3, new InvalidOperationException("enjekte bakım hatası"));
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        FailOpen(fx.Faults, 2, new InvalidOperationException("enjekte bakım hatası"));
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+        Exists(fx, local).Should().BeTrue("bakım iki turda da düştü");
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, local).Should().BeFalse("bayrak kurulmamıştı: üçüncü turda bakım koştu, T R'ye taşındı");
+        var failures = fx.Log.Entries.Where(e => e.Message.Contains("yerel bakımı")).ToList();
+        failures.Should().HaveCount(2, "bakım iki turda düştü");
+        failures.Should().OnlyContain(e => e.Level == LogLevel.Warning);
+        failures[0].Exception.Should().NotBeNull("serinin ilk hatasında yığın izi");
+        failures[1].Exception.Should().BeNull("aynı seride yığın izi yinelenmez");
+        fx.Log.Entries.Should().ContainSingle(e => e.Message.Contains("Yerel bakım"))
+            .Which.Message.Should().Contain("1 bekleyen kopya");
+    }
+
+    [Fact]
+    public async Task Yerel_bakimin_atlama_uyarisi_hata_turunu_yazar_yigin_izi_adim_hatasindan_ayri_seride_bir_kez()
+    {
+        // Bütün dal düzeltmesi W10D madde 8 (W9D inceleme K2): hedef atlama uyarısı her zaman hata türünü yazar (SQLite hatasında kodu
+        // da). Atlama serisinin bayrağı, adımın bütünüyle düştüğü hata serisininkinden ayrıdır; iki seride de yığın izi serinin ilk
+        // uyarısında bir kez. Turlar: (1) adım düşer; (2) bir hedef bozuk belirsiz gönderim kaydı yüzünden atlanır, öbürünün kaynağı
+        // ödeme akışında olduğu için tutulur; (3) tutulan hedefin yeniden denemesinde adım düşer; (4) kira bitti, tutulan hedef de bozuk
+        // kayıt yüzünden atlanır. Günlükte Id yok.
+        var busy = new CustomerBusySet();
+        using var fx = Build(after => Page(after), busy: busy);
+        SetScrubOrderText(fx, true);
+        var repo = new CustomerSyncRepository(fx.Db);
+        var badCopy = LocalRow(fx, "ornekhesap2");
+        var badTarget = Guid.NewGuid();
+        repo.ApplyFeedRedirect(badCopy, badTarget.ToString("N"), long.MaxValue, 1_791_000_000)
+            .Should().Be(FeedApplyResult.Ignored, "ön koşul: R2 yerelde yok, T2 bekler");
+        LocalRow(fx, "ornek_hesap2", badTarget);
+        fx.Customers.RecordPurge("tiktok", "ornek_hesap2", 1_790_000_000);   // R2 yerelde silinmiş, karar T2'ye ulaşmadı
+        BrokenAttempt(fx, SoldLabel(fx, badCopy, "ornekhesap2", remote: true));
+        var heldCopy = LocalRow(fx, "ornekhesap3");
+        var heldTarget = Guid.NewGuid();
+        repo.ApplyFeedRedirect(heldCopy, heldTarget.ToString("N"), long.MaxValue, 1_791_000_000)
+            .Should().Be(FeedApplyResult.Ignored, "ön koşul: R3 yerelde yok, T3 bekler");
+        LocalRow(fx, "ornek_hesap3", heldTarget);
+        fx.Customers.RecordPurge("tiktok", "ornek_hesap3", 1_790_000_000, out _, out _, customerId: heldTarget.ToString("N"));
+        fx.Count("SELECT COUNT(*) FROM Customer WHERE Id = @heldCopy AND PurgedAt IS NOT NULL", new { heldCopy })
+            .Should().Be(1, "ön koşul: R3'ün kararı bekleyen T3'ü de boşalttı");
+        BrokenAttempt(fx, SoldLabel(fx, heldCopy, "ornekhesap3", remote: true));
+        var lease = await busy.EnterAsync(heldCopy);
+
+        FailOpen(fx.Faults, 3, new InvalidOperationException("enjekte bakım hatası"));
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);      // (1)
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);      // (2)
+        FailOpen(fx.Faults, 2, new InvalidOperationException("enjekte bakım hatası"));
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);      // (3)
+        lease.Dispose();
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);      // (4)
+
+        (Exists(fx, badCopy), Exists(fx, heldCopy)).Should().Be((true, true), "ön koşul: iki hedef de geri alındı ve atlandı");
+        var failures = fx.Log.Entries.Where(e => e.Message.Contains("yerel bakımı")).ToList();
+        failures.Should().HaveCount(2, "adım (1) ve (3) turlarında bütünüyle düştü");
+        failures.Should().OnlyContain(e => e.Exception != null,
+            "araya giren atlama adım hatası serisini sürdürmez: (3) yeni bir seridir, yığın izi yazılır");
+        var skips = fx.Log.Entries.Where(e => e.Message.Contains("hedefin bekleyen kopyaları uygulanamadı")).ToList();
+        skips.Should().HaveCount(2, "(2) ve (4) turlarında birer hedef atlandı");
+        skips.Should().OnlyContain(e => e.Level == LogLevel.Warning);
+        skips[0].Exception.Should().BeOfType<SqliteException>("adım hatası serisi atlama serisinin ilk yığın izini bastırmaz");
+        skips[1].Exception.Should().BeNull("atlama serisinde yığın izi bir kez");
+        skips.Should().OnlyContain(e => e.Message.Contains("(ilk hata: SqliteException, SQLite 1)"),
+            "atlama uyarısı yığın izi olsun olmasın hata türünü ve SQLite kodunu (bozuk JSON: SQLITE_ERROR) yazar");
+        skips.Should().OnlyContain(e => !e.Message.Contains(badCopy) && !e.Message.Contains(badTarget.ToString("N"))
+                && !e.Message.Contains(heldCopy) && !e.Message.Contains(heldTarget.ToString("N")),
+            "günlük yalnız sayı ve hata türü taşır");
+    }
+
+    /// <summary>Etiketin bozuk JSON'lu belirsiz gönderim kaydı: ayar açıkken silinmiş asıl kaydın kopyasının metin boşaltması onu okur
+    /// ve fırlatır (o hedefin uygulaması düşer).</summary>
+    private static void BrokenAttempt(Fixture fx, string labelId)
+    {
+        using var conn = fx.Db.Open();
+        conn.Execute("INSERT INTO Settings (Key, Value) VALUES ('push-attempt:' || @labelId, '{bozuk')", new { labelId });
+    }
+
+    /// <summary>İki yeni Guid, <c>"N"</c> biçimlerinin ordinal sırasıyla: yerel bakımın hedefleri bu sırayla uygulanır.</summary>
+    private static (Guid First, Guid Second) OrdinalPair()
+    {
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        return string.CompareOrdinal(a.ToString("N"), b.ToString("N")) < 0 ? (a, b) : (b, a);
+    }
+
+    [Fact]
+    public async Task Goc055_ilk_acilista_eski_surumun_gectigi_yonlendirme_yeniden_okunur_oksuz_kopya_tasinir()
+    {
+        // Bütün dal düzeltmesi madde 32 (T19W S5): 055'siz sürüm farklı anahtarlı kopyanın yönlendirmesini (T → R) hedef yerelde
+        // yokken kalıcı olarak geçti; R sonra ayrı satır olarak indi, T öksüz kaldı ve imleç ikisinin de ötesinde. 055'li ilk
+        // açılışta akış bir kez baştan okunur: yeniden okunan yönlendirme T'yi R'ye taşır. Gönderim imleci geri sarılmaz: önceden
+        // gönderilmiş yerel satırlar yeniden gönderilmez. İkinci açılışta akış yeniden baştan okunmaz.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var unrelated = Guid.NewGuid();
+        var local = copy.ToString("N");
+        var real = canonical.ToString("N");
+        long pushedBefore = 0;
+        using var fx = Build(after => after switch
+        {
+            0 => Page(9, Alias(copy, "ornekhesap", canonical, 4), Item(canonical, "ornek_hesap", 9)),
+            _ => Page(after),
+        }, before055: db =>
+        {
+            var customers = new CustomerRepository(db);
+            foreach (var (id, username) in new[] { (local, "ornekhesap"), (real, "ornek_hesap"), (unrelated.ToString("N"), "baska_musteri") })
+                customers.Insert(new Customer(id, "tiktok", username, "takma", null, 100, 200, false, null, null, 0, 0m, null, null, null));
+            using var c = db.Open();
+            c.Execute("INSERT INTO StreamSession (Id, StartedAt) VALUES ('s1', 1)");
+            c.Execute(@"INSERT INTO Label (Id, SessionId, CustomerId, Platform, Username, MessageText, Price, AddedAt)
+                        VALUES (@id, 's1', @local, 'tiktok', 'ornekhesap', 'A1', 10, 1)", new { id = Guid.NewGuid().ToString("N"), local });
+            pushedBefore = c.ExecuteScalar<long>("SELECT MAX(SyncSeq) FROM Customer");
+            var cursors = new SyncCursorRepository(db);
+            cursors.Upsert(CustomerChangesPullService.CursorName, Lisans, seq: 9);             // akış ikisinin de ötesinde
+            cursors.Upsert(WpfCustomerProjectionSyncService.CursorName, Lisans, seq: pushedBefore);
+        });
+        Exists(fx, local).Should().BeTrue("ön koşul: önceki sürümün öksüz kopyası");
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, local).Should().BeFalse("yeniden okunan yönlendirme öksüz kopyayı asıl kayda taşır");
+        fx.Customers.GetById(local)!.Id.Should().Be(real);
+        fx.Count("SELECT COUNT(*) FROM Label WHERE CustomerId = @real", new { real }).Should().Be(1, "kopyanın etiketi R'de");
+        fx.FeedCursor.Should().Be(9);
+        fx.Pushed.SelectMany(p => p.Customers).Select(i => i.Id).Should().NotContain(unrelated,
+            "gönderim imleci geri sarılmadı: önceden gönderilmiş yerel satır yeniden gönderilmez");
+        fx.Push.Watermark(Lisans).Should().BeGreaterThanOrEqualTo(pushedBefore);
+
+        new MigrationRunner(fx.Db).Run();                                       // ikinci açılış
+        fx.FeedCursor.Should().Be(9, "akış bir kez baştan okunur, ikinci açılışta değil");
     }
 
     [Fact]

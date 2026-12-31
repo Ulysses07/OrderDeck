@@ -47,6 +47,8 @@ public sealed record Customer(
     /// <summary>Operatöre gösterilecek ad: DisplayName varsa o, yoksa tanıtıcı
     /// (<see cref="CustomerIdentity.NameOf"/>). YouTube'da Username = channelId (kalıcı
     /// kimlik); listede okunabilir ad (DisplayName, ör. @handle) gösterilir, o da boşsa
-    /// Ad Soyad ya da yer tutucu — kanal kimliğinin kendisi hiçbir zaman.</summary>
-    public string Display => CustomerIdentity.NameOf(Platform, Username, DisplayName, FullName);
+    /// Ad Soyad ya da yer tutucu — kanal kimliğinin kendisi hiçbir zaman. Bekleyen yönlendirmeli
+    /// kopyanın emekli yerel adı (göç 055) özgün adıyla basılır
+    /// (<see cref="CustomerIdentity.UnretiredUsernameOf"/>); müşteriye giden ödeme mesajının adı da budur.</summary>
+    public string Display => CustomerIdentity.NameOf(Platform, CustomerIdentity.UnretiredUsernameOf(Username, Id), DisplayName, FullName);
 }
