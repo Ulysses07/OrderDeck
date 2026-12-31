@@ -47,10 +47,10 @@ export const BRAND = 'OrderDeck';
  * gelmez. rsync `downloads/` exclude'lu; Caddy `/downloads/*`'ı serve eder.
  */
 export const LATEST_RELEASE = {
-  version: '0.9.15',
+  version: '0.9.16',
   filename: 'OrderDeck-win-Setup.exe',
-  sizeMB: 106,
-  releasedAt: '2026-12-16',
+  sizeMB: 107,
+  releasedAt: '2026-12-31',
 };
 
 export const downloadUrl = () => `/downloads/velopack/${LATEST_RELEASE.filename}`;
