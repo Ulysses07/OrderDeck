@@ -1275,6 +1275,87 @@ public sealed class BankTransfersDrawerTests
             Assert.Equal(salesNote, shell.SalesPushWarning);
         });
 
+    // ── seçim listesinde hesap (spec 2026-12-21 §9.2) ─────────────────────
+
+    private static ShippingCandidateDto BankCandidate(Guid stream, string customerId, string platform,
+        string? handle, bool shippingFee = false) =>
+        new(Guid.NewGuid(), 1, customerId, platform, null, 50m, stream, shippingFee, false, false, false, false, false,
+            handle);
+
+    [Fact]
+    public void Banka_secim_listesi_olay_fiksturunde_hesap_dokumu_gosterir()
+    {
+        // Olay: A'nın 1, B'nin 3 siparişi tek kişide; sunucu adaylar iki satırdan geldiği için Handle'ı doldurur.
+        var stream = Guid.NewGuid();
+        var a = Guid.NewGuid().ToString("N");
+        var b = Guid.NewGuid().ToString("N");
+        var candidates = new[]
+        {
+            BankCandidate(stream, a, "instagram", "a_hesap"),
+            BankCandidate(stream, b, "instagram", "b_hesap"),
+            BankCandidate(stream, b, "instagram", "b_hesap"),
+            BankCandidate(stream, b, "instagram", "b_hesap"),
+        };
+
+        var orders = MainShellViewModel.BankSelectionOrders(candidates,
+            _ => throw new InvalidOperationException("Handle doluyken yerel müşteri okunmaz."));
+        var vm = new ShipmentOrderSelectionViewModel(new ShipmentSelectionInput(1, 200m, new(null, null, false),
+            [new ShipmentSelectionStream(stream, At, false)], orders), [new("normal", "Normal")]);
+
+        Assert.Equal(["Instagram @a_hesap", "Instagram @b_hesap", "Instagram @b_hesap", "Instagram @b_hesap"],
+            orders.Select(o => o.Account));
+        Assert.Equal([a, b, b, b], orders.Select(o => o.CustomerId));
+        Assert.Equal("Bu kolide 2 hesabın etiketi var: Instagram @b_hesap 3 · Instagram @a_hesap 1.", vm.AccountBreakdown);
+        Assert.All(vm.Groups.Single().Products, row => Assert.NotNull(row.AccountText));
+    }
+
+    [Fact]
+    public void Banka_adayinda_Handle_yoksa_yerel_musteriden_kurulur()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var customers = new CustomerRepository(db);
+        var known = Guid.NewGuid().ToString("N");
+        var username = $"yerel_{Guid.NewGuid():N}"[..16];
+        customers.Insert(new Customer(known, "tiktok", username, null, null, 100, 100, false, null, null, 0, 0m,
+            BlacklistedAt: null, Address: null, Phone: null));
+        var unknown = Guid.NewGuid().ToString("N");
+        var stream = Guid.NewGuid();
+        var reads = new List<string>();
+
+        var orders = MainShellViewModel.BankSelectionOrders(
+            [BankCandidate(stream, known, "tiktok", null), BankCandidate(stream, known, "tiktok", null),
+             BankCandidate(stream, unknown, "tiktok", null), BankCandidate(stream, known, "tiktok", "(silinmiş hesap)")],
+            id =>
+            {
+                reads.Add(id);
+                return OrderDeck.App.Formatting.CustomerIdentityText.AccountText(customers, id);
+            });
+
+        Assert.Equal([$"TikTok @{username}", $"TikTok @{username}", "(bilinmeyen hesap)", "(silinmiş hesap)"],
+            orders.Select(o => o.Account));
+        Assert.Equal([known, unknown], reads);
+    }
+
+    [Theory]
+    // YouTube'da sunucunun Handle'ı handle, Ad Soyad ya da yer tutucu olabilir (CustomerIdentity.HandleOf): "@" eklenmez,
+    // yerel AccountText kuralı da Ad Soyad ve yer tutucunun başına "@" koymaz.
+    [InlineData("youtube", "@kanal_adi", "YouTube @kanal_adi")]
+    [InlineData("youtube", "Örnek Kişi", "YouTube Örnek Kişi")]
+    [InlineData("youtube", "YouTube …a1B2", "YouTube YouTube …a1B2")]
+    [InlineData("youtube", "UCabcdefghijklmnopqrstuv", "YouTube YouTube …stuv")]
+    [InlineData("instagram", "kullanici", "Instagram @kullanici")]
+    [InlineData("instagram", "@kullanici", "Instagram @kullanici")]
+    public void Banka_adayinda_Handle_yalniz_gercek_taniticiya_at_ekler(string platform, string handle, string expected)
+    {
+        var stream = Guid.NewGuid();
+        var orders = MainShellViewModel.BankSelectionOrders(
+            [BankCandidate(stream, Guid.NewGuid().ToString("N"), platform, handle)],
+            _ => throw new InvalidOperationException("Handle doluyken yerel müşteri okunmaz."));
+
+        Assert.Equal(expected, orders.Single().Account);
+    }
+
     private static void CheckShippingDecision(string stage, bool page, bool forceClose = false,
         int status = 409, bool accountChanged = false, bool countCleared = false,
         Action<MainShellViewModel, BankStateObservation, Action<BankStateObservation>>? afterDelivery = null)

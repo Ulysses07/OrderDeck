@@ -206,7 +206,7 @@ internal static class MainShellTestHarness
             var shipping = new ShippingSettingsProvider(new SalesSyncStateRepository(db), new AppSettings());
             var manual = new DekontEkleViewModel(
                 customerRepo, sessionRepo, new PaymentMatcherService(labelRepo, shipping),
-                new ShipmentService(new ShipmentRepository(db), labelRepo, shipping, clock.Object.UnixNow),
+                new ShipmentService(new ShipmentRepository(db), labelRepo, new CustomerRepository(db), shipping, clock.Object.UnixNow),
                 shipping, NullLogger<DekontEkleViewModel>.Instance, drawers: drawers);
             return gelenOdemelerFactory?.Invoke(manual) ?? new GelenOdemelerViewModel(manual);
         }

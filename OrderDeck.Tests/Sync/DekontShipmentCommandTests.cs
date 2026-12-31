@@ -700,15 +700,17 @@ public sealed class DekontShipmentCommandTests : IDisposable
         var connection = new Mock<IDbConnection>();
         connection.Setup(c => c.BeginTransaction()).Throws(new Microsoft.Data.Sqlite.SqliteException("Yazma kilidi alınamadı.", 5));
         var db = new Mock<IDbConnectionFactory>();
-        db.Setup(d => d.Open()).Returns(connection.Object);
-        var shipments = new ShipmentService(new ShipmentRepository(db.Object), _bed.LabelRepo, _bed.Shipping);
+        // Formun hesap dökümü önizlemesi (Görev 14) de bu depodan okur: her açılan bağlantı kapanmalı.
+        var opened = 0;
+        db.Setup(d => d.Open()).Returns(connection.Object).Callback(() => opened++);
+        var shipments = new ShipmentService(new ShipmentRepository(db.Object), _bed.LabelRepo, _bed.Customers, _bed.Shipping);
         var drawers = new Drawers { Directive = ShipmentDirective.RecipientPays };
         var vm = OffForm(customer, shipments, drawers);
         var before = _bed.Snapshot();
 
         Assert.False(await vm.SaveAsync());
         connection.Verify(c => c.BeginTransaction(), Times.Once());
-        connection.Verify(c => c.Dispose(), Times.Once());
+        connection.Verify(c => c.Dispose(), Times.Exactly(opened));
         if (recipientPays) Assert.Equal("Kargo Ücreti Eksik", Assert.Single(drawers.Titles));
         else Assert.Empty(drawers.Titles);
         Assert.StartsWith("Kaydetme başarısız", vm.ErrorMessage);
@@ -920,7 +922,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         // Eşleştirme ve form sağlıklı. Bağlama kalıcı olduktan sonra havuzun eşik hesabı kesilir.
         var reads = new ModeReads(_bed.Db) { FailNext = true };
         var shipping = new ShippingSettingsProvider(new SalesSyncStateRepository(reads), _bed.Settings);
-        var shipments = new ShipmentService(_bed.ShipmentRepo, _bed.LabelRepo, shipping);
+        var shipments = new ShipmentService(_bed.ShipmentRepo, _bed.LabelRepo, _bed.Customers, shipping);
         var drawers = new Drawers();
         var vm = OffForm(customer, shipments, drawers);
 
@@ -947,7 +949,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         _bed.LabelRepo.MarkCancelled([label], 800, "İptal");
         var reads = new ModeReads(_bed.Db) { FailNext = true };
         var shipping = new ShippingSettingsProvider(new SalesSyncStateRepository(reads), _bed.Settings);
-        var shipments = new ShipmentService(_bed.ShipmentRepo, _bed.LabelRepo, shipping);
+        var shipments = new ShipmentService(_bed.ShipmentRepo, _bed.LabelRepo, _bed.Customers, shipping);
         var drawers = new Drawers();
         var vm = OffForm(customer, shipments, drawers);
 
@@ -958,7 +960,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         Assert.Empty(drawers.Titles);
         Assert.Null(_bed.LabelRepo.GetById(label)!.ShipmentId);
         Assert.Equal(1, ShipmentRows());
-        var shipment = _bed.ShipmentRepo.GetOpenByCustomer(customer)!;
+        var shipment = _bed.ShipmentRepo.GetOpenByCustomerForRow(customer)!;
         Assert.Equal(ShipmentStatus.Pending, shipment.Status);
         Assert.Equal(0m, shipment.CumulativeAmount);
         Assert.Empty(Server.CommandCalls);

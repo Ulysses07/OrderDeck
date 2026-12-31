@@ -1,5 +1,6 @@
 using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
+using OrderDeck.App.Formatting;
 using OrderDeck.Shared.Sales;
 
 namespace OrderDeck.App.ViewModels;
@@ -14,11 +15,15 @@ public sealed record ShipmentSelectionShipping(decimal? Threshold, decimal? Fee,
 public sealed record ShipmentSelectionStream(Guid Id, DateTimeOffset StartedAt, bool Live);
 
 /// <param name="WaitsForRelease">Kendi canlı yayınını hemen bağlayabilen çağıran false verir. Boşsa canlılık işareti kullanılır.</param>
+/// <param name="Account">Siparişin hesabının metni (spec 2026-12-21 §9.2, "Platform @hesap"; silinmişte "(silinmiş hesap)").
+/// Elle gir'de yerel müşteriden, banka adımında sunucunun tanıtıcısından (yoksa yerel müşteriden); boşsa gösterilmez.</param>
+/// <param name="CustomerId">Satırın müşteri anahtarı (Elle gir'de etiketin, banka adımında adayın).</param>
 public sealed record ShipmentSelectionOrder(
     Guid Id, int Version, Guid StreamId, string Platform, string? Code, decimal Price,
     bool IsShippingFee = false, bool InRequest = false, bool UnallocatedRequest = false,
     bool PaidRequest = false, bool Blocked = false, bool Live = false,
-    bool? WaitsForRelease = null, string? BlockedReason = null) : IShippingPreMarkOrder;
+    bool? WaitsForRelease = null, string? BlockedReason = null,
+    string? Account = null, string? CustomerId = null) : IShippingPreMarkOrder;
 
 public sealed record ShipmentSelectionPreMark(string Kind, IReadOnlyList<Guid> OrderIds);
 public sealed record ShipmentSelectionPrefix(int OrderCount, decimal ProductTotal, decimal Fee);
@@ -48,6 +53,8 @@ public sealed class ShipmentOrderSelectionRow : ObservableObject
     internal bool WaitsForRelease => Order.WaitsForRelease ?? IsLive;
     internal bool CountsAsProduct => ShippingRules.CountsAsProduct(Order);
     public string? BlockedNotice { get; }
+    /// <summary>Satırın hesabı (<see cref="ShipmentSelectionOrder.Account"/>).</summary>
+    public string? AccountText => Order.Account;
     public string? RequestLabel => Order.InRequest ? "İstekte" : null;
     public string? PaidLabel => !CanSelect && Order.PaidRequest ? "Ödenmiş" : null;
 
@@ -130,9 +137,12 @@ public sealed class ShipmentOrderSelectionViewModel : ObservableObject
     private bool _hasUnallocatedRequest;
     private ShipmentSelectionResult? _result;
 
+    /// <param name="localAddressKey">Satırın müşteri anahtarından yerel adres anahtarı
+    /// (<see cref="AddressWarningText.LocalAddressKey"/>); verilmezse kırmızı adres satırı yok.</param>
     public ShipmentOrderSelectionViewModel(ShipmentSelectionInput input,
         IReadOnlyList<ShipmentSelectionDecision> allowedDecisions,
-        ShipmentSelectionDecision? closeWithoutAttach = null, bool stale = false)
+        ShipmentSelectionDecision? closeWithoutAttach = null, bool stale = false,
+        Func<string, string?>? localAddressKey = null)
     {
         _stepVersion = input.StepVersion;
         _shipping = input.Shipping;
@@ -161,6 +171,10 @@ public sealed class ShipmentOrderSelectionViewModel : ObservableObject
         }
 
         Groups = groups.AsReadOnly();
+        AccountBreakdown = BreakdownOf(input.Orders.DistinctBy(order => order.Id));
+        AddressWarning = AccountBreakdown is null || localAddressKey is null
+            ? null
+            : AddressWarningOf(input.Orders.DistinctBy(order => order.Id), localAddressKey);
         _selectableRows = Groups.SelectMany(group => group.SelectableRows).ToArray();
         foreach (var row in _selectableRows)
         {
@@ -184,6 +198,15 @@ public sealed class ShipmentOrderSelectionViewModel : ObservableObject
     }
 
     public IReadOnlyList<ShipmentOrderSelectionGroup> Groups { get; }
+
+    /// <summary>Listedeki siparişler (kargo ücreti hariç) birden çok hesaptan geliyorsa döküm (spec 2026-12-21 §9.2):
+    /// "Bu kolide {n} hesabın etiketi var: {hesap} {adet} · …." — tek hesapta ya da hesap bilinmiyorsa null.</summary>
+    public string? AccountBreakdown { get; }
+
+    /// <summary>Kırmızı adres satırı (spec 2026-12-21 §9.2, A5; <see cref="AddressWarningText"/>): dökümün hemen altında,
+    /// yalnız döküm görünürken ve listedeki siparişlerin (kargo ücreti hariç) hesaplarının yerel adresleri farklıyken.
+    /// Yerelde silinmiş, yerelde olmayan ya da anahtarı boş müşteri karşılaştırmaya girmez.</summary>
+    public string? AddressWarning { get; }
     public IReadOnlyList<ShipmentSelectionDecision> AllowedDecisions { get; }
     public ShipmentSelectionDecision? CloseWithoutAttach { get; }
     public bool IsStale { get; }
@@ -218,6 +241,21 @@ public sealed class ShipmentOrderSelectionViewModel : ObservableObject
     }
     public bool CanSubmit => !ObservationStale && HasSelection && AllowedDecisions.Count > 0 && Result is null;
     public ShipmentSelectionResult? Result => _result;
+
+    private static string? BreakdownOf(IEnumerable<ShipmentSelectionOrder> orders)
+        => AccountBreakdownText.Of(orders
+            .Where(order => !order.IsShippingFee && order.Account is not null)
+            .GroupBy(order => order.CustomerId ?? order.Account, StringComparer.Ordinal)
+            .Select(group => (group.First().Account!, group.Count()))
+            .ToList());
+
+    private static string? AddressWarningOf(IEnumerable<ShipmentSelectionOrder> orders,
+        Func<string, string?> localAddressKey)
+        => AddressWarningText.Of(orders
+            .Where(order => !order.IsShippingFee && !string.IsNullOrEmpty(order.CustomerId))
+            .GroupBy(order => order.CustomerId!, StringComparer.Ordinal)
+            .Select(group => ((string?)group.Key, group.Count()))
+            .ToList(), localAddressKey);
 
     private static string Lira(decimal amount) => amount.ToString("#,0.##", CultureInfo.GetCultureInfo("tr-TR")) + " ₺";
 

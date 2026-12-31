@@ -370,7 +370,75 @@ public sealed class CancelUnshippedRelationalTests : IAsyncLifetime
         (await SnapshotAsync()).Should().BeEquivalentTo(before, "kişiye ait olmayan satır seçimi sıfır yazımla reddeder");
     }
 
+    /// <summary>
+    /// Birleşik müşteri (spec 2026-12-21 §7.3, plan Görev 6): A ve B aynı <c>GroupId</c>'de. A'nın kartından gelen toplu
+    /// iptal B'nin satırını iptal eder (kişinin eylem sipariş anahtarları; bugün 409 <c>selection-changed</c> alırdı).
+    /// İptal siparişin kendi satırında kalır: müşterisi B, kargo bağı yerinde, stoka +1.
+    /// </summary>
+    [Fact]
+    public async Task Toplu_iptal_A_dan_B_nin_satirini_iptal_eder()
+    {
+        await AssertSqlServerAsync();
+        var g = $"g-{Guid.NewGuid():N}";
+        var a = await SeedMemberAsync(g);
+        var b = await SeedMemberAsync(g);
+        var session = await _kit.SeedSessionAsync(Kit.Phase.Released);
+        var bFile = await _kit.SeedShipmentAsync(b.ToString("N"), ShipmentStatus.Pending, 300m, derived: true);
+        var bOrder = await SeedSoldAsync(session, b.ToString("N"), 300m, bFile.Id);
+        var aOrder = await SeedSoldAsync(session, a.ToString("N"), 200m);
+
+        var response = Succeeded(await CancelAsync(Guid.NewGuid(), a.ToString("N"), [bOrder, aOrder]));
+
+        response.Result.GetProperty("changed").EnumerateArray().Select(e => e.GetGuid()).Should()
+            .BeEquivalentTo([bOrder.Id, aOrder.Id]);
+        var saved = await _kit.OrderAsync(bOrder.Id);
+        saved.CancelledAt.Should().NotBeNull();
+        saved.CustomerId.Should().Be(b.ToString("N"), "iptal siparişin kendi satırında kalır");
+        saved.ShipmentId.Should().Be(bFile.Id);
+        (await _kit.MovementsAsync(bOrder.Id)).Select(m => m.Quantity).Should().Equal(-1, 1);
+        (await _kit.ShipmentAsync(bFile.Id)).CumulativeAmount.Should().Be(0m, "B'nin dosyası iptal kadar düşer");
+    }
+
+    /// <summary>
+    /// A3 (spec 2026-12-21 §5): gruplu kişide silinmiş üye eylemlere katılır. B silinmiş; A'nın kartından gelen toplu
+    /// iptal B'nin satırını da iptal eder.
+    /// </summary>
+    [Fact]
+    public async Task Toplu_iptal_gruplu_kiside_silinmis_uyenin_satirini_da_iptal_eder()
+    {
+        await AssertSqlServerAsync();
+        var g = $"g-{Guid.NewGuid():N}";
+        var a = await SeedMemberAsync(g);
+        var b = await SeedMemberAsync(g, purged: true);
+        var session = await _kit.SeedSessionAsync(Kit.Phase.Released);
+        var bOrder = await SeedSoldAsync(session, b.ToString("N"), 150m);
+
+        var response = Succeeded(await CancelAsync(Guid.NewGuid(), a.ToString("N"), [bOrder]));
+
+        response.Result.GetProperty("changed").EnumerateArray().Select(e => e.GetGuid()).Should().Equal(bOrder.Id);
+        var saved = await _kit.OrderAsync(bOrder.Id);
+        saved.CancelledAt.Should().NotBeNull();
+        saved.CustomerId.Should().Be(b.ToString("N"));
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
+
+    /// <summary>Gruplu bir üye (asıl kayıt); kişisel alanlar üretilir.</summary>
+    private async Task<Guid> SeedMemberAsync(string groupId, bool purged = false)
+    {
+        var id = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        await _kit.WithDbAsync(db =>
+        {
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = id, LicenseId = _kit.LicenseId, Platform = "instagram", Username = $"p{Guid.NewGuid():N}",
+                GroupId = groupId, UpdatedAt = now, PurgedAt = purged ? now.AddMinutes(-30) : null,
+            });
+            return Task.CompletedTask;
+        });
+        return id;
+    }
 
     private async Task AssertSqlServerAsync() =>
         (await _kit.ReadDbAsync(db => Task.FromResult(db.Database.IsSqlServer()))).Should().BeTrue();

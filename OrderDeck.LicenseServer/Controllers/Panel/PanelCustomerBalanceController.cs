@@ -67,10 +67,14 @@ public sealed class PanelCustomerBalanceController : ControllerBase
     /// <summary>Ortak bakiye (spec 2026-10-11 §4.6): kişinin bir üyesi — WPF'in Ayır onayı kullanır; panel yok sayar.</summary>
     public sealed record MemberDto(Guid WpfCustomerId, decimal Balance, bool Purged);
 
+    /// <param name="PoolMode">Ortak bakiye kipi (<c>true</c> havuz, <c>false</c> satır; spec 2026-12-21 §6): panel satır
+    /// kipinde bakiyesi gösterilen satır dışındaki üyelerin sıfır olmayan bakiyelerini "Diğer hesaplardaki bakiye" diye
+    /// <c>Members</c>'tan süzer. Sona eklendi, isteğe bağlı: eski panel görmezden gelir.</param>
     public sealed record BalanceDetailsResponse(
         BalanceDto Balance,
         TransactionDto[] Transactions,
-        MemberDto[] Members);
+        MemberDto[] Members,
+        bool? PoolMode = null);
 
     // ── GET — mevcut bakiye + son N transaction ─────────────────────────────
 
@@ -114,7 +118,7 @@ public sealed class PanelCustomerBalanceController : ControllerBase
         var person = await _person.MembersAsync(licenseId, canonicalId, ct);
         var members = person.Members.Select(m => new MemberDto(m.WpfCustomerId, m.Balance, m.Purged)).ToArray();
 
-        return Ok(new BalanceDetailsResponse(balance, transactions, members));
+        return Ok(new BalanceDetailsResponse(balance, transactions, members, PoolMode: false));
     }
 
     // ── POST refund-full ────────────────────────────────────────────────────
@@ -637,7 +641,7 @@ public sealed class PanelCustomerBalanceController : ControllerBase
             .ToArray();
 
         var members = person.Members.Select(m => new MemberDto(m.WpfCustomerId, m.Balance, m.Purged)).ToArray();
-        return new BalanceDetailsResponse(balance, transactions, members);
+        return new BalanceDetailsResponse(balance, transactions, members, PoolMode: true);
     }
 
     /// <summary>

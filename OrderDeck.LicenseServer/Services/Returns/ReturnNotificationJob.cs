@@ -25,8 +25,8 @@ namespace OrderDeck.LicenseServer.Services.Returns;
 /// düşerse kayıt <see cref="SendTimeout"/> sonra <c>Unknown</c> olur, sahip metni kopyalar.</para>
 ///
 /// <para><b>Ne zaman gönderir:</b> gönderen gerçek sağlayıcıdır (günlük göndericisi değil), lisansın etkin hesabı
-/// kayıttaki <see cref="ReturnSender"/> üçlüsünün aynısıdır, asıl müşteri silinmemiş, WhatsApp izni açık ve telefonu
-/// geçerli bir TR cep numarasıdır, şablon Meta'da sahip onaylı gövdeyle (ad, dil, gövde, parametre sayısı) onaylıdır.
+/// kayıttaki <see cref="ReturnSender"/> üçlüsünün aynısıdır, alıcı (paketin çapası, telefonu yoksa kişinin canlı bir
+/// üyesi) silinmemiş, WhatsApp izni açık ve telefonu geçerli bir TR cep numarasıdır, şablon Meta'da sahip onaylı gövdeyle (ad, dil, gövde, parametre sayısı) onaylıdır.
 /// Biri eksikse HTTP çağrısı yapılmadan <c>CopyOnly</c>. Meta'nın şablon listesi alınamazsa (geçici Graph hatası dahil)
 /// onay eksik sayılır: kayıt <c>CopyOnly</c> olur ve kendiliğinden yeniden denenmez; sahip metni kopyalar, iş ikinci
 /// kez göndermez. Saklı parametre dizisi yoksa (<c>null</c>) içerik eksiktir; parametresiz şablon boş dizi saklar.
@@ -76,6 +76,7 @@ public sealed class ReturnNotificationJob
     private readonly IWhatsAppTemplateCatalog _catalog;
     private readonly WhatsAppMessagingService _messaging;
     private readonly CustomerIdResolver _customers;
+    private readonly PersonScopeReader _people;
     private readonly ILogger<ReturnNotificationJob> _log;
     private readonly TimeProvider _clock;
 
@@ -87,6 +88,7 @@ public sealed class ReturnNotificationJob
         IWhatsAppTemplateCatalog catalog,
         WhatsAppMessagingService messaging,
         CustomerIdResolver customers,
+        PersonScopeReader people,
         ILogger<ReturnNotificationJob> log,
         TimeProvider? clock = null)
     {
@@ -95,6 +97,7 @@ public sealed class ReturnNotificationJob
         _catalog = catalog;
         _messaging = messaging;
         _customers = customers;
+        _people = people;
         _log = log;
         _clock = clock ?? TimeProvider.System;
     }
@@ -303,20 +306,39 @@ public sealed class ReturnNotificationJob
     }
 
     /// <summary>
-    /// Paketin müşterisi asıl kayda çözülür (sonradan birleşmiş olabilir). Silinmiş (KVKK) ya da WhatsApp izni kapalı
-    /// müşteriye ve geçerli TR cep numarası olmayan telefona gönderilmez. Dönen telefon wa_id biçimindedir.
+    /// Paketin çapası (temsil satırı) asıl kayda çözülür (sonradan birleşmiş olabilir); önce onun telefonu. Çapada geçerli
+    /// ve izinli telefon yoksa kişinin canlı üyelerinden temsil sırasıyla (<see cref="PersonRepresentativeRule.Order"/>)
+    /// ilk geçerli ve izinli telefon (birleşik müşteri spec'i 2026-12-21 §7.3; masaüstü <c>PaymentPerson.ContactPhone</c>
+    /// ilkesi). Silinmiş (KVKK) ya da WhatsApp izni kapalı üyeye ve geçerli TR cep numarası olmayan telefona gönderilmez.
+    /// Alıcının müşterisi telefonun alındığı üyedir; dönen telefon wa_id biçimindedir.
     /// </summary>
     private async Task<Recipient?> RecipientAsync(ReturnBatch batch, CancellationToken ct)
     {
         var canonical = await _customers.CanonicalOfAsync(batch.LicenseId, batch.WpfCustomerId, ct);
-        var customer = await _db.WpfCustomerProjections.AsNoTracking()
-            .Where(p => p.LicenseId == batch.LicenseId && p.Id == canonical && p.MergedIntoId == null)
-            .Select(p => new { p.Phone, p.WhatsAppConsent, p.PurgedAt })
-            .SingleOrDefaultAsync(ct);
-        return customer is { PurgedAt: null, WhatsAppConsent: true }
-               && LabelRuleApplier.ToConversationPhone(customer.Phone) is { Length: > 0 } phone
-            ? new Recipient(canonical, phone)
-            : null;
+        if (await ContactAsync(batch.LicenseId, [canonical], ct) is { } own)
+            return own;
+
+        var person = await _people.ReadAsync(batch.LicenseId, canonical.ToString("N"), ct);
+        var others = person.Members.Where(m => !m.Purged && m.Id != canonical).Select(m => m.Id).ToList();
+        return others.Count == 0 ? null : await ContactAsync(batch.LicenseId, others, ct);
+    }
+
+    /// <summary>Verilen asıl kayıtlardan, verilen sırayla, silinmemiş, WhatsApp izinli ve geçerli telefonlu ilki.</summary>
+    private async Task<Recipient?> ContactAsync(Guid licenseId, IReadOnlyList<Guid> ordered, CancellationToken ct)
+    {
+        var rows = new Dictionary<Guid, (string? Phone, bool Consent, bool Purged)>();
+        foreach (var chunk in ordered.Chunk(1000).Select(c => c.ToList()))
+            foreach (var p in await _db.WpfCustomerProjections.AsNoTracking()
+                         .Where(p => p.LicenseId == licenseId && chunk.Contains(p.Id) && p.MergedIntoId == null)
+                         .Select(p => new { p.Id, p.Phone, p.WhatsAppConsent, p.PurgedAt })
+                         .ToListAsync(ct))
+                rows[p.Id] = (p.Phone, p.WhatsAppConsent, p.PurgedAt is not null);
+
+        foreach (var id in ordered)
+            if (rows.TryGetValue(id, out var row) && row is { Purged: false, Consent: true }
+                && LabelRuleApplier.ToConversationPhone(row.Phone) is { Length: > 0 } phone)
+                return new Recipient(id, phone);
+        return null;
     }
 
     /// <summary>Dış çağrının sonucunu yazar; yalnız aynı sahip ve hâlâ <c>Sending</c> ise (geç kalan sonuç ezmez).</summary>

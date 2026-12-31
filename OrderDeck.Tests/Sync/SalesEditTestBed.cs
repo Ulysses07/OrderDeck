@@ -124,7 +124,7 @@ internal sealed class SalesEditTestBed : IDisposable
         Sender.Settled += (_, e) => { lock (Settled) Settled.Add(e); };
         ShipmentRepo = new ShipmentRepository(Db);
         Shipping = new ShippingSettingsProvider(stateRepo, Settings);
-        Shipments = new ShipmentService(ShipmentRepo, LabelRepo, Shipping, () => new Clock(this).UnixNow());
+        Shipments = new ShipmentService(ShipmentRepo, LabelRepo, Customers, Shipping, () => new Clock(this).UnixNow());
         Router = new SalesEditRouter(Labels, LabelRepo, Sessions, stateRepo, Gate, Commands, Sender, Connectivity,
             Shipments, ShipmentRepo, Customers, () => LastFeedSyncAt, NullLogger<SalesEditRouter>.Instance,
             offBroadcastReady: () => Server.OffBroadcastReady);

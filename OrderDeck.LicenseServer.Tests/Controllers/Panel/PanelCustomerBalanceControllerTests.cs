@@ -63,6 +63,37 @@ public class PanelCustomerBalanceControllerTests : IClassFixture<ApiFactory>
         resp.Transactions.Should().BeEmpty();
     }
 
+    /// <summary>Plan Görev 5: yanıt kipi söyler (<c>poolMode</c>, sona eklenen isteğe bağlı alan); panel satır kipinde
+    /// "Diğer hesaplardaki bakiye"yi <c>members[]</c>'ten süzer.</summary>
+    [Fact]
+    public async Task Satir_kipinde_PoolMode_false_doner()
+    {
+        var (client, _, _, wpfCustomerId) = await SetupAsync();
+
+        using var doc = System.Text.Json.JsonDocument.Parse(
+            await client.GetStringAsync($"/api/panel/customers/{wpfCustomerId}/balance"));
+
+        doc.RootElement.GetProperty("poolMode").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Havuz_kipinde_PoolMode_true_doner()
+    {
+        var (client, _, licenseId, wpfCustomerId) = await SetupAsync();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var license = await db.Licenses.SingleAsync(l => l.Id == licenseId);
+            license.PersonBalancePoolSince = DateTimeOffset.UtcNow.AddDays(-1);
+            await db.SaveChangesAsync();
+        }
+
+        using var doc = System.Text.Json.JsonDocument.Parse(
+            await client.GetStringAsync($"/api/panel/customers/{wpfCustomerId}/balance"));
+
+        doc.RootElement.GetProperty("poolMode").GetBoolean().Should().BeTrue();
+    }
+
     [Fact]
     public async Task RefundFull_adds_full_amount_and_logs_transaction()
     {

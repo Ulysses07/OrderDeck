@@ -213,7 +213,7 @@ public sealed class DisableRoundFeedApplyTests : IDisposable
             ServerShipment(newForeign, customer, foreign, version: 2, status: ShipmentStatus.Held))).Status
             .Should().Be(SalesFeedApplyStatus.Ignored, "Off'ta başka kopyanın olacak açık dosyası");
         new ShipmentRepository(_db).GetById(newForeign).Should().BeNull("dekont onu bu arada seçemez");
-        new ShipmentRepository(_db).GetOpenByCustomer(customer).Should().BeNull();
+        new ShipmentRepository(_db).GetOpenByCustomerForRow(customer).Should().BeNull();
 
         // Yerelde duran dosya (bu kopyanın açtığı) disable'da başka kopyaya geçti (§4.10): hemen kalkar.
         var (moved, owner) = OwnSyncedShipment();

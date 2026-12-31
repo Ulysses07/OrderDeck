@@ -10,7 +10,7 @@ using Xunit;
 
 namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 
-public class PanelCustomersControllerTests : IClassFixture<ApiFactory>
+public partial class PanelCustomersControllerTests : IClassFixture<ApiFactory>
 {
     private readonly ApiFactory _factory;
 

@@ -86,6 +86,9 @@ public sealed class LocalLabelEditor(LabelService labels, ShipmentService? shipm
     /// <summary>Yayın dışı satışın yazıcısı sunucudur (plan 2026-12-18 W05): yerel düzenleyicide hiç yapılmaz.</summary>
     public string? OffBroadcastSaleBlockedReason => SalesCommandMessages.OffBroadcastSaleModeOff;
 
+    /// <summary>Yerel düzenleyici satış göndermez: bekleyen satış yoktur.</summary>
+    public string? UnresolvedSaleCustomerOf(OrderDeck.Core.Customers.PaymentPerson person) => null;
+
     public Task<SalesOffBroadcastSaleResult> AddOffBroadcastSaleAsync(
         SalesOffBroadcastSaleRequest request, SalesCommandIntent? resend = null, CancellationToken ct = default) =>
         Task.FromResult(SalesOffBroadcastSaleResult.Failed(SalesCommandMessages.OffBroadcastSaleModeOff));

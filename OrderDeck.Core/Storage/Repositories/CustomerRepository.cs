@@ -25,6 +25,11 @@ public enum IntakeApplyMode
 /// <param name="Ambiguous">Yazılan ad birden çok müşteriyle eşleşti: hiçbiri seçilmedi, işlem yapılmamalı.</param>
 public readonly record struct TypedHandleMatch(Customer? Customer, bool Ambiguous);
 
+/// <summary>Bir kişinin "Basılanlar" arama terimleri (<see cref="CustomerRepository.GetPersonSearchTerms"/>).</summary>
+/// <param name="Texts">Canlı üyelerin kullanıcı adı, ad soyadı ve görünen adı (boşlar hariç).</param>
+/// <param name="Phones">Canlı üyelerin <see cref="PhoneNormalizer.NormalizeTr"/> telefonları (geçersizler hariç).</param>
+public sealed record PersonSearchTerms(IReadOnlyList<string> Texts, IReadOnlyList<string> Phones);
+
 public sealed class CustomerRepository
 {
     private readonly IDbConnectionFactory _factory;
@@ -747,6 +752,15 @@ public sealed class CustomerRepository
         return ReadPaymentPerson(conn, null, customerId);
     }
 
+    /// <summary>
+    /// Kişinin tek girişi (spec 2026-12-21 §8): <paramref name="id"/>'nin (güncel Id'ye çözülür) kişisi —
+    /// <see cref="GetPaymentPerson(string, DbWrite?)"/> ile aynı okuma (<see cref="PaymentPersonSql"/>), ödeme ve ekranlar
+    /// aynı kişiyi görür. Depoların kişi metotları ham Id listesi değil bunun döndürdüğü <see cref="PaymentPerson"/> ile
+    /// küme seçimini (<see cref="PersonSet"/>) alır. <c>new PaymentPerson(</c> üretimde yalnız bu dosyada kurulur (kural
+    /// testi tarar). Yazma yolunda <paramref name="write"/> verilir: üyelik okuması ve sonraki etiket okuması aynı işlemde.
+    /// </summary>
+    public PaymentPerson GetPerson(string id, DbWrite? write = null) => GetPaymentPerson(id, write);
+
     /// <summary>Kartın gösterdiği hesaplar ve kaldırma onayının üyeleri aynı okuma işleminden gelir.
     /// Araya giren senkron, kartta görünmeyen bir üyeyi onaya ekleyemez.</summary>
     public (PaymentPerson Person, IReadOnlyList<Customer> Members) GetPaymentPersonForCard(string customerId)
@@ -759,6 +773,92 @@ public sealed class CustomerRepository
             new { ids = person.MemberIds }, tx).Select(Map).ToList();
         tx.Commit();
         return (person, members);
+    }
+
+    /// <summary>
+    /// "Basılanlar" araması kişi kapsamında (spec 2026-12-21 §6, plan Görev 16): her müşteri Id'sinin (güncel Id'ye
+    /// çözülür) kişisindeki CANLI üyelerin kullanıcı adı, ad soyadı, görünen adı ve normalize telefonu. Kişi eşitliği
+    /// <see cref="CustomerGroup"/> kuralıyla (ham <c>GroupId</c>, ordinal). Silinmiş üyenin adı ve telefonu terim
+    /// değildir. Bilinmeyen Id sözlükte yer almaz.
+    ///
+    /// <para>Toplu: <see cref="ResolveChunkSize"/>'lık parça başına sabit sayıda sorgu, kişi başına sorgu yok. Etiket
+    /// okumaz (yalnız <c>Customer</c>); depoların kişi metodu kuralı etiket, kargo ve çekiliş depolarını kapsar.</para>
+    /// </summary>
+    /// <returns>Girdi Id'si (çözülmeden önceki hâliyle) → kişinin terimleri.</returns>
+    public IReadOnlyDictionary<string, PersonSearchTerms> GetPersonSearchTerms(IReadOnlyCollection<string> customerIds)
+    {
+        var result = new Dictionary<string, PersonSearchTerms>(StringComparer.Ordinal);
+        var inputs = customerIds.Distinct(StringComparer.Ordinal).ToList();
+        if (inputs.Count == 0) return result;
+
+        using var conn = _factory.Open();
+        var resolved = inputs.ToDictionary(id => id, id => id, StringComparer.Ordinal);
+        foreach (var chunk in inputs.Chunk(ResolveChunkSize))
+            foreach (var (from, to) in conn.Query<(string From, string To)>(
+                         CustomerIdSql.ResolveMany("@ids"), new { ids = chunk }))
+                resolved[from] = to;
+
+        var rows = new Dictionary<string, SearchTermRow>(StringComparer.Ordinal);
+        foreach (var chunk in resolved.Values.Distinct(StringComparer.Ordinal).ToList().Chunk(ResolveChunkSize))
+            foreach (var r in conn.Query<SearchTermRow>(SearchTermColumns + " WHERE Id IN @ids", new { ids = chunk }))
+                rows[r.Id] = r;
+
+        // Grup üyeleri: SQL daraltır, kesin eşitlik bellekte (ordinal anahtar).
+        var groups = rows.Values
+            .Where(r => CustomerGroup.IsGrouped(r.GroupId))
+            .Select(r => r.GroupId!)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        var byGroup = new Dictionary<string, List<SearchTermRow>>(StringComparer.Ordinal);
+        foreach (var chunk in groups.Chunk(ResolveChunkSize))
+            foreach (var r in conn.Query<SearchTermRow>(SearchTermColumns + " WHERE GroupId IN @groups",
+                         new { groups = chunk }))
+            {
+                if (!byGroup.TryGetValue(r.GroupId!, out var list)) byGroup[r.GroupId!] = list = new();
+                list.Add(r);
+            }
+
+        var byPerson = new Dictionary<string, PersonSearchTerms>(StringComparer.Ordinal);
+        foreach (var (input, id) in resolved)
+        {
+            if (!rows.TryGetValue(id, out var row)) continue;
+            var key = CustomerGroup.PersonKey(row.Id, row.GroupId);
+            if (!byPerson.TryGetValue(key, out var terms))
+            {
+                IReadOnlyList<SearchTermRow> members =
+                    CustomerGroup.IsGrouped(row.GroupId) && byGroup.TryGetValue(row.GroupId!, out var list)
+                        ? list
+                        : new[] { row };
+                var live = members.Where(m => m.PurgedAt is null).ToList();
+                byPerson[key] = terms = new PersonSearchTerms(
+                    live.SelectMany(m => new[] { m.Username, m.FullName, m.DisplayName })
+                        .Where(t => !string.IsNullOrWhiteSpace(t))
+                        .Select(t => t!)
+                        .Distinct(StringComparer.Ordinal)
+                        .ToList(),
+                    live.Select(m => PhoneNormalizer.NormalizeTr(m.Phone))
+                        .Where(p => p is not null)
+                        .Select(p => p!)
+                        .Distinct(StringComparer.Ordinal)
+                        .ToList());
+            }
+            result[input] = terms;
+        }
+        return result;
+    }
+
+    private const string SearchTermColumns =
+        "SELECT Id, GroupId, PurgedAt, Username, FullName, DisplayName, Phone FROM Customer";
+
+    private sealed class SearchTermRow
+    {
+        public string Id { get; init; } = "";
+        public string? GroupId { get; init; }
+        public long? PurgedAt { get; init; }
+        public string? Username { get; init; }
+        public string? FullName { get; init; }
+        public string? DisplayName { get; init; }
+        public string? Phone { get; init; }
     }
 
     private static PaymentPerson ReadPaymentPerson(IDbConnection conn, IDbTransaction? tx, string customerId)

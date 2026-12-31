@@ -223,7 +223,7 @@ public sealed class CorrectedPaymentRequestsTests : IDisposable
     {
         var l = Add("instagram", "@odedi", 250m);
         _labels.MarkPrintedAndRecord(new[] { l.Id });
-        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, LocalShipping.Off());
+        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, _customers, LocalShipping.Off());
         var open = shipmentSvc.GetOrCreateOpenShipment(l.CustomerId);
         shipmentSvc.AttachLabels(open.Id, new[] { l.Id });   // dekont kaydı etiketleri dosyaya bağlar
         Delivered(l.CustomerId, "session:s1", 250m);
@@ -304,7 +304,7 @@ public sealed class CorrectedPaymentRequestsTests : IDisposable
         var printed = Add("instagram", "@q", 250m);
         _labels.MarkPrintedAndRecord(new[] { printed.Id });
         var queued = Add("instagram", "@q", 250m);
-        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, LocalShipping.Off());
+        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, _customers, LocalShipping.Off());
         var open = shipmentSvc.GetOrCreateOpenShipment(printed.CustomerId);
         shipmentSvc.AttachLabels(open.Id, new[] { printed.Id, queued.Id });
         var result = _labels.CorrectPrices(new[] { queued.Id }, 205m);
@@ -326,7 +326,7 @@ public sealed class CorrectedPaymentRequestsTests : IDisposable
         var paidOne = Add("instagram", "@iki", 250m);
         var unpaid = Add("instagram", "@iki", 250m);
         _labels.MarkPrintedAndRecord(new[] { paidOne.Id, unpaid.Id });
-        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, LocalShipping.Off());
+        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, _customers, LocalShipping.Off());
         shipmentSvc.AttachLabels(shipmentSvc.GetOrCreateOpenShipment(paidOne.CustomerId).Id, new[] { paidOne.Id });
         Delivered(paidOne.CustomerId, "session:s1", 500m);
         var result = _labels.CorrectPrices(new[] { paidOne.Id, unpaid.Id }, 205m);
@@ -372,7 +372,7 @@ public sealed class CorrectedPaymentRequestsTests : IDisposable
         // da dosyaya bağlı saklanmıyor; ödenen fiyatı ilk düzeltme yazar.
         var l = Add("instagram", "@dekont", 250m);
         _labels.MarkPrintedAndRecord(new[] { l.Id });
-        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, LocalShipping.Off());
+        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, _customers, LocalShipping.Off());
         shipmentSvc.AttachLabels(shipmentSvc.GetOrCreateOpenShipment(l.CustomerId).Id, new[] { l.Id });
 
         var first = _labels.CorrectPrices(new[] { l.Id }, 200m);
@@ -396,7 +396,7 @@ public sealed class CorrectedPaymentRequestsTests : IDisposable
         var l = Add("instagram", "@sonra", 250m);
         _labels.MarkPrintedAndRecord(new[] { l.Id });
         _labels.CorrectPrices(new[] { l.Id }, 200m);
-        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, LocalShipping.Off());
+        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, _customers, LocalShipping.Off());
         shipmentSvc.AttachLabels(shipmentSvc.GetOrCreateOpenShipment(l.CustomerId).Id, new[] { l.Id });
 
         var result = _labels.CorrectPrices(new[] { l.Id }, 190m);
@@ -502,7 +502,7 @@ public sealed class CorrectedPaymentRequestsTests : IDisposable
         var a1 = Add("instagram", "@x", 200m, "A1");
         var b2 = Add("instagram", "@x", 100m, "B2");
         _labels.MarkPrintedAndRecord(new[] { a1.Id, b2.Id });
-        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, LocalShipping.Off());
+        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, _customers, LocalShipping.Off());
         var open = shipmentSvc.GetOrCreateOpenShipment(a1.CustomerId);
         shipmentSvc.AttachLabels(open.Id, new[] { a1.Id, b2.Id });
         PaidOf(Correct(a1.Id, 250m))!.Delta.Should().Be(50m);
@@ -697,7 +697,7 @@ public sealed class CorrectedPaymentRequestsTests : IDisposable
         var shippedLabel = Add("instagram", "@kargo", 250m);
         var dekont = Add("instagram", "@dekont", 250m);
         _labels.MarkPrintedAndRecord(new[] { shippedLabel.Id, dekont.Id });
-        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, LocalShipping.Off());
+        var shipmentSvc = new ShipmentService(_shipments, _labelRepo, _customers, LocalShipping.Off());
         var shipped = shipmentSvc.AttachLabels(shipmentSvc.GetOrCreateOpenShipment(shippedLabel.CustomerId).Id,
             new[] { shippedLabel.Id });
         shipmentSvc.ApplyDecision(shipped.Id, ShipmentDecision.ShipNow);

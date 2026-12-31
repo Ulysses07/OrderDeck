@@ -37,7 +37,7 @@ public class ShipmentServiceTests
         settings.Shipping.ShippingFee = fee;
 
         long now = 1_000L;
-        var svc = new ShipmentService(shipRepo, labelRepo,
+        var svc = new ShipmentService(shipRepo, labelRepo, new CustomerRepository(db),
             new ShippingSettingsProvider(new SalesSyncStateRepository(db), settings), () => now);
         return (db, svc, shipRepo, labelRepo, settings, now);
     }
@@ -506,7 +506,7 @@ public class ShipmentServiceTests
         repo.Insert(new Shipment("kargo-yeni", Cid, ShipmentStatus.Held, 60, 70, null, newestAmount));
         new CustomerSyncRepository(db).RekeyToLocal("c-kopya", Cid, pushedThroughSeq: long.MaxValue, nowUnix: 1_791_000_000)
             .Should().Be(RekeyResult.Rekeyed);
-        repo.CountOpenByCustomer(Cid).Should().Be(2);
+        repo.GetAllOpenByPerson(new CustomerRepository(db).GetPerson(Cid)).Should().HaveCount(2);
     }
 
     [Fact]
@@ -535,7 +535,7 @@ public class ShipmentServiceTests
         stale.ShippedAt.Should().Be(now);
         stale.CumulativeAmount.Should().Be(3000m, "dosyaların kendi tutarı değişmez");
         repo.GetById("kargo-yeni")!.CumulativeAmount.Should().Be(2500m);
-        repo.CountOpenByCustomer(Cid).Should().Be(0);
+        repo.GetAllOpenByPerson(new CustomerRepository(db).GetPerson(Cid)).Should().BeEmpty();
     }
 
     [Fact]

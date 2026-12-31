@@ -254,7 +254,7 @@ public class LabelServiceTests
     }
 
     [Fact]
-    public void GetByCustomerAndSession_returns_only_that_sessions_labels_oldest_first()
+    public void GetByPersonAndSession_returns_only_that_sessions_labels_oldest_first()
     {
         var (svc, labels, _, db, sid) = Fx();
         using var _ = db;
@@ -268,7 +268,7 @@ public class LabelServiceTests
         var otherSession = svc.Add("s2", Msg("@a", "Başka yayında"), 70m, null);
 
         var cust = otherSession.CustomerId;
-        var rows = labels.GetByCustomerAndSession(cust, "s1");
+        var rows = labels.GetByPersonAndSession(new CustomerRepository(db).GetPerson(cust), "s1");
 
         rows.Should().HaveCount(2);
         rows.Should().NotContain(r => r.Id == otherSession.Id);

@@ -576,4 +576,87 @@ public class CustomerSearchViewModelTests
         }
         finally { if (File.Exists(path)) File.Delete(path); }
     }
+
+    // ── Birleştirme onayı (spec 2026-12-21 §9.1) ────────────────────────
+
+    private static Customer MergeAccount(string? phone = null)
+        => new(Guid.NewGuid().ToString("N"), "instagram", "u" + Guid.NewGuid().ToString("N")[..10], null, null,
+            100, 100, false, null, null, 0, 0m, null, null, phone);
+
+    private static CustomerSearchViewModel.CustomerCard CardOf(Customer c)
+        => new() { Primary = c, Members = new[] { c } };
+
+    [Fact]
+    public async Task Vazgecilirse_MergeIntoGroup_cagrilmaz()
+    {
+        var (db, customers, _, _, _, dialogs, _, path, sut) = Setup();
+        try
+        {
+            using var _db = db;
+            var a = MergeAccount(TestPhone.NewE164());
+            var b = MergeAccount();
+            customers.Insert(a);
+            customers.Insert(b);
+            sut.SelectedCards.Add(CardOf(a));
+            sut.SelectedCards.Add(CardOf(b));
+            dialogs.MergeConfirmResult = _ => false;
+
+            await sut.MergeSelectedCommand.ExecuteAsync(null);
+
+            dialogs.MergeConfirmations.Should().ContainSingle()
+                .Which.Columns.Should().HaveCount(2, "seçilen kartların bütün satırları sütun sütun");
+            customers.GetById(a.Id)!.GroupId.Should().BeNull();
+            customers.GetById(b.Id)!.GroupId.Should().BeNull();
+        }
+        finally { if (File.Exists(path)) File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task Onaylanirsa_secilen_kartlari_birlestirir()
+    {
+        var (db, customers, _, _, _, dialogs, _, path, sut) = Setup();
+        try
+        {
+            using var _db = db;
+            var a = MergeAccount(TestPhone.NewE164());
+            var b = MergeAccount();
+            customers.Insert(a);
+            customers.Insert(b);
+            sut.SelectedCards.Add(CardOf(a));
+            sut.SelectedCards.Add(CardOf(b));
+            dialogs.MergeConfirmResult = _ => true;
+
+            await sut.MergeSelectedCommand.ExecuteAsync(null);
+
+            var group = customers.GetById(a.Id)!.GroupId;
+            group.Should().NotBeNullOrEmpty();
+            customers.GetById(b.Id)!.GroupId.Should().Be(group);
+        }
+        finally { if (File.Exists(path)) File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task Onayda_silinmis_uye_adsiz_gosterilir()
+    {
+        var (db, customers, _, _, _, dialogs, _, path, sut) = Setup();
+        try
+        {
+            using var _db = db;
+            var a = MergeAccount(TestPhone.NewE164());
+            var b = MergeAccount(TestPhone.NewE164());
+            customers.Insert(a);
+            customers.Insert(b);
+            using (var c = db.Open())
+                Dapper.SqlMapper.Execute(c, "UPDATE Customer SET PurgedAt = 1 WHERE Id = @id", new { id = b.Id });
+            sut.SelectedCards.Add(CardOf(a));
+            sut.SelectedCards.Add(CardOf(b));
+
+            await sut.MergeSelectedCommand.ExecuteAsync(null);
+
+            var vm = dialogs.MergeConfirmations.Should().ContainSingle().Subject;
+            vm.Columns.Should().ContainSingle(col => col.IsPurged).Which.Account.Should().Be("(silinmiş hesap)");
+            vm.PhoneWarning.Should().BeNull("silinmiş üyenin telefonu karşılaştırmaya girmez");
+        }
+        finally { if (File.Exists(path)) File.Delete(path); }
+    }
 }

@@ -24,12 +24,14 @@ public sealed record ReturnTotals(decimal Original, decimal ReturnFee, decimal C
 public sealed record ReturnSearchRequest(string Query);
 
 /// <summary>
-/// İade aramasının bir sonucu: çözülmüş lisanstaki asıl müşteri kaydının kimliği, gösterilecek adı ve kullanıcı adı.
-/// Telefon, ödeme ve bakiye taşımaz.
+/// İade aramasının bir sonucu: çözülmüş lisanstaki kişinin temsil satırının kimliği, gösterilecek adı ve kullanıcı adı
+/// (birleşik müşteri spec'i 2026-12-21 §6: kişi başına tek satır). <paramref name="MemberCount"/> kişinin birden çok
+/// hesabı varsa hesap sayısı, değilse boş (telde yok). Telefon, ödeme ve bakiye taşımaz.
 /// </summary>
 public sealed record ReturnCustomerDto(Guid CustomerId, string Name, string? Username,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Handle = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Platform = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Platform = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? MemberCount = null);
 
 /// <summary>
 /// Değişimde seçilebilecek hedef: aynı lisansta arşivlenmemiş aynı ürünün etkin, siparişinkinden farklı varyantı.
@@ -41,7 +43,9 @@ public sealed record VariantOptionDto(Guid Id, string? Size, string? Color);
 /// İade edilebilir bir satır (<see cref="ReturnEligibility.Allows"/>). <paramref name="Version"/> siparişin
 /// <c>SyncVersion</c>'ıdır, kayıtta aynen geri gönderilir. <paramref name="EligibleAmount"/> güncel sipariş
 /// fiyatıdır (iptalli satırda 0 ₺). <paramref name="Cancelled"/> kargodan sonra iptal edilmiş satırdır: teslim
-/// alınır, alacak 0 ₺. <paramref name="Variants"/> boşsa yalnız değişim yapılamaz.
+/// alınır, alacak 0 ₺. <paramref name="Variants"/> boşsa yalnız değişim yapılamaz. <paramref name="Handle"/> kişinin
+/// birden çok hesabı varsa siparişin sahibi hesabın tanıtıcısı (silinmiş hesapta "(silinmiş hesap)"), değilse boş
+/// (telde yok; birleşik müşteri spec'i 2026-12-21 §6).
 /// </summary>
 public sealed record ReturnOrderDto(
     Guid OrderId,
@@ -55,13 +59,15 @@ public sealed record ReturnOrderDto(
     string? Barcode,
     bool Cancelled,
     decimal EligibleAmount,
-    VariantOptionDto[] Variants);
+    VariantOptionDto[] Variants,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Handle = null);
 
 /// <summary>
 /// İade ekranının seçenekleri (<c>GET /api/panel/returns/customers/{id}/orders</c>). <paramref name="Fee"/> lisansın
 /// düzenlenebilir dönüş ücreti (kargo ayarındaki ücret; ayar yoksa boş), <paramref name="SettingsVersion"/> o ayarın
-/// sürümü (satır yoksa 0). <paramref name="CustomerId"/> bu lisansta bulunan, silinmemiş asıl müşterinin
-/// kimliğidir. Sipariş kalmasa da kayıp paket aynı müşteri üzerinden sorgulanabilir.
+/// sürümü (satır yoksa 0). <paramref name="CustomerId"/> bu lisanstaki kişinin silinmemiş temsil satırıdır (kişiyi
+/// tanıtır; kayıtta paketin çapası da odur, birleşik müşteri spec'i 2026-12-21 §7.3). Sipariş kalmasa da kayıp paket
+/// aynı müşteri üzerinden sorgulanabilir.
 /// </summary>
 public sealed record ReturnOptionsDto(decimal? Fee, int SettingsVersion, ReturnOrderDto[] Orders,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? CustomerId = null);

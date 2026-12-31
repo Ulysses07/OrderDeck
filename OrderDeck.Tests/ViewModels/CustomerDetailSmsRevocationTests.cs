@@ -73,10 +73,10 @@ public sealed class CustomerDetailSmsRevocationTests : IDisposable
             smsRevocations: revocations);
     }
 
-    private string SeedCustomer(string? phone)
+    private string SeedCustomer(string? phone, string username = "ornek.musteri")
     {
         var id = Guid.NewGuid().ToString("N");
-        _customers.Insert(new Customer(id, "instagram", "ornek.musteri", "Örnek", null,
+        _customers.Insert(new Customer(id, "instagram", username, "Örnek", null,
             100, 200, false, null, null, 0, 0m, null, null, phone));
         return id;
     }
@@ -176,5 +176,37 @@ public sealed class CustomerDetailSmsRevocationTests : IDisposable
         vm.IsSmsRevocationAvailable.Should().BeFalse();
         vm.RevokeSmsCommand.CanExecute(null).Should().BeFalse();
         _server.StatusCalls.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Numarayi_veren_hesap_kart_acikken_kisiden_ayrildiysa_ret_yazilmaz_ve_kart_yenilenir()
+    {
+        // Açılan hesabın telefonu yok; kartın numarası kişinin öbür hesabından gelir (kişi kapsamı). O hesap kart
+        // açıkken kişiden ayrılır (ör. başka bilgisayardaki Ayır senkronla iner); kart telefonu kendiliğinden
+        // yeniden hesaplamaz.
+        var phone = TestPhone.NewE164();
+        var opened = SeedCustomer(phone: null, username: "a");
+        var lender = SeedCustomer(phone, username: "b");
+        var groupId = Guid.NewGuid().ToString("N");
+        _customers.SetGroupId(opened, groupId);
+        _customers.SetGroupId(lender, groupId);
+        var drawers = new AnsweringDrawers(answer: true);
+        var vm = await OpenAsync(Build(drawers), opened);
+        vm.Phone.Should().Be(phone);
+        vm.PhoneSource.Should().Be("(@b kaydından)");
+        vm.RevokeSmsCommand.CanExecute(null).Should().BeTrue();
+
+        _customers.UnmergeGroup(groupId);
+        await vm.RevokeSmsCommand.ExecuteAsync(null);
+
+        drawers.Asked.Should().Be(1);
+        _queue.FindByPhone(_server.LicenseKey, phone).Should().BeNull("numara artık kartın kişisinin değil");
+        _server.RecordAttempts.Should().BeEmpty();
+        vm.Phone.Should().BeNull("kart güncel kişiyi gösterir: açılan hesabın telefonu yok");
+        vm.PhoneSource.Should().BeNull();
+        vm.IsSmsRevocationAvailable.Should().BeFalse();
+        vm.SmsRevocation.Should().BeNull();
+        vm.RevokeSmsCommand.CanExecute(null).Should().BeFalse();
+        vm.Identities.Should().ContainSingle("ayrılan hesap kartta görünmez");
     }
 }
