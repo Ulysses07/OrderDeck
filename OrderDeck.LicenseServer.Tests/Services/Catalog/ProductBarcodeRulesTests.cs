@@ -45,6 +45,7 @@ public class ProductBarcodeRulesTests
     public void Canli_AdOrdinal_DegerHerhangiVaryantta_NormSirasiyla()
     {
         var p = Urun("Renk", AxisRole.Seller, "Beden", AxisRole.Viewer, ("kırmızı", "S"), ("Mavi", "M"), ("Çivit", "S"));
+        p.Variants.Single(v => v.Axis1Value == "Çivit").IsActive = false;                  // etkin ya da pasif: tek varyantı pasif değer de canlı
         var (mavi, kirmizi, civit) = (Satir(p, "Renk", "Mavi", 3), Satir(p, "Renk", "kırmızı", 4), Satir(p, "Renk", "Çivit", 5));
         ProductTargetBarcode[] uyuyan = [Satir(p, "renk", "Mavi", 6), Satir(p, "Model", "Mavi", 7), Satir(p, "", null, 8)];
         ProductBarcodeRules.Live(p, [mavi, .. uyuyan, kirmizi, Satir(p, "Renk", "Yeşil", 9), civit]).Should().Equal(civit, kirmizi, mavi);

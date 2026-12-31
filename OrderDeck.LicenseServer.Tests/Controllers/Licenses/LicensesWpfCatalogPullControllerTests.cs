@@ -358,13 +358,19 @@ public class LicensesWpfCatalogPullControllerTests : IClassFixture<ApiFactory>
     {
         var (client, licenseId, productId) = await NewLicenseWithProductAsync();
         await AddProductBarcodeAsync(_factory, productId, "", null, 1);
-        (await client.GetStringAsync($"/api/v1/licenses/{licenseId}/catalog/products")).Should().NotContain("productBarcodes");
+        var raw = await client.GetStringAsync($"/api/v1/licenses/{licenseId}/catalog/products");
+        // Yokluk gerçek bir kartta ölçülsün: boş liste de "alan yok" derdi.
+        JsonSerializer.Deserialize<List<JsonElement>>(raw)!.Should().ContainSingle()
+            .Which.GetProperty("id").GetGuid().Should().Be(productId);
+        raw.Should().NotContain("productBarcodes");
     }
 
     /// <summary>
     /// Bayrak açıkken ürün barkodları ürün düzeyinde ve en sonda gelir, <c>variants</c>'a asla girmez: eski masaüstü
     /// oraya giren her satırı gerçek beden sayar (tasarım §5.6). Yalnız canlı satırlar gider (uyuyan ve yetim düşer),
-    /// sıra normalize değere göre ordinal; satırsız satıcı eksenli üründe boş dizi.
+    /// sıra normalize değere göre ordinal; satırsız satıcı eksenli üründe boş dizi. Satırlar sıralı yazılmaz (Mavi
+    /// Kırmızı'dan önce), sıra iddiası ekleme sırasıyla geçmesin. Yalnız pasif bedende kalan renk de canlıdır
+    /// (etkin ya da pasif, tasarım §5.4): çekme varyantları süzerek verseydi o rengin satırı düşerdi.
     /// </summary>
     [Fact]
     public async Task Product_barcodes_ride_on_the_product_and_never_inside_variants()
@@ -372,9 +378,10 @@ public class LicensesWpfCatalogPullControllerTests : IClassFixture<ApiFactory>
         await using var on = new ProductBarcodesApiFactory();
         var (client, licenseId) = await SeedAsync(0, overrideFactory: on);
         // Doğrudan yaz: colored ("RNK1", Renk satıcı + Beden izleyici; Kırmızı/S, Kırmızı/M pasif, Mavi/S), plain ("TEK1", eksensiz, otomatik satır),
-        // bare ("BOS1", Renk satıcı, Siyah, satırsız). Satırlar: colored (Renk,Kırmızı,11), (Renk,Mavi,12), (Renk,Yeşil,13) yetim,
-        // (Model,Kırmızı,14) ve ("",null,15) uyuyan; plain ("",null,16).
-        var (colored, plain, bare) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        // bare ("BOS1", Renk satıcı, Siyah, satırsız), passive ("PAS1", Renk satıcı; Siyah yalnız pasif, Beyaz etkin). Satırlar: colored
+        // (Renk,Mavi,12), (Renk,Kırmızı,11), (Renk,Yeşil,13) yetim, (Model,Kırmızı,14) ve ("",null,15) uyuyan; plain ("",null,16);
+        // passive (Renk,Siyah,17), (Renk,Beyaz,18).
+        var (colored, plain, bare, passive) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         using (var scope = on.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
@@ -386,11 +393,14 @@ public class LicensesWpfCatalogPullControllerTests : IClassFixture<ApiFactory>
                 new Product { Id = plain, LicenseId = licenseId, Code = "TEK1", Name = "Örnek Tek Ürün", DefaultPrice = 50m,
                     CreatedAt = now, UpdatedAt = now },
                 new Product { Id = bare, LicenseId = licenseId, Code = "BOS1", Name = "Örnek Satırsız Ürün", DefaultPrice = 50m,
+                    Axis1Name = "Renk", Axis1Role = AxisRole.Seller, CreatedAt = now, UpdatedAt = now },
+                new Product { Id = passive, LicenseId = licenseId, Code = "PAS1", Name = "Örnek Pasif Renkli Ürün", DefaultPrice = 50m,
                     Axis1Name = "Renk", Axis1Role = AxisRole.Seller, CreatedAt = now, UpdatedAt = now });
             foreach (var (productId, axis1, axis2, active) in new (Guid, string?, string?, bool)[]
                      {
                          (colored, "Kırmızı", "S", true), (colored, "Kırmızı", "M", false), (colored, "Mavi", "S", true),
                          (plain, null, null, true), (bare, "Siyah", null, true),
+                         (passive, "Siyah", null, false), (passive, "Beyaz", null, true),
                      })
                 db.ProductVariants.Add(new ProductVariant { Id = Guid.NewGuid(), LicenseId = licenseId, ProductId = productId,
                     Axis1Value = axis1, Axis2Value = axis2, IsActive = active, CreatedAt = now, UpdatedAt = now });
@@ -398,8 +408,9 @@ public class LicensesWpfCatalogPullControllerTests : IClassFixture<ApiFactory>
         }
         foreach (var (productId, name, value, n) in new (Guid, string, string?, int)[]
                  {
-                     (colored, "Renk", "Kırmızı", 11), (colored, "Renk", "Mavi", 12), (colored, "Renk", "Yeşil", 13),
+                     (colored, "Renk", "Mavi", 12), (colored, "Renk", "Kırmızı", 11), (colored, "Renk", "Yeşil", 13),
                      (colored, "Model", "Kırmızı", 14), (colored, "", null, 15), (plain, "", null, 16),
+                     (passive, "Renk", "Siyah", 17), (passive, "Renk", "Beyaz", 18),
                  })
             await AddProductBarcodeAsync(on, productId, name, value, n);
 
@@ -417,6 +428,7 @@ public class LicensesWpfCatalogPullControllerTests : IClassFixture<ApiFactory>
         Of(Card(colored)).Should().Equal(("Kırmızı", BarcodeAllocator.Format(11)), ("Mavi", BarcodeAllocator.Format(12)));
         Of(Card(plain)).Should().Equal(((string?)null, BarcodeAllocator.Format(16)));
         Of(Card(bare)).Should().BeEmpty();
+        Of(Card(passive)).Should().Equal(("Beyaz", BarcodeAllocator.Format(18)), ("Siyah", BarcodeAllocator.Format(17)));
     }
 
     [Fact]

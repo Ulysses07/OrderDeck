@@ -857,7 +857,10 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         await SeedAsync(_factory, scene, [kazak], [kazakM], [TargetRow(kazak, null, 13)],
             [Sale(licenseId, buyer, scene.Shipped, scene.At, kazakM)]);
 
-        (await owner.GetStringAsync(OrdersPath(buyer.Id.ToString()))).Should().NotContain("productBarcode");
+        var raw = await owner.GetStringAsync(OrdersPath(buyer.Id.ToString()));
+        // Yokluk gerçek bir satırda ölçülsün: boş liste de "alan yok" derdi.
+        JsonSerializer.Deserialize<JsonElement>(raw, Web).GetProperty("orders").EnumerateArray().Should().ContainSingle();
+        raw.Should().NotContain("productBarcode");
     }
 
     /// <summary>
