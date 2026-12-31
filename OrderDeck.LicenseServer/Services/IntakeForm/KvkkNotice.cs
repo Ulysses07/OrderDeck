@@ -72,7 +72,10 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// sorgusunun hesap doğrulanınca ve sonra her gün yapıldığını; yeni 1.7 ile
 /// 1.5 WhatsApp hattının verilerini (yalnız hat bağlanırsa); Bölüm 5 dekont
 /// gönderim kaydında kalan alanları ve WhatsApp mesajlarını yazıyor; 1.1'den
-/// "güncelleme paketi durumu" veri türü çıktı (böyle bir paket yok).</para>
+/// "güncelleme paketi durumu" veri türü çıktı (böyle bir paket yok); 1.6
+/// müşteri kayıtlarının kopyasındaki fatura bilgilerini (vergi kimlik
+/// numarası şifreli), Bölüm 5 silme talebinde bunların da silindiğini
+/// yazıyor.</para>
 /// </summary>
 public static class KvkkNotice
 {

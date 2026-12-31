@@ -467,6 +467,12 @@ export default function PrivacyEn() {
         <li>The platform and username (on YouTube, the channel ID), and the display name</li>
         <li>Full name, phone, email and address (including province and district)</li>
         <li>Turkish national ID number (stored encrypted on the server)</li>
+        <li>
+          If &quot;Kurumsal&quot; (&quot;Corporate&quot;) was chosen as the invoice type, invoice details: company name
+          (trade name), tax ID number or, for a sole proprietorship, Turkish national ID number (stored encrypted on
+          the server), tax office, the statement that they are an e-invoice taxpayer, whether the billing address is
+          the same as the shipping address and, if it differs, the billing address (including province and district)
+        </li>
         <li>WhatsApp and SMS consent</li>
         <li>Blacklist status and reason, and the broadcaster&apos;s notes</li>
         <li>
@@ -654,10 +660,10 @@ export default function PrivacyEn() {
         <li>
           The copy of the broadcaster&apos;s customer records on the server (Section 1.6): until the broadcaster&apos;s
           account is deleted. When a deletion request from the customer app is carried out, the full name, display name,
-          phone, email, address, Turkish national ID number and consents are deleted in the records linked to the
-          person&apos;s account. The username, the broadcaster&apos;s notes, the blacklist status, the group key and the
-          recipient-pays mark remain. The deletion decision is also passed on to the broadcaster&apos;s computers. The
-          personal data of a merged record is deleted when it is merged
+          phone, email, address, Turkish national ID number, invoice details and consents are deleted in the records
+          linked to the person&apos;s account. The username, the broadcaster&apos;s notes, the blacklist status, the
+          group key and the recipient-pays mark remain. The deletion decision is also passed on to the
+          broadcaster&apos;s computers. The personal data of a merged record is deleted when it is merged
         </li>
         <li>
           SMS consent records (registration form, customer app and İYS lookup; Section 1.6): the current consent record

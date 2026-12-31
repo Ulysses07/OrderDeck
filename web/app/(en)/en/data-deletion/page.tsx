@@ -149,8 +149,9 @@ export default function DataDeletionEn() {
           notification registrations and support requests.
         </li>
         <li>
-          The full name, display name, phone, email, address, Turkish national ID number and consents in the broadcaster
-          records linked to your account. The deletion decision is also passed on to the broadcaster&apos;s computers.
+          The full name, display name, phone, email, address, Turkish national ID number, invoice details and consents
+          in the broadcaster records linked to your account. The deletion decision is also passed on to the
+          broadcaster&apos;s computers.
         </li>
         <li>Your display name and comment text in orders.</li>
         <li>

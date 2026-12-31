@@ -145,8 +145,8 @@ export default function DataDeletionTr() {
           kayıtlarınız ve destek talepleriniz.
         </li>
         <li>
-          Hesabınıza bağlı yayıncı kayıtlarındaki ad soyad, görünen ad, telefon, e-posta, adres, T.C. kimlik numarası ve
-          izinler. Silme kararı yayıncının bilgisayarlarına da iletilir.
+          Hesabınıza bağlı yayıncı kayıtlarındaki ad soyad, görünen ad, telefon, e-posta, adres, T.C. kimlik numarası,
+          fatura bilgileri ve izinler. Silme kararı yayıncının bilgisayarlarına da iletilir.
         </li>
         <li>Siparişlerdeki görünen adınız ve yorum metni.</li>
         <li>Ödeme kayıtlarındaki ödeyen adı, dekonttan okunan ödeme alıcısı bilgileri ve dekont dosyalarınız.</li>
