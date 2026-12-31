@@ -194,6 +194,34 @@ public class Program
         builder.Services.AddSingleton<OrderDeck.LicenseServer.Services.Privacy.TcknProtector>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.CustomerIdentityMerger>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.CustomerIdResolver>();
+        // Birleşik müşterinin kişi kapsamı (spec 2026-12-21 §8): kill switch (CustomerPersonScope__Enabled, varsayılan
+        // true) ve masaüstü komut yollarının sürüm kapısı (CustomerPersonScope__DesktopMinClientVersion, varsayılan
+        // 0.9.16). Okuyucu kapsamlı: anahtarı her çağrıda yapılandırmadan okur.
+        builder.Services.Configure<OrderDeck.LicenseServer.Services.CustomerSync.CustomerPersonScopeOptions>(
+            builder.Configuration.GetSection(OrderDeck.LicenseServer.Services.CustomerSync.CustomerPersonScopeOptions.Section));
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.PersonScopeReader>();
+        // Yanlış yazılmış adı düzelt (spec 2026-12-22 §17): kapatma anahtarı (CustomerUsernameFix__Enabled, varsayılan
+        // false) yalnız aday arama, önizleme ve uygulamayı açar; okuyanlar her istekte IOptionsMonitor ile okur. Takma ad
+        // okuyucusu anahtardan bağımsızdır (§9). Aynı bölümün iki kilit bütçesi açılışta doğrulanır (0 < bütçe <= 30 sn):
+        // çıplak sayı gün demektir ("2" = 2 gün, bekleyen istek bağlantıyı günlerce tutardı), 0 ya da eksi bütçe, kilit
+        // tutuluyken beklemeden busy verirdi; sunucu açılmaz, deploy geri alınır. Anahtarın okunuşu değişmez.
+        builder.Services.AddOptions<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions>()
+            .Bind(builder.Configuration.GetSection(
+                OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions.Section))
+            .Validate(o => OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions
+                    .IsValidLockTimeout(o.LockTimeout),
+                "CustomerUsernameFix:LockTimeout 0'dan büyük ve en çok 30 sn olmalı (biçim hh:mm:ss; çıplak sayı gün demektir).")
+            .Validate(o => OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions
+                    .IsValidLockTimeout(o.PaymentRequestLockTimeout),
+                "CustomerUsernameFix:PaymentRequestLockTimeout 0'dan büyük ve en çok 30 sn olmalı (biçim hh:mm:ss; çıplak sayı gün demektir).")
+            .ValidateOnStart();
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameAliasReader>();
+        // Kimlik kuralı (spec 2026-12-22 §7): panel listesi, kartı ve genel arama, takma ada eşleşen taşınan siparişin
+        // kimliği yerine asıl kaydınkini gösterir; takma ad okuyucusu gibi anahtardan bağımsızdır.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameIdentityRule>();
+        // Senkron itişinin müşteri kilidi (spec 2026-12-22 §10): güncellenen asıl kayıtlar paylaşımlı kilitli. Anahtar değil,
+        // hep açık; kapalı örneği yalnız yük ölçümünün tabanı kurar.
+        builder.Services.AddSingleton(new OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerSyncLockPolicy());
         // Ortak bakiye (spec 2026-10-11): kişi, çekim grubu okuyucuları, grup geri alması, toplanmış liste.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.PersonBalance>();
         // Ortak bakiye denetimi (§7.3, §8.1): CLI person-balance verify kendi örneğini kurar, günlük iş DI'dan.
@@ -279,6 +307,9 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.SalesReleaseRepairJob>();
         // Komut günlüğünün 90 günlük saklaması (§4.9); takvim ScheduleSalesSyncJobs'ta.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.SalesCommandLogRetentionJob>();
+        // Birleştirme çekirdeği (yazım düzeltme spec 2026-12-22 §7): kimlik birleştirme işi kendi örneğini kendi bağlamı
+        // ve birleştiricisinden kurar; bu kayıt yazım düzeltmenin servisleri için.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.CustomerMergeCore>();
         // Kimlik anahtarı onarımının B1 çakışma politikası çağırır (CLI
         // merge-customer-identities kendi örneğini kurar).
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.CustomerIdentityMergeJob>();
@@ -347,6 +378,7 @@ public class Program
             builder.Services.AddSingleton<OrderDeck.LicenseServer.Services.Sms.ITenantSmsSender,
                 OrderDeck.LicenseServer.Services.Sms.LogTenantSmsSender>();
         }
+        builder.Services.AddSingleton<OrderDeck.LicenseServer.Services.Sms.SmsOptOutLinks>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sms.SmsCampaignSendJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sms.SmsCampaignRecoveryJob>();
 
@@ -401,6 +433,23 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankPaymentTraces>();
         // Kişinin istek kayıtlarından beklenti, kalan ve "Evet" listesi (spec 2026-10-10 §2.1, §4.2; S3a): salt okunur.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Expectations.PaymentExpectationReader>();
+        // Yazım düzeltmenin açık ödeme isteği soruları (spec 2026-12-22 §6, §8): beklenti okuyucusunun açık kayıtlarından; salt okunur.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixOpenRequests>();
+        // Yazım düzeltmenin öznesi ve ön koşulları (spec 2026-12-22 §6, §8): T ile R'nin ham okuması, kişileri ve ret kodları.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixSubjectReader>();
+        // Yazım düzeltme önizlemesi (spec 2026-12-22 §16-2): eski yazıma eşleşen form gönderimleri ve önizleme gövdesi; salt okunur.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixForms>();
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixPreviewService>();
+        // Yazım düzeltmede gerçek hesap araması (spec 2026-12-22 §16-1): adaylar, sipariş sayıları ve maskeli telefon; salt okunur.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixCandidateReader>();
+        // Yazım düzeltmede Shopper bağları (spec 2026-12-22 §12): taşınan bağın R'ye karşı yeniden kanıtı ve R'yi kanıtlayan
+        // bekleyen bağların bağlanması; kaydetmez, uygulamanın işleminde koşar.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixLinks>();
+        // Yazım düzeltmenin uygulaması (spec 2026-12-22 §7, §8, §10, §16-3): müşteri ve kargo kilitleri altında tek işlem.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixService>();
+        // Yazım düzeltmenin geç yazım süpürmesi (spec 2026-12-22 §10): uygulama commit'ten sonra bir kez hemen çağırır, bir kez
+        // de 5 dk sonrasına Hangfire'a zamanlar (iş kendi DI kapsamında koşar).
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixSweepJob>();
         // Tahsisin tek yazıcısı (spec 2026-10-10 §4.2, §5.3; S3b): tahsis satırları ve tahsis yazan ya da geri alan yolların
         // kayıt jetonu artışı yalnız buradandır (finish ve kiranın süre dolumu jetonu kendi yazımlarında artırır); kaydetmez,
         // çağıranın tek SaveChanges'i kaydeder. BankHasher İSTEMEZ.
@@ -418,6 +467,9 @@ public class Program
         // onayı) kalkar, geri almada yeniden sorulur, koşucu saklı kararı uygulamadan önce ve 5 dakikalık iş kalanı yeniden okur. Karar
         // servisi, koşucu ve iş kullanır; kaydetmez. BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.ShortageTracker>();
+        // Banka kargo adımının eşik sorusu kişi havuzundan (birleşik müşteri spec'i 2026-12-21 §7.1): koşucu, karar servisi ve Shortage
+        // izleyicisi okur; salt okuma, kilit almaz. Karar satırda kalır.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.PersonThresholdPool>();
         // Kargo adımının 5 dakikalık işi ve günlük uyarısı (spec 2026-10-10 §4.6.1-3/4/5, §14; S3d): vadesi gelen adımları koşucuya
         // verir, kapanmış dosyada karar sorusunu ve kalanı kapanan Shortage sorusunu (Karar 19) kaldırır, bir günü geçen adımı
         // yöneticiye yazar; takvim ScheduleShippingStepJobs'ta.
@@ -547,6 +599,18 @@ public class Program
                 OrderDeck.LicenseServer.Services.Facebook.FacebookOAuthExchanger>(
                 c => c.Timeout = TimeSpan.FromSeconds(fbTimeout <= 0 ? 15 : fbTimeout));
 
+        // Kayıt formunun ayarları (spec 2026-12-23 §7): şirket adına fatura anahtarı (IntakeForm__CompanyInvoiceEnabled,
+        // varsayılan false). Form sayfası her GET ve POST'ta IOptionsMonitor ile okur. Bağlama hoşgörülü (F1 incelemesi):
+        // bağlayıcı true/false dışı bir değerde her okumada atar, form (müşterinin tek kayıt yolu) 500 dönerdi. Değer yalnız
+        // bool.TryParse tutarsa kullanılır, okunamayan değer kapalı sayılır; uyarı açılışta tek sefer (Build'den sonra).
+        // Değişim izlemesi Configure(section)'daki gibi sürer: yapılandırma yeniden yüklenince IOptionsMonitor yeniden okur.
+        builder.Services.AddOptions<OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions>()
+            .Configure<IConfiguration>((o, config) => o.CompanyInvoiceEnabled =
+                OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions.ReadEnabled(
+                    config[OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions.CompanyInvoiceEnabledKey]));
+        builder.Services.AddSingleton<IOptionsChangeTokenSource<OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions>>(
+            sp => new ConfigurationChangeTokenSource<OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions>(
+                sp.GetRequiredService<IConfiguration>()));
         // Kayıt formu "hesabını bağla" girişleri (Faz 2). Store singleton: state ve
         // bağlı kimlik süreç içi IMemoryCache'te yaşıyor — YouTubeChannelResolver'la
         // aynı gerekçe, tek konteyner var, dağıtık cache gerekmez.
@@ -868,6 +932,17 @@ public class Program
                         PermitLimit = 30,
                         Window = TimeSpan.FromMinutes(1)
                     }));
+            // SMS ret bağlantısının sayfası (/ret/{kod}) — anonim. Sınır kod
+            // tahminini yavaşlatır; bağlantıya dokunan gerçek kişi sayfayı bir
+            // iki kez açıp bir kez basar. GET ve POST birlikte sayılır.
+            opt.AddPolicy("sms-ret", ctx =>
+                RateLimitPartition.GetFixedWindowLimiter(
+                    partitionKey: ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                    factory: _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = 30,
+                        Window = TimeSpan.FromMinutes(1)
+                    }));
             // Kayıt formu OAuth bağlama uçları (başlat + dönüş) — anonim ve state
             // üretiyorlar; sınırsız bırakmak cache'i state ile doldurtur. Gerçek müşteri
             // bir kayıtta 1-2 kez bağlanır; 10/10dk bol bol yeter.
@@ -1025,10 +1100,13 @@ public class Program
                 {
                     // Don't trace the noisy probes — they 200 in <1ms and would
                     // dominate the trace volume.
+                    // /ret: SMS ret bağlantısının kodu yolda bir sır; iz
+                    // aktarımı açılırsa iz deposuna gitmesin (url.path).
                     opt.Filter = ctx =>
                         !ctx.Request.Path.StartsWithSegments("/healthz") &&
                         !ctx.Request.Path.StartsWithSegments("/ready") &&
-                        !ctx.Request.Path.StartsWithSegments("/metrics");
+                        !ctx.Request.Path.StartsWithSegments("/metrics") &&
+                        !ctx.Request.Path.StartsWithSegments("/ret");
                 })
                 .AddHttpClientInstrumentation()
                 .AddOtlpExporterIfConfigured(builder.Configuration))
@@ -1116,6 +1194,14 @@ public class Program
                 .ScrubOrderTextOnPurge)
             app.Logger.LogWarning(
                 "SalesSync:ScrubOrderTextOnPurge kapalı — silinen müşterinin sipariş metni (takma ad, yorum) boşaltılmıyor, yalnız okurken maskeleniyor. Varsayılan açık (KVKK sahip kararı 8, 2026-10-23); kapatma bilinçli değilse .env'deki SalesSync__ScrubOrderTextOnPurge=false satırını silin ya da true yapın");
+
+        // Şirket adına fatura anahtarı (spec 2026-12-23 §7) true/false dışı bir değerle yazıldıysa kapalı sayılır, form
+        // bölümsüz açılır (F1 incelemesi). Ayar görünmeden kapalı kalmasın: açılışta tek uyarı, anahtarın adıyla.
+        if (OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions.IsUnreadable(
+                app.Configuration[OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions.CompanyInvoiceEnabledKey]))
+            app.Logger.LogWarning(
+                "{Key} okunamadı (yalnız true ya da false) — şirket adına fatura kapalı sayılıyor, kayıt formu Fatura türü bölümü olmadan açılır. .env'deki IntakeForm__CompanyInvoiceEnabled satırını true ya da false yapın",
+                OrderDeck.LicenseServer.Services.IntakeForm.IntakeFormOptions.CompanyInvoiceEnabledKey);
 
         // Hangfire recurring jobs — production only (testte ApiFactory MemoryStorage kullanır, recurring tetiklenmesin)
         if (!app.Environment.IsEnvironment("Testing"))

@@ -256,17 +256,29 @@ public sealed partial class CustomerSearchViewModel : ViewModelBase
         return cards.OrderByDescending(c => c.LastSeenAt);
     }
 
-    /// <summary>Seçilen kartlardaki tüm platform satırlarını tek gruba bağlar.</summary>
+    /// <summary>Seçilen kartlardaki tüm platform satırlarını tek gruba bağlar. Önce "Müşterileri birleştir" onayı
+    /// (spec 2026-12-21 §9.1): her kartın kişisi ve silinmiş bayrakları tek okumadan
+    /// (<see cref="CustomerRepository.GetPaymentPersonForCard"/>); bağlanan küme onayda gösterilen hesaplardır.</summary>
     [RelayCommand(CanExecute = nameof(CanMergeSelected))]
-    private void MergeSelected()
+    private async Task MergeSelectedAsync()
     {
-        var ids = SelectedCards
-            .SelectMany(card => card.Members.Select(m => m.Id))
-            .Distinct()
-            .ToList();
-        if (ids.Count < 2) return;
+        var accounts = new List<(Customer Customer, bool Purged)>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var card in SelectedCards.ToList())
+        {
+            var (person, members) = _customers.GetPaymentPersonForCard(card.Primary.Id);
+            foreach (var member in members)
+            {
+                if (!seen.Add(member.Id)) continue;
+                var purged = person.Members.Any(m => string.Equals(m.Id, member.Id, StringComparison.Ordinal) && m.Purged);
+                accounts.Add((member, purged));
+            }
+        }
+        if (accounts.Count < 2) return;
 
-        _customers.MergeIntoGroup(ids);
+        if (!await _dialogService.ConfirmMergeAsync(new MergeConfirmViewModel(accounts))) return;
+
+        _customers.MergeIntoGroup(accounts.Select(a => a.Customer.Id).ToList());
         RefreshSearch();
     }
 

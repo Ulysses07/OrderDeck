@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   description: `How to delete data collected by ${BRAND}, including via Facebook Login.`,
 };
 
-const EFFECTIVE_DATE = '2026-12-25';
+const EFFECTIVE_DATE = '2027-01-01';
 
 export default function DataDeletionEn() {
   return (

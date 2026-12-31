@@ -49,6 +49,7 @@ public sealed class ReturnServiceTests : IAsyncLifetime
     public Task DisposeAsync()
     {
         _factory.Hook.Disarm();
+        _factory.LockedRead.Disarm();
         _factory.Faults.Disarm();
         _factory.Locks.Active = false;
         _factory.Dispose();
@@ -120,12 +121,15 @@ public sealed class ReturnServiceTests : IAsyncLifetime
         var other = Guid.NewGuid();
         await s.Kit.SeedProjectionAsync(other);
         var order = await SaleAsync(s);
-        _factory.Hook.Once(() => s.Kit.WithDbAsync(async db =>
+        // Birleşme kargo kilitlerinden sonra, kişinin kilit altındaki okumasından önce (birleşik müşteri spec'i
+        // 2026-12-21 §7.3). Kilitli okumadan sonra birleşme işlemin sonunu bekler: HOLDLOCK projeksiyonu tutar.
+        _factory.LockedRead.Once(_ => s.Kit.WithDbAsync(async db =>
         {
             (await db.WpfCustomerProjections.SingleAsync(p => p.Id == s.Customer)).MergedIntoId = other;
             await new CustomerIdentityMerger(db).RepointReferencesAsync(s.Kit.LicenseId, s.Customer, other, default);
         }));
         await RefusedAsync(s, Request(s, Line(order, ReturnKind.Refund)), ReturnService.CodeStale);
+        _factory.LockedRead.Fired.Should().BeTrue();
         (await s.Kit.OrderAsync(order.Id)).CustomerId.Should().Be(other.ToString("N"));
     }
 
@@ -265,16 +269,19 @@ public sealed class ReturnServiceTests : IAsyncLifetime
             }
         });
 
-        // RCSI'da ilk iade kayda geldiğinde ikinci bağlantı henüz kendi bakiyesine yazamamalı.
+        // RCSI'da ilk iade kayda geldiğinde ikinci bağlantı henüz bakiyeye yazamamalı. Birleşik müşteri (spec 2026-12-21
+        // §7.3): iki paket aynı kişinindir, kişinin kargo kilitleri tek çağrıda alınır; ikinci paket bakiyeye varmadan
+        // kargo kilidinde bekler ve 409 stale alır. İki paketin çapası da kişinin temsil satırıdır (A4).
         _factory.Hook.Once(async () =>
         {
             var attempt = () => SaveAsync(second, secondRequest);
-            (await attempt.Should().ThrowAsync<ReturnConflictException>()).Which.Code.Should().Be(ReturnService.CodeStale);
+            (await attempt.Should().ThrowAsync<ReturnConflictException>()).Which.Code
+                .Should().Be(SalesCommandRejection.CodeStale);
         });
         (await SaveAsync(s, firstRequest)).Message.Should().Be(ReturnMessage.ExchangeBody.Replace("{{1}}", "1250"));
         (await SaveAsync(second, secondRequest)).Totals.Credit.Should().Be(850m);
         var final = await SnapshotAsync(s);
-        final.Balances.Should().Equal(1050m, 1050m);
+        final.Balances.Should().BeEquivalentTo([200m + 850m + 850m, 200m], "iki alacak da temsil satırına");
         final.Batches.Should().Be(2);
         final.Transactions.Should().Be(2);
     }
@@ -1018,8 +1025,11 @@ public sealed class ReturnServiceTests : IAsyncLifetime
         public FaultHook Faults { get; } = new();
         public LockRecorder Locks { get; } = new();
 
+        /// <summary>Kargo kilitleri alındıktan sonra, kişinin kilit altındaki okumasından hemen önce.</summary>
+        public HoldLockReadHook LockedRead { get; } = new();
+
         protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) =>
-            opt.AddInterceptors(Hook, Faults, Faults.Save, Locks);
+            opt.AddInterceptors(Hook, Faults, Faults.Save, Locks, LockedRead);
     }
 
     /// <summary>Verilen tablonun yazımında (INSERT ya da MERGE) ya da kaydın tamamından sonra bir kez hata.</summary>

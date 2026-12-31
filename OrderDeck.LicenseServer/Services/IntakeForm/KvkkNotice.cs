@@ -40,8 +40,11 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// hareketleri (politika Bölüm 1.4, saklama ve haklar) ve form paragrafında
 /// havale cümlesi; <c>kvkk-2026-10-21</c> v2 taslağının (#535) yanlışlıkla
 /// yayına girdiği değerdi, #540 geri aldı: yeniden KULLANMA;
-/// <c>kvkk-2026-12-25</c> veri sorumlusu şahıs yerine şirket olarak yazıldı
-/// ("OrderDeck" ve "biz" bu şirket), posta adresi, KEP adresi ve yeni
+/// <c>kvkk-2026-12-31</c> fatura bilgileri (Bölüm 1.3) ve form paragrafında
+/// fatura cümlesi; <c>kvkk-2027-01-01</c> <c>kvkk-2026-12-31</c> metninin
+/// üstüne gelir (fatura bilgileri ve fatura cümlesi aynen kalır): veri
+/// sorumlusu şahıs yerine şirket olarak yazıldı ("OrderDeck" ve "biz" bu
+/// şirket), posta adresi, KEP adresi ve yeni
 /// iletişim e-postası eklendi; 1.1'deki "ödeme bilgisini yalnız ödeme
 /// sağlayıcıları tutar" ifadesi çıktı; banka bölümü (1.4) sistemin bugünkü
 /// davranışına göre düzeltildi (havale soruları, bildirimler, saklama
@@ -69,11 +72,9 @@ namespace OrderDeck.LicenseServer.Services.IntakeForm;
 /// sorgusunun hesap doğrulanınca ve sonra her gün yapıldığını; yeni 1.7 ile
 /// 1.5 WhatsApp hattının verilerini (yalnız hat bağlanırsa); Bölüm 5 dekont
 /// gönderim kaydında kalan alanları ve WhatsApp mesajlarını yazıyor; 1.1'den
-/// "güncelleme paketi durumu" veri türü çıktı (böyle bir paket yok).
-/// Tarih yer tutucu: birleşme günü gerçek tarihe çekilir (yürürlük
-/// tarihleriyle birlikte) ve bu cümle silinir.</para>
+/// "güncelleme paketi durumu" veri türü çıktı (böyle bir paket yok).</para>
 /// </summary>
 public static class KvkkNotice
 {
-    public const string TextVersion = "kvkk-2026-12-25";
+    public const string TextVersion = "kvkk-2027-01-01";
 }

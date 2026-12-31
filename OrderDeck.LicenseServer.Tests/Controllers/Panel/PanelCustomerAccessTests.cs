@@ -31,6 +31,7 @@ public sealed class PanelCustomerAccessTests(SqlServerContainerFixture sql)
     [
         "customerId", "displayName", "username", "platform", "orderCount", "totalRevenue", "activeShipmentCount",
         "firstOrderAt", "lastOrderAt", "recentOrders", "activeShipments", "wpfCustomerProjectionId", "handle",
+        "identities", "usernameFix",
     ];
 
     private sealed record Member(Guid Id, HttpClient Client);

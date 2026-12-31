@@ -148,10 +148,10 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
     }
 
     /// <summary>
-    /// G23: yalnız aynı lisansın Shipped dosyasına bağlı, iadesi işlenmemiş satırlar; asıl müşteri ve birleşmiş kopyası
-    /// birlikte. Kargodan sonra iptal 0 ₺ alacakla görünür; kargo öncesi iptal, açık dosya, ücret, aday yedek ve başka
-    /// müşteri görünmez. Eksensiz üründe otomatik varyantın barkodu gelir, seçenek yoktur; tek etkin varyantı kalan
-    /// eksenli ürün eksenli kalır.
+    /// G23: yalnız aynı lisansın Shipped dosyasına bağlı, iadesi işlenmemiş satırlar; kişinin bütün hesapları (aynı
+    /// <c>GroupId</c>, birleşik müşteri spec'i 2026-12-21 §6) ve birleşmiş kopyaları birlikte. Kargodan sonra iptal 0 ₺
+    /// alacakla görünür; kargo öncesi iptal, açık dosya, ücret, aday yedek ve başka lisans görünmez. Eksensiz üründe
+    /// otomatik varyantın barkodu gelir, seçenek yoktur; tek etkin varyantı kalan eksenli ürün eksenli kalır.
     /// </summary>
     [Fact]
     public async Task Shipped_IptalliDahil_IslenmisHaric()
@@ -161,12 +161,13 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         var tag = Guid.NewGuid().ToString("N")[..10];
         var group = $"g{tag}";
 
-        // Sahibin ilk lisansı L; aynı müşteri kimliği ikinci lisansın siparişinde de geçiyor.
+        // Sahibin ilk lisansı L; aynı müşteri kimliği ikinci lisansın siparişinde de geçiyor. A telefonlu: kişinin
+        // temsil satırı.
         var license = NewLicense(customerId, now.AddDays(-2), sectionsEnabled: true);
         var second = NewLicense(customerId, now.AddDays(-1), sectionsEnabled: false);
-        var a = Projection(license.Id, $"a{tag}", fullName: $"A {tag}", groupId: group);
+        var a = Projection(license.Id, $"a{tag}", fullName: $"A {tag}", phone: TestPhone.NewE164(), groupId: group);
         var copy = Projection(license.Id, $"a{tag}", mergedInto: a.Id);
-        // Aynı kişi grubundaki ayrı müşteri: A seçilince B'nin satırı görünmez.
+        // Aynı kişi grubundaki öbür hesap: A seçilince B'nin satırı da görünür.
         var b = Projection(license.Id, $"b{tag}", fullName: $"B {tag}", groupId: group);
 
         var shipped = NewShipment(license.Id, a, ShipmentStatus.Shipped, now.AddDays(-2));
@@ -231,9 +232,9 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
             Sale(license.Id, a, null, at, m),
             Sale(license.Id, a, foreign, at, m),
             Sale(second.Id, a, foreign, at),
-            bOrder,
         ];
-        Order[] visible = [normal, viaCopy, cancelledAfter, cancelledUnclassified, bagGeneral, bagAuto, skirtActive, skirtPassive];
+        Order[] visible =
+            [normal, viaCopy, cancelledAfter, cancelledUnclassified, bagGeneral, bagAuto, skirtActive, skirtPassive, bOrder];
 
         var member = Member.New();
         using (var scope = _factory.Services.CreateScope())
@@ -267,9 +268,11 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
             json.RootElement.GetProperty("customerId").GetGuid().Should().Be(a.Id);
             var row = json.RootElement.GetProperty("orders").EnumerateArray()
                 .Single(o => o.GetProperty("orderId").GetGuid() == normal.Id);
+            // Kişinin iki hesabı var: satır, sahibi hesabın tanıtıcısını sonda taşır.
             row.EnumerateObject().Select(p => p.Name).Should().Equal(
                 "orderId", "version", "code", "price", "shippedAt", "photoUrl", "size", "color", "barcode", "cancelled",
-                "eligibleAmount", "variants");
+                "eligibleAmount", "variants", "handle");
+            row.GetProperty("handle").GetString().Should().Be(a.Username);
             row.GetProperty("variants").EnumerateArray().Single().EnumerateObject().Select(p => p.Name)
                 .Should().Equal("id", "size", "color");
         }
@@ -306,9 +309,9 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
             skirtPassive.Id, skirtPassive.SyncVersion, skirtPassive.Code, 1000m, shipped.ShippedAt, null, "M", null,
             skirtM.Barcode, Cancelled: false, EligibleAmount: 1000m, [new VariantOption(skirtS.Id, "S", null)]));
 
-        // Kopyanın kimliği asıl müşteriye çözülür; B seçilince yalnız B'nin satırı.
+        // Kopyanın kimliği asıl müşteriye çözülür; B seçilince de aynı kişi (temsil satırı A).
         (await OptionsAsync(owner, copy.Id)).Should().BeEquivalentTo(options);
-        (await OptionsAsync(owner, b.Id)).Orders.Select(o => o.OrderId).Should().Equal(bOrder.Id);
+        (await OptionsAsync(owner, b.Id)).Should().BeEquivalentTo(options);
 
         // Yalnız iade açık eleman aynı seçenekleri alır; genel sipariş, katalog ve müşteri uçları kapalı kalır.
         using var client = _factory.CreateClient().WithCurrentPanel();
@@ -587,6 +590,31 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
 
         await ChangeAsync(db => db.Licenses.Single(x => x.Id == license.Id).SalesSyncMode = SalesSyncMode.Off);
         (await OptionsAsync(owner, a.Id)).Should().BeEquivalentTo(withFee, o => o.WithStrictOrdering(), "Mod Off");
+    }
+
+    [Fact]
+    public async Task DegisimSecenekleri_BedenSirasinda()
+    {
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var license = NewLicense(customerId, now.AddDays(-1), sectionsEnabled: false);
+        var buyer = Projection(license.Id, $"ornekhesap{Guid.NewGuid():N}"[..20]);
+        var session = NewSession(license.Id, now.AddDays(-5));
+        var shipped = NewShipment(license.Id, buyer, ShipmentStatus.Shipped, now.AddDays(-2));
+        var sweater = With(NewProduct(license.Id, "Beden", AxisRole.Viewer), p => p.Name = "Örnek Kazak");
+        var sizes = new[] { "XL", "L", "S", "M" }.Select(v => NewVariant(sweater, v)).ToArray();
+        var sale = With(Sale(license.Id, buyer, shipped, now.AddDays(-5), sizes[3]), o =>
+        {
+            o.SessionId = session.Id;
+            o.SessionReleasedAt = session.ReleasedAt;
+        });
+        await ChangeAsync(db =>
+        {
+            db.Licenses.Add(license); db.WpfCustomerProjections.Add(buyer); db.StreamSessions.Add(session);
+            db.Shipments.Add(shipped); db.Products.Add(sweater); db.ProductVariants.AddRange(sizes); db.Orders.Add(sale);
+        });
+
+        (await OptionsAsync(owner, buyer.Id)).Orders.Single().Variants.Select(v => v.Size).Should().Equal("S", "L", "XL");
     }
 
     /// <summary>

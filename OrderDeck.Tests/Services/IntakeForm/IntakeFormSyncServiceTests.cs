@@ -2,6 +2,7 @@ using Dapper;
 using FluentAssertions;
 using OrderDeck.App.Services.IntakeForm;
 using OrderDeck.App.Services.Sync;
+using OrderDeck.Core.Customers;
 using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Core.Time;
@@ -433,6 +434,86 @@ public sealed class IntakeFormSyncServiceTests
 
         repo.FindByPlatformAndUsername("tiktok", tanitici)!.FullName.Should().Be("Fatma K");
         log.Entries.Should().NotContain(e => e.Level == LogLevel.Warning);
+    }
+
+    [Fact]
+    public async Task Akistaki_fatura_alanlari_kisinin_satirlarina_blok_olarak_yazilir()
+    {
+        // Kurumsal form: blok kişinin formdaki iki kimlik satırına, formun damgasıyla. "Kargo adresiyle aynı" iken akışta
+        // gelen fatura il, ilçe ve adresi yok sayılır. İkinci formda vergi no yok (Bireysel ya da sunucu çözemedi): öbür
+        // fatura alanları dolu gelse de blok yok, masaüstü yalnız vergi nosuna bakar.
+        const string title = "Örnek Tekstil Ltd. Şti.";
+        var vkn = TestVkn.NewValid();
+        var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var repo = new CustomerRepository(db);
+        var handler = new FakeHttpMessageHandler(_ => FakeHttpMessageHandler.Json(200,
+            $$"""
+            [{"id":"{{Guid.NewGuid()}}","username":"ornek_hesap","fullName":"Örnek Müşteri","address":"Kargo Sk. 3","submittedAt":"2026-04-30T12:00:00Z","instagramUsername":"ornek_hesap","tikTokUsername":"ornekhesap","invoiceTitle":"{{title}}","invoiceTaxNumber":"{{vkn}}","invoiceTaxOffice":"Kadıköy","invoiceEInvoiceDeclared":true,"invoiceAddressSameAsShipping":true,"invoiceCity":"İzmir","invoiceDistrict":"Konak","invoiceAddress":"Atatürk Cd. 1"},
+             {"id":"{{Guid.NewGuid()}}","username":"ornek.hesap","fullName":"Deneme Alıcı","address":"Kargo Sk. 5","submittedAt":"2026-04-30T12:05:00Z","instagramUsername":"ornek.hesap","invoiceTitle":"{{title}}","invoiceTaxNumber":null,"invoiceTaxOffice":"Kadıköy","invoiceEInvoiceDeclared":true,"invoiceAddressSameAsShipping":false,"invoiceCity":"İzmir","invoiceDistrict":"Konak","invoiceAddress":"Atatürk Cd. 1"}]
+            """));
+        var api = new LicenseApiClient(new HttpClient(handler) { BaseAddress = new Uri("https://test.local") },
+            new OrderDeck.Licensing.Api.LicenseTokenStore());
+        var lisans = new StubLicenseProvider { CurrentLicenseKey = $"lisans-{Guid.NewGuid():N}" };
+        new SyncCursorRepository(db).Upsert(ReplayMarkerName, lisans.CurrentLicenseKey!, seq: 2);
+        var svc = new IntakeFormSyncService(api, repo, new SyncCursorRepository(db), lisans, new FakeClock(),
+            NullLogger<IntakeFormSyncService>.Instance);
+
+        (await svc.SyncOnceAsync()).Should().Be(2);
+
+        var expected = new InvoiceBlock(title, vkn, "Kadıköy", EInvoiceDeclared: true, AddressSameAsShipping: true,
+            City: null, District: null, Address: null);
+        foreach (var (platform, handle) in new[] { ("instagram", "ornek_hesap"), ("tiktok", "ornekhesap") })
+        {
+            var c = repo.FindByPlatformAndUsername(platform, handle)!;
+            c.Invoice.Should().Be(expected, $"{platform}: 'aynı' iken akıştaki fatura il, ilçe ve adresi yazılmaz");
+            c.InvoiceChangedAt.Should().Be(DateTimeOffset.Parse("2026-04-30T12:00:00Z").ToUnixTimeMilliseconds(),
+                "damga formun gönderim anı");
+        }
+        var noTaxNumber = repo.FindByPlatformAndUsername("instagram", "ornek.hesap")!;
+        noTaxNumber.FullName.Should().Be("Deneme Alıcı", "ön koşul: form uygulandı");
+        using var conn = db.Open();
+        conn.ExecuteScalar<int>(
+                @"SELECT COUNT(*) FROM Customer WHERE Id = @id
+                     AND COALESCE(InvoiceTitle, InvoiceTaxNumber, InvoiceTaxOffice, InvoiceEInvoiceDeclared,
+                                  InvoiceAddressSameAsShipping, InvoiceCity, InvoiceDistrict, InvoiceAddress,
+                                  InvoiceChangedAt) IS NULL",
+                new { id = noTaxNumber.Id })
+            .Should().Be(1, "vergi nosu yoksa blok yok: öbür fatura alanlarının hiçbiri yazılmaz");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Akistaki_fatura_adresi_yalniz_ayni_isaretsizken_bloga_gecer(bool? sameAsShipping)
+    {
+        // InvoiceOf'un adres dalı (Görev 9'un yetişmesi de onu kullanır): "Fatura adresi kargo adresiyle aynı" işaretsiz
+        // (false) gelince akıştaki fatura il, ilçe ve adresi bloğa geçer, kargo adresinin parçaları değil. Alan hiç
+        // gelmezse "aynı" sayılır (formun varsayılanı): fatura adres parçaları dolu gelse de yazılmaz. Kargo ve fatura
+        // il/ilçe/adresi birbirinden, il ve ilçe de birbirinden farklı: bloğa kargo parçası ya da yer değiştirmiş parça
+        // geçerse görülür. Beyan "aynı"nın gelen değerinden (false ya da yok) farklı, true: beyan argümanına "aynı"
+        // bayrağı karışırsa iki dalda da görülür.
+        const string title = "Örnek Tekstil Ltd. Şti.";
+        var vkn = TestVkn.NewValid();
+        var flag = sameAsShipping is { } same ? $",\"invoiceAddressSameAsShipping\":{(same ? "true" : "false")}" : "";
+        var (svc, repo, _, _) = Build(_ => FakeHttpMessageHandler.Json(200,
+            $$"""
+            [{"id":"{{Guid.NewGuid()}}","username":"ornek_hesap","fullName":"Örnek Müşteri","address":"Kargo Sk. 3","city":"Ankara","district":"Çankaya","submittedAt":"2026-04-30T12:00:00Z","instagramUsername":"ornek_hesap","invoiceTitle":"{{title}}","invoiceTaxNumber":"{{vkn}}","invoiceTaxOffice":"Kadıköy","invoiceEInvoiceDeclared":true{{flag}},"invoiceCity":"İzmir","invoiceDistrict":"Konak","invoiceAddress":"Atatürk Cd. 1"}]
+            """));
+
+        (await svc.SyncOnceAsync()).Should().Be(1);
+
+        var c = repo.FindByPlatformAndUsername("instagram", "ornek_hesap")!;
+        (c.Address, c.City, c.District).Should().Be(("Kargo Sk. 3", "Ankara", "Çankaya"),
+            "ön koşul: kargo adresi akıştan kendi birimine indi");
+        if (sameAsShipping == false)
+            c.Invoice.Should().Be(new InvoiceBlock(title, vkn, "Kadıköy", EInvoiceDeclared: true,
+                    AddressSameAsShipping: false, City: "İzmir", District: "Konak", Address: "Atatürk Cd. 1"),
+                "'aynı' işaretsiz: bloğa formun fatura il, ilçe ve adresi yazılır, beyan formunki");
+        else
+            c.Invoice.Should().Be(new InvoiceBlock(title, vkn, "Kadıköy", EInvoiceDeclared: true,
+                    AddressSameAsShipping: true, City: null, District: null, Address: null),
+                "bayrak gelmedi: 'aynı' sayılır, fatura adres parçaları yazılmaz, beyan formunki");
     }
 
     // ── FullName backfill (tek seferlik geriye-dönük düzeltme) ────────────

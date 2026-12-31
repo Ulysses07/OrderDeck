@@ -599,7 +599,8 @@ internal static class BankPersonMatchingS2bMigrationScenario
     }
 
     /// <summary>EF tohumu: şema S2a'nınkiyle aynı (S2b şemayı değiştirmez), değerler üretilir. Satırlar izlenir, kaydı çağıran
-    /// yapar.</summary>
+    /// yapar; lisans ve projeksiyon hariç: onlar eski sütunlarla hemen yazılır (bugünkü model sonraki göçlerin sütunlarını
+    /// ister).</summary>
     private sealed class Seeder
     {
         private readonly LicenseDbContext _db;
@@ -641,7 +642,8 @@ internal static class BankPersonMatchingS2bMigrationScenario
                 MergedIntoId = mergedInto, CreatedByShopper = provisional, PurgedAt = purged ? _t0 : null, Phone = phone,
                 UpdatedAt = _t0,
             };
-            _db.WpfCustomerProjections.Add(row);
+            // Fatura bloğu öncesi sütunlarla (lisans gibi): güncel model CustomerInvoiceBlock'un sütunlarını da yazardı.
+            PreInvoiceBlockRows.InsertProjection(_db, row);
             return row.Id;
         }
 

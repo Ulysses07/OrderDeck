@@ -32,7 +32,11 @@ public sealed class PanelSalesActionsTests(SqlServerContainerFixture sql)
 
     private static readonly DateTimeOffset T0 = new(2026, 12, 1, 18, 0, 0, TimeSpan.Zero);
 
-    private static readonly string[] Fields = ["modeOn", "offBroadcastReady", "orders", "liveOrderCount", "truncated"];
+    private static readonly string[] Fields =
+        ["modeOn", "offBroadcastReady", "orders", "liveOrderCount", "truncated", "offBroadcastReason"];
+
+    /// <summary>Mod On'da sona satış hesabı eklenir (birleşik müşteri spec'i 2026-12-21 §7.2); mod Off'ta alan yok.</summary>
+    private static readonly string[] FieldsOn = [.. Fields, "saleCustomerId"];
 
     private static readonly string[] OrderFields =
     [
@@ -47,12 +51,14 @@ public sealed class PanelSalesActionsTests(SqlServerContainerFixture sql)
         Guid Id, int Version, string? Code, string MessageText, decimal Price, DateTimeOffset AddedAt, bool Printed,
         string? SessionTitle, bool OffBroadcast, string? ShipmentStatus);
 
-    private sealed class Factory(string connection) : RelationalApiFactory(connection)
+    /// <param name="offBroadcastMin">Yayın dışı satışın masaüstü alt sürümü; boş = tanımsız (bugünkü prod hâli).</param>
+    private sealed class Factory(string connection, string offBroadcastMin = OffBroadcastMin)
+        : RelationalApiFactory(connection)
     {
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             [OperatorPanelTestKit.ConfigKey] = OperatorPanelTestKit.MinPanel,
-            ["OffBroadcast:MinClientVersion"] = OffBroadcastMin,
+            ["OffBroadcast:MinClientVersion"] = offBroadcastMin,
         };
     }
 
@@ -130,9 +136,11 @@ public sealed class PanelSalesActionsTests(SqlServerContainerFixture sql)
         await AddOrdersAsync(factory, eligible.Concat(excluded).Concat(liveRows));
 
         var byCanonical = await GetActionsAsync(owner, canonical);
-        FieldsOf(byCanonical).Should().BeEquivalentTo(Fields);
+        FieldsOf(byCanonical).Should().BeEquivalentTo(FieldsOn);
+        byCanonical.GetProperty("saleCustomerId").GetString().Should().Be(person, "tek hesaplı kişinin satış hesabı");
         byCanonical.GetProperty("modeOn").GetBoolean().Should().BeTrue();
         byCanonical.GetProperty("offBroadcastReady").GetBoolean().Should().BeTrue("damga dolu, alt sürüm ayarlı");
+        byCanonical.GetProperty("offBroadcastReason").ValueKind.Should().Be(JsonValueKind.Null, "kapı açıkken neden yok");
         byCanonical.GetProperty("truncated").GetBoolean().Should().BeFalse();
         byCanonical.GetProperty("liveOrderCount").GetInt32().Should().Be(3, "canlı ve devrediliyor yayındaki satırlar");
 
@@ -145,6 +153,7 @@ public sealed class PanelSalesActionsTests(SqlServerContainerFixture sql)
         byCopy.GetProperty("orders").EnumerateArray().Select(o => o.GetProperty("id").GetGuid())
             .Should().Equal(orders.Select(o => o.GetProperty("id").GetGuid()), "kopya kimliği asıl kayda çözülür");
         byCopy.GetProperty("liveOrderCount").GetInt32().Should().Be(3);
+        byCopy.GetProperty("saleCustomerId").GetString().Should().Be(person, "kopya kimliği asıl kayda çözülür");
 
         // 500'ü aşan uygun satır: en yeni 500, en eski beşi dışarıda.
         var newer = Enumerable.Range(0, 460)
@@ -198,6 +207,8 @@ public sealed class PanelSalesActionsTests(SqlServerContainerFixture sql)
             var body = JsonSerializer.Deserialize<JsonElement>(raw, Web);
             body.GetProperty("modeOn").GetBoolean().Should().BeTrue();
             body.GetProperty("offBroadcastReady").GetBoolean().Should().BeFalse("açılış damgası yok");
+            body.GetProperty("offBroadcastReason").GetString().Should()
+                .Be("not-enabled-for-license", "alt sürüm ayarlı, lisansın açılış damgası yok");
             body.GetProperty("orders").EnumerateArray().Select(o => o.GetProperty("id").GetGuid())
                 .Should().Equal(order.Id);
         }
@@ -245,13 +256,126 @@ public sealed class PanelSalesActionsTests(SqlServerContainerFixture sql)
             FieldsOf(body).Should().BeEquivalentTo(Fields);
             body.GetProperty("modeOn").GetBoolean().Should().BeFalse();
             body.GetProperty("offBroadcastReady").GetBoolean().Should().BeFalse();
+            body.GetProperty("offBroadcastReason").GetString().Should().Be("sales-sync-off");
             body.GetProperty("orders").GetArrayLength().Should().Be(0);
             body.GetProperty("liveOrderCount").GetInt32().Should().Be(0);
             body.GetProperty("truncated").GetBoolean().Should().BeFalse();
         }
     }
 
+    /// <summary>
+    /// "Ürün ekle"nin kapalılık nedeni <c>offBroadcastReason</c>'tadır, <c>offBroadcastReady</c> eski panel için kalır.
+    /// <c>OffBroadcast:MinClientVersion</c> tanımsızken (bugünkü prod hâli) lisansın açılış damgası da boş olsa neden
+    /// <c>desktop-version-pending</c>'dir: alt sınır yazılmadan lisans açılamaz. Damga boş ve alt sürüm ayarlıyken
+    /// <c>not-enabled-for-license</c>, Mod Off'ta <c>sales-sync-off</c> (<see cref="SatisIslemleri_YalnizSiparisIzni"/>);
+    /// kapı açıkken null (<see cref="Liste_SonYirmiyleSinirliDegil"/>).
+    /// </summary>
+    [Fact]
+    public async Task AltSurumTanimsizken_NedenMasaustuSurumu()
+    {
+        await using var factory = new Factory(await sql.CreateDatabaseAsync(), offBroadcastMin: "");
+        ExpectSqlServer(factory);
+        var (owner, account, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var license = await AddLicenseAsync(factory, account, SalesSyncMode.On, offBroadcastEnabledAt: null);
+        var customer = await AddProjectionAsync(factory, license);
+
+        var body = await GetActionsAsync(owner, customer);
+        FieldsOf(body).Should().BeEquivalentTo(FieldsOn);
+        body.GetProperty("modeOn").GetBoolean().Should().BeTrue();
+        body.GetProperty("offBroadcastReady").GetBoolean().Should().BeFalse();
+        body.GetProperty("offBroadcastReason").GetString().Should()
+            .Be("desktop-version-pending", "alt sınır yazılmadan açılış damgası yazılamaz");
+    }
+
+    /// <summary>
+    /// Birleşik müşteri (spec 2026-12-21 §7.2, plan Görev 6): A ve B aynı <c>GroupId</c>'de. A'nın kartı B'nin iptal
+    /// edilebilir satırlarını da verir (kişinin eylem sipariş anahtarları); birden çok hesaplı kişide her satır sahibi
+    /// hesabın tanıtıcısını taşır. Satış hesabı son siparişi en yeni canlı üyedir: B. Kart B'den açılsa da aynı yanıt.
+    /// </summary>
+    [Fact]
+    public async Task Sales_actions_A_dan_B_nin_iptal_edilebilir_satirlarini_ve_saleCustomerId_B_yi_doner()
+    {
+        await using var factory = new Factory(await sql.CreateDatabaseAsync());
+        ExpectSqlServer(factory);
+        var (owner, account, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var license = await AddLicenseAsync(factory, account, SalesSyncMode.On, offBroadcastEnabledAt: null);
+        var g = $"g-{Guid.NewGuid():N}";
+        var (a, aHandle) = await AddMemberAsync(factory, license, g, phone: TestPhone.NewE164());
+        var (b, bHandle) = await AddMemberAsync(factory, license, g);
+        var session = await AddSessionAsync(factory, license, "Akşam yayını", Phase.Released);
+        var bFile = await AddShipmentAsync(factory, license, b.ToString("N"), ShipmentStatus.Pending);
+
+        var aOrder = NewOrder(license, session.Id, a.ToString("N"), T0);
+        var bOrders = new[]
+        {
+            NewOrder(license, session.Id, b.ToString("N"), T0.AddMinutes(5), o => o.ShipmentId = bFile.Id),
+            NewOrder(license, session.Id, b.ToString("N"), T0.AddMinutes(9)),
+        };
+        await AddOrdersAsync(factory, bOrders.Prepend(aOrder));
+
+        foreach (var opened in new[] { a, b })
+        {
+            var body = await GetActionsAsync(owner, opened);
+            FieldsOf(body).Should().BeEquivalentTo(FieldsOn);
+            body.GetProperty("saleCustomerId").GetString().Should().Be(b.ToString("N"), "son siparişi en yeni hesap");
+            var rows = body.GetProperty("orders").EnumerateArray()
+                .Select(o => (Id: o.GetProperty("id").GetGuid(), Handle: o.GetProperty("handle").GetString()))
+                .ToList();
+            rows.Should().Equal(
+                [(bOrders[1].Id, bHandle), (bOrders[0].Id, bHandle), (aOrder.Id, aHandle)], "en yeni önde, hesabıyla");
+        }
+    }
+
+    /// <summary>
+    /// A3 (spec 2026-12-21 §5, §7.2): gruplu kişide silinmiş üyenin iptal edilebilir satırı da gelir; satırın tanıtıcısı
+    /// <c>(silinmiş hesap)</c>dır, B'nin kullanıcı adı yanıtta yoktur. Silinmiş üye satış hesabı olmaz: siparişi daha yeni
+    /// olsa da satış A'ya.
+    /// </summary>
+    [Fact]
+    public async Task Sales_actions_gruplu_kiside_silinmis_uyenin_satiri_silinmis_hesap_ile_gelir()
+    {
+        await using var factory = new Factory(await sql.CreateDatabaseAsync());
+        ExpectSqlServer(factory);
+        var (owner, account, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var license = await AddLicenseAsync(factory, account, SalesSyncMode.On, offBroadcastEnabledAt: null);
+        var g = $"g-{Guid.NewGuid():N}";
+        var (a, aHandle) = await AddMemberAsync(factory, license, g);
+        var (b, bHandle) = await AddMemberAsync(factory, license, g, purged: true);
+        var session = await AddSessionAsync(factory, license, "Akşam yayını", Phase.Released);
+        var aOrder = NewOrder(license, session.Id, a.ToString("N"), T0);
+        var bOrder = NewOrder(license, session.Id, b.ToString("N"), T0.AddHours(1));
+        await AddOrdersAsync(factory, [aOrder, bOrder]);
+
+        using var resp = await owner.GetAsync(PathOf(a));
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        raw.Should().NotContain(bHandle, "silinmiş üyenin kimliği taşınmaz");
+        var body = JsonSerializer.Deserialize<JsonElement>(raw, Web);
+        body.GetProperty("saleCustomerId").GetString().Should().Be(a.ToString("N"), "silinmiş üye satış hesabı olmaz");
+        body.GetProperty("orders").EnumerateArray()
+            .Select(o => (Id: o.GetProperty("id").GetGuid(), Handle: o.GetProperty("handle").GetString()))
+            .Should().Equal([(bOrder.Id, "(silinmiş hesap)"), (aOrder.Id, aHandle)]);
+    }
+
     // ---- kurulum ----
+
+    /// <summary>Gruplu bir üye (asıl kayıt); kullanıcı adı üretilir ve döner (Instagram: tanıtıcı kullanıcı adıdır).</summary>
+    private static async Task<(Guid Id, string Handle)> AddMemberAsync(
+        ApiFactory factory, Guid licenseId, string groupId, string? phone = null, bool purged = false)
+    {
+        var id = Guid.NewGuid();
+        var username = $"@m{Guid.NewGuid():N}"[..14];
+        await WithDbAsync(factory, db =>
+        {
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = id, LicenseId = licenseId, Platform = "instagram", Username = username, GroupId = groupId,
+                Phone = phone, UpdatedAt = T0, PurgedAt = purged ? T0.AddMinutes(-30) : null,
+            });
+            return Task.CompletedTask;
+        });
+        return (id, username);
+    }
 
     private static void ExpectSqlServer(ApiFactory factory)
     {

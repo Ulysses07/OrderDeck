@@ -47,6 +47,11 @@ public sealed class IntakeFormSyncService
     private const string BackfillMarkerName = "intake-fullname-backfill";
     private const long BackfillVersion = 2;
 
+    // Tek seferlik fatura yetişmesi (plan 2026-12-23 Görev 9): Seq ≥ 1 = bitti; daha küçükken UpdatedAt/LastId = kaldığı
+    // yer (ad backfill'inin işaret düzeni). Ad backfill'inin işaretinden bağımsız: o, bu sürümden önce bitmiş olabilir.
+    private const string InvoiceBackfillMarkerName = "intake-invoice-backfill";
+    private const long InvoiceBackfillDone = 1;
+
     // U14: taze bilgisayarın (intake-form-in imleci olmadan başlayan) ilk tam form oynatması
     // doldurma kipinde. İşaret SyncCursor satırında (yedekle birlikte taşınır): Seq 1 = oynatma
     // sürüyor, 2 = bitti (ya da hiç gerekmedi). UpdatedAt = oynatmanın başladığı an (T0, yerel
@@ -144,8 +149,10 @@ public sealed class IntakeFormSyncService
     /// SONRA: önce sunucu gerçeği iner. Doldurma kipinde form yalnız onun bıraktığı boşluğu doldurur
     /// (U14); damgalı kipte sırayla kullanılan bilgisayar, başka bilgisayarın aynı form için gönderdiği
     /// (eşit damgalı) sonucu indirmeden formu kendi yerel durumuyla işleyip türetilen değerde (grup)
-    /// ayrışmaz (C2 kalite incelemesi). İzleyici yalnız akış boş sayfaya ulaşınca kurulur — büyük
-    /// lisansta ilk yetişme birkaç tur sürebilir; bekleme <see cref="FeedWaitLogAfterSeconds"/>'ı aşarsa
+    /// ayrışmaz (C2 kalite incelemesi). İzleyici yalnız akış boş sayfaya ulaşınca kurulur (fatura geri
+    /// sarması bekliyorken imleç yazılamadığı için akışı 0'dan okumayan tur boş sayfaya varsa da kurmaz,
+    /// yalnız ilerleme yazar: <see cref="CustomerChangesPullService"/>, F4D S1) — büyük lisansta ilk
+    /// yetişme birkaç tur sürebilir; bekleme <see cref="FeedWaitLogAfterSeconds"/>'ı aşarsa
     /// bir kez bilgi günlüğü. İzleyicisiz kurulum (testler) beklemez.</summary>
     private bool MustWaitForFeed(string licenseKey)
     {
@@ -242,21 +249,7 @@ public sealed class IntakeFormSyncService
 
             foreach (var sub in submissions)
             {
-                var identities = new List<(string Platform, string Username)>();
-                void Add(string platform, string? username)
-                {
-                    if (!string.IsNullOrWhiteSpace(username))
-                        identities.Add((platform, username!));
-                }
-                // channelId varsa onunla, yoksa handle ile (repository ikisini de eşler).
-                if (!string.IsNullOrWhiteSpace(sub.YouTubeChannelId))
-                    Add("youtube", sub.YouTubeChannelId);
-                else
-                    Add("youtube", sub.YouTubeUsername);
-                Add("instagram", sub.InstagramUsername);
-                Add("facebook", sub.FacebookUsername);
-                Add("tiktok", sub.TikTokUsername);
-
+                var identities = BackfillIdentitiesOf(sub);
                 if (identities.Count > 0 && !string.IsNullOrWhiteSpace(sub.FullName))
                     totalUpdated += _customers.BackfillFullNameForIdentities(
                         identities, sub.FullName, submittedAtMs: sub.SubmittedAt.ToUnixTimeMilliseconds(),
@@ -289,6 +282,112 @@ public sealed class IntakeFormSyncService
         _cursors.Upsert(BackfillMarkerName, licenseKey, seq: BackfillVersion);
         _log.LogInformation("FullName backfill complete: {Count} row(s) updated", totalUpdated);
         return totalUpdated;
+    }
+
+    /// <summary>Geriye dönük işlerin (ad ve fatura yetişmesi) kimlik listesi: YouTube'da kanal kimliği varsa o, yoksa
+    /// tanıtıcı (depo ikisini de eşler); boş platform alanı atlanır.</summary>
+    private static List<(string Platform, string Username)> BackfillIdentitiesOf(IntakeFormSubmissionDto sub)
+    {
+        var identities = new List<(string Platform, string Username)>();
+        void Add(string platform, string? username)
+        {
+            if (!string.IsNullOrWhiteSpace(username))
+                identities.Add((platform, username!));
+        }
+        // channelId varsa onunla, yoksa handle ile (repository ikisini de eşler).
+        if (!string.IsNullOrWhiteSpace(sub.YouTubeChannelId))
+            Add("youtube", sub.YouTubeChannelId);
+        else
+            Add("youtube", sub.YouTubeUsername);
+        Add("instagram", sub.InstagramUsername);
+        Add("facebook", sub.FacebookUsername);
+        Add("tiktok", sub.TikTokUsername);
+        return identities;
+    }
+
+    /// <summary>
+    /// Tek seferlik fatura yetişmesi (spec 2026-12-23 §8; plan Görev 9): bu özellikten önceki sürüm Kurumsal formun fatura
+    /// alanlarını bilmeden uyguladı ve form imlecini formun ötesine taşıdı; form senkronu o formu bir daha istemez. Sunucudaki
+    /// BÜTÜN form kayıtları (imleçten bağımsız, baştan) bir kez gezilir; vergi nosu dolu her formun bloğu
+    /// (<see cref="InvoiceOf"/>) formun var olan kimlik satırlarına yazılır
+    /// (<see cref="CustomerRepository.ApplyIntakeInvoiceBlock"/>: damgalı kipte damga formun gönderim anı, yerel blok daha
+    /// eskiyse ya da yoksa; kaldırılmış blok eski formla geri gelmez; satır açılmaz, KVKK ile silinmiş satıra yazılmaz).
+    /// <para><see cref="BackfillFullNamesOnceAsync"/>'in kuralları birebir: lisans yoksa hiçbir şey; U14 kipi form başına
+    /// (<see cref="ReplayFor"/>) ve bu süreçteki ilk tam müşteri akışını bekleme (<see cref="MustWaitForFeed"/>); tur başına
+    /// en çok <see cref="BackfillPagesPerTick"/> sayfa (<see cref="BackfillPageSize"/>'lık), konum her sayfadan sonra işaret
+    /// satırında, sonraki tur kaldığı yerden sürer; "bitti" işareti (SyncCursor("intake-invoice-backfill").Seq ≥ 1) YALNIZ
+    /// doğal tamamlanmada (boş ya da kısa sayfa), 429, iptal ve tur sınırında yazılmaz. Form imlecine (<c>intake-form-in</c>)
+    /// dokunmaz; oynatma işaretine <see cref="ReplayFor"/>'un kararı dışında yazmaz. Günlükte yalnız sayılar (fatura bilgisi
+    /// kişisel veri gibi işlenir).</para>
+    /// </summary>
+    /// <returns>Bu çağrıda bloğu yazılan satır sayısı.</returns>
+    public async Task<int> BackfillInvoiceBlocksOnceAsync(CancellationToken ct = default)
+    {
+        var licenseKey = _licenseProvider.CurrentLicenseKey;
+        if (string.IsNullOrWhiteSpace(licenseKey)) return 0;
+
+        var marker = _cursors.Get(InvoiceBackfillMarkerName, licenseKey);
+        if ((marker?.Seq ?? 0) >= InvoiceBackfillDone)
+            return 0;
+
+        // U14: taze bilgisayarda oynatma sürerken T0'dan önceki form doldurma kipinde (yalnız boş ve damgasız blok);
+        // iki kipte de ilk tam müşteri akışından sonra (önce sunucu gerçeği iner: başka bilgisayarın kaldırması dahil).
+        var replay = ReplayFor(licenseKey);
+        if (MustWaitForFeed(licenseKey)) return 0;
+
+        var totalWritten = 0;
+        var since = marker?.UpdatedAt;
+        var sinceId = marker?.LastId ?? Guid.Empty;
+        var completed = false;
+        for (var page = 0; page < BackfillPagesPerTick && !ct.IsCancellationRequested; page++)
+        {
+            List<IntakeFormSubmissionDto> submissions;
+            try
+            {
+                submissions = await _api.GetFormSubmissionsAsync(since, sinceId, limit: BackfillPageSize, ct);
+            }
+            catch (LicenseApiException ex)
+            {
+                // Tur biter, konum işaret satırında kalır → sonraki tur kaldığı yerden.
+                if (IsRateLimited(ex))
+                    _log.LogInformation("Fatura yetişmesi: hız sınırı (429) — {Count} satır yazıldı, sonraki turda sürer",
+                        totalWritten);
+                else
+                    _log.LogWarning(ex, "Fatura yetişmesi: form kayıtları alınamadı: {Code} (sonraki turda yeniden)", ex.Code);
+                return totalWritten;
+            }
+
+            if (submissions.Count == 0) { completed = true; break; }
+
+            foreach (var sub in submissions)
+            {
+                if (InvoiceOf(sub) is not { } invoice) continue;      // vergi nosu yok: blok yok
+                var identities = BackfillIdentitiesOf(sub);
+                if (identities.Count > 0)
+                    totalWritten += _customers.ApplyIntakeInvoiceBlock(identities, invoice,
+                        submittedAtMs: sub.SubmittedAt.ToUnixTimeMilliseconds(), mode: replay.ModeOf(sub.SubmittedAt));
+            }
+
+            // İmleç sunucunun teslim ettiği SON satırdan, yeniden sıralama yok (R9-D03 / R3-01, ad backfill'i gibi).
+            var last = submissions[^1];
+            since = last.SubmittedAt;
+            sinceId = last.Id;
+            // Konum kalıcı ("bitti" değil): sınır, 429 ya da iptal kaldığı yeri kaybettirmez.
+            _cursors.Upsert(InvoiceBackfillMarkerName, licenseKey, seq: marker?.Seq, updatedAt: since, lastId: sinceId);
+
+            if (submissions.Count < BackfillPageSize) { completed = true; break; } // son sayfa
+        }
+
+        if (!completed)
+        {
+            // Tur sınırı ya da iptal: iş yarım, "bitti" yazılmaz; sonraki tur kaldığı yerden sürer.
+            _log.LogDebug("Fatura yetişmesi sürüyor — bu turda {Count} satır yazıldı", totalWritten);
+            return totalWritten;
+        }
+
+        _cursors.Upsert(InvoiceBackfillMarkerName, licenseKey, seq: InvoiceBackfillDone);
+        _log.LogInformation("Fatura yetişmesi tamamlandı: {Count} satır yazıldı", totalWritten);
+        return totalWritten;
     }
 
     public async Task<int> SyncOnceAsync(CancellationToken ct = default)
@@ -444,7 +543,8 @@ public sealed class IntakeFormSyncService
                 nowUnix,
                 formId: FormIdOf(sub, identities),
                 submittedAtMs: sub.SubmittedAt.ToUnixTimeMilliseconds(),
-                city: sub.City, district: sub.District, mode: mode);
+                city: sub.City, district: sub.District, mode: mode,
+                invoice: InvoiceOf(sub));
         }
         else
         {
@@ -455,6 +555,24 @@ public sealed class IntakeFormSyncService
                 submittedAtMs: sub.SubmittedAt.ToUnixTimeMilliseconds(), mode: mode);
         }
         return true;
+    }
+
+    /// <summary>
+    /// Formun şirket adına fatura bloğu (spec 2026-12-23 §7, §8): vergi nosu boşsa null (Bireysel, anahtar kapalı, bu
+    /// özellikten önceki form ya da sunucu vergi nosunu çözemedi); öbür fatura alanlarına bakılmaz. "Fatura adresi kargo
+    /// adresiyle aynı" işaretsiz gelmedikçe (<c>InvoiceAddressSameAsShipping != false</c>) fatura il, ilçe ve adresi
+    /// yok sayılır. Metinler <see cref="InvoiceBlock.FromColumns"/> kuralıyla kırpılır. Blok günlüğe yazılmaz (vergi no).
+    /// </summary>
+    internal static InvoiceBlock? InvoiceOf(IntakeFormSubmissionDto sub)
+    {
+        if (string.IsNullOrWhiteSpace(sub.InvoiceTaxNumber)) return null;
+        var sameAsShipping = sub.InvoiceAddressSameAsShipping != false;
+        return InvoiceBlock.FromColumns(
+            sub.InvoiceTitle, sub.InvoiceTaxNumber, sub.InvoiceTaxOffice,
+            sub.InvoiceEInvoiceDeclared, sameAsShipping,
+            sameAsShipping ? null : sub.InvoiceCity,
+            sameAsShipping ? null : sub.InvoiceDistrict,
+            sameAsShipping ? null : sub.InvoiceAddress);
     }
 
     /// <summary>

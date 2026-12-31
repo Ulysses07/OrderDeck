@@ -570,6 +570,57 @@ public sealed class IntakeFormKvkkTests : IClassFixture<ApiFactory>
     }
 
     /// <summary>
+    /// Şirket adına fatura (spec 2026-12-23 §10): aydınlatma paragrafı ve politikanın kayıt formu bölümü (1.3) yeni veri
+    /// kategorisini, amacı (faturanın düzenlenmesi), hukuki sebebi (Vergi Usul Kanunu'nun fatura hükümleri) ve aktarılanları
+    /// (yayıncının e-fatura entegratörü, Gelir İdaresi Başkanlığı) yazar. Hukuki sebep kanuni yükümlülük, açık rıza değil:
+    /// onay kutusu eklenmez, tek kutu bugünkü "okudum" beyanı. Paragraf ve politika anahtardan bağımsız, her formda aynı;
+    /// test varsayılan formu okur. Politikada arama 1.3 ile sınırlı: "vergi kimlik numarası" 1.4'te (banka hareketleri)
+    /// de geçiyor, sayfanın tamamında aramak eksik metni yeşil gösterirdi.
+    /// </summary>
+    [Fact]
+    public async Task Aydinlatma_ve_politika_fatura_bilgilerini_amaci_sebebi_ve_alicilariyla_sayar()
+    {
+        var (slug, _) = await SeedConfigAsync();
+        var html = await (await NewClient().GetAsync($"/musteri-kayit/{slug}")).Content.ReadAsStringAsync();
+        var doc = await BrowsingContext.New(AngleSharp.Configuration.Default).OpenAsync(r => r.Content(html));
+        static string Norm(string s) => Regex.Replace(s, "\\s+", " ").Trim();
+
+        // Aydınlatma paragrafı: kategori, amaç, sebep ve alıcılar.
+        var paragraph = doc.QuerySelector("p.kvkk");
+        paragraph.Should().NotBeNull();
+        Norm(paragraph!.TextContent).Should()
+            .Contain("VKN/TCKN").And.Contain("vergi dairesi")
+            .And.Contain("faturanın düzenlenmesi")
+            .And.Contain("Vergi Usul Kanunu")
+            .And.Contain("e-fatura entegratör").And.Contain("Gelir İdaresi Başkanlığı");
+
+        // Politika 1.3: kategori listede ayrı madde; amaç, sebep ve alıcılar bölümün paragrafında.
+        var box = doc.QuerySelector("details.policy .policy-box");
+        box.Should().NotBeNull();
+        var heading = box!.QuerySelectorAll("h3")
+            .Where(h => Norm(h.TextContent).StartsWith("1.3. ", StringComparison.Ordinal))
+            .Should().ContainSingle("politikada kayıt formu verilerini anlatan 1.3 bölümü olmalı").Subject;
+        var section = new List<AngleSharp.Dom.IElement>();
+        for (var e = heading.NextElementSibling; e is not null && e.LocalName is not ("h2" or "h3"); e = e.NextElementSibling)
+            section.Add(e);
+        section.Where(e => e.LocalName == "ul")
+            .SelectMany(ul => ul.QuerySelectorAll("li"))
+            .Select(li => Norm(li.TextContent))
+            .Should().Contain(li => li.Contains("vergi kimlik numarası") && li.Contains("vergi dairesi"),
+                "fatura bilgileri kayıt formu verileri listesinde kendi maddesiyle sayılır");
+        Norm(string.Join(" ", section.Where(e => e.LocalName == "p").Select(p => p.TextContent))).Should()
+            .Contain("faturanın düzenlenmesi")
+            .And.Contain("Vergi Usul Kanunu")
+            .And.Contain("e-fatura entegratör").And.Contain("Gelir İdaresi Başkanlığı");
+
+        // Onay kutusu eklenmez: KVKK kutusu hâlâ tek ve formun tek zorunlu kutusu.
+        doc.QuerySelectorAll($"input[type='checkbox'][name='{KvkkField}']").Should().ContainSingle();
+        doc.QuerySelectorAll("input[type='checkbox'][required]").Should()
+            .ContainSingle("fatura bilgisinin hukuki sebebi kanuni yükümlülük; ayrı onay kutusu yok, yalnız okudum beyanı alınır")
+            .Which.GetAttribute("name").Should().Be(KvkkField);
+    }
+
+    /// <summary>
     /// Kutunun kendisi sayfadan ayrılmadığı için taslak yazmıyor. Kutunun
     /// İÇİNDEKİ bağlantılar (Veri Silme, Google izinleri…) ise sayfadan
     /// çıkabilir: yeni sekmede açılıyorlar, ama uygulama içi tarayıcı (Android
@@ -677,10 +728,10 @@ public sealed class IntakeFormKvkkTests : IClassFixture<ApiFactory>
     [Fact]
     public async Task Metin_degisirse_surum_de_degismeli()
     {
-        const string ExpectedVersion = "kvkk-2026-12-25";
-        const string ExpectedFormSha256 = "C6B8EDEF580C9B591B7730597E4560685D14A28C29155AD9BC544F81FB42AE9E";
-        const string ExpectedPolicyBoxSha256 = "1FA3737E4640CBC9BA069FE83EBE315792D3643292CA98EBFD05C73EA93D4A67";
-        const string ExpectedPolicySourceSha256 = "75E2E804B5A0690E3E17BABF2AF4153CEAFFBCFE291077F4B66D6B912F8ADF28";
+        const string ExpectedVersion = "kvkk-2027-01-01";
+        const string ExpectedFormSha256 = "A6EB75AC5B1ED63F42B30F43FECE751D7232E30345A40F4A16ABA8511A792AED";
+        const string ExpectedPolicyBoxSha256 = "77510AA002D4CC7277AFC454F0C03394E4883A1CF19926F6867784A7892375E2";
+        const string ExpectedPolicySourceSha256 = "15F0845B1309943A8C6122C1CF24342C875139D0327042D5335F3DED83166BA8";
 
         var (slug, _) = await SeedConfigAsync();
         var html = await (await NewClient().GetAsync($"/musteri-kayit/{slug}")).Content.ReadAsStringAsync();

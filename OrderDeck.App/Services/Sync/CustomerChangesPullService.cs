@@ -25,7 +25,8 @@ public enum CustomerPullOutcome
     /// akış sonraki turda kaldığı yerden sürer. Yetişme sayılmaz; izleyiciye yetişme ilerlemesi
     /// olarak işlenir (<see cref="SyncStatusTracker.MarkCatchUpProgress"/>, D2).</summary>
     MorePending,
-    /// <summary>Akış boş sayfaya kadar uygulandı; <see cref="SyncStatusTracker"/>'a işlendi.</summary>
+    /// <summary>Akış boş sayfaya kadar uygulandı; <see cref="SyncStatusTracker"/>'a işlendi (fatura geri sarması bekliyorken akışı
+    /// 0'dan okuyamayan turda yalnız yetişme ilerlemesi olarak, F4D S1).</summary>
     CaughtUp,
 }
 
@@ -37,8 +38,10 @@ public enum CustomerPullOutcome
 /// duyarlı eşliyor ve Shopper'ın geçici beyanını sıradan müşteri olarak indiriyordu. Geçici
 /// satır yerelde hiç açılmaz; eski ingest'in açtığı miras satırı dönüştürülür (kural 7, U9).
 ///
-/// <para><b>Tur:</b> yerel bakım (kalmış kilit satırı — U15; süreç başına bir kez kimlik
-/// anahtarı onarımı — U6), gönderim, sonra akış. İmleç
+/// <para><b>Tur:</b> yerel bakım (kalmış kilit satırı — U15; süreç başına bir kez kimlik anahtarı onarımı — U6 — ve hedefi
+/// yerelde çözülen takılı bekleyen yönlendirmelerin uygulanması — göç 055, W8D madde 31), gönderim, sonra akış; lisans başına
+/// bir kez fatura bloğu için akışın geri sarması akışın ilk sayfasında (<see cref="CompleteInvoiceRewind"/>, plan 2026-12-23
+/// Görev 9). İmleç
 /// SyncCursor(<see cref="CursorName"/>, LicenseKey).Seq = sunucunun rowversion'ı; öğe uygulandıkça
 /// ilerler, sayfa başına kaydedilir, BOŞ sayfaya kadar döner (dolu olmayan sayfa son sayılmaz —
 /// S11) — en fazla <see cref="MaxPagesPerRound"/> sayfa, kalanı sonraki tur. Durma (U5) ve meşgul
@@ -70,7 +73,8 @@ public enum CustomerPullOutcome
 /// yetişme ilerlemesi yazılır — durum satırı ilerleyen bilgisayarı çevrimdışı göstermez. Turun
 /// BAŞINDAKİ, akıştan ÖNCE koşan gönderim de aynı şekilde sayılır (son inceleme M-1): ilk kurulumun
 /// uzun biçim-2 resend'i akışın ilk sayfasına varmadan üç dakikayı geçerse durum satırı yine
-/// "Çevrimdışı" demesin — sunucuya gerçekten ulaşılıyor.</para>
+/// "Çevrimdışı" demesin — sunucuya gerçekten ulaşılıyor. Fatura geri sarması bekliyorken imleci yazılamadığı için akışı 0'dan
+/// okumayan tur da boş sayfaya varsa bile yalnız ilerleme yazar, ilk tam yetişme sayılmaz (F4D S1, <see cref="CompleteInvoiceRewind"/>).</para>
 ///
 /// <para><b>Gönderimin hatası:</b> gönderim HTTP hatasını kendisi yutar (imleç ilerlemez) ama
 /// yerel SQLite hatası çıkabilir. Çağrı korunur: tur başarısız sayılır, akış yine uygulanır (KVKK
@@ -89,6 +93,11 @@ public sealed class CustomerChangesPullService
 {
     public const string CursorName = "customer-changes-in";
     private const int PageSize = 500;
+
+    /// <summary>Fatura bloğu için akışın bir kerelik geri sarmasının işareti (lisans başına; Seq 1 = yapıldı;
+    /// <see cref="CompleteInvoiceRewind"/>). Kalıcı ad: değişirse her bilgisayar akışı bir kez daha baştan okurdu.</summary>
+    private const string InvoiceRewindMarkerName = "customer-changes-invoice-rewind";
+    private const long InvoiceRewindDone = 1;
 
     /// <summary>U10: bu kadar başarısız turdan sonra öğe atlanır (30 sn ritimde ~2,5 dk).</summary>
     internal const int MaxAttemptsBeforeSkip = 5;
@@ -130,11 +139,45 @@ public sealed class CustomerChangesPullService
     /// <summary>Son tur lisanssızdı (çıkış): aynı lisansla dönüşte izleme yeniden başlar (D3 incelemesi).</summary>
     private bool _licenseGap;
     private bool _identityKeysHealed;
+    /// <summary>Süreç başına bir kez: hedefi yerelde çözülen takılı bekleyen yönlendirmeler uygulandı (W8D madde 31). Ödeme akışı
+    /// yüzünden tutulan hedef kaldıkça kurulmaz (W9D madde 19).</summary>
+    private bool _strandedPendingApplied;
+    /// <summary>Yerel bakımın ödeme akışı yüzünden tuttuğu hedefler (W9D madde 19): sonraki turlarda yalnız bunlar yeniden denenir,
+    /// aday taraması yinelenmez. Null: bakım bütün adayları tarar.</summary>
+    private IReadOnlyList<string>? _strandedHeldTargets;
+    /// <summary>N-2 deseni (W9D madde 21): yerel bakım adımının bütünüyle düştüğü hata serisinde yığın izi bir kez; bütünüyle koşan
+    /// bir bakım seriyi bitirir.</summary>
+    private bool _strandedErrorLogged;
+    /// <summary>N-2 deseni, hedef atlama serisi (W10D madde 8, W9D inceleme K2): adım hatası serisinden ayrı; serinin ilk atlamasında
+    /// yığın izi bir kez, atlamasız koşan bir bakım seriyi bitirir.</summary>
+    private bool _strandedSkipLogged;
     private int _lastLegacyJobs = -1;
     private int _pagesThisRound;
     private bool _feedAdvancedThisRound;
-    /// <summary>Bu turda silmelerle metni boşaltılan etiket sayısı (§9, W2-02; ayar kapalıyken hep 0).</summary>
+    /// <summary>Bu turda fatura geri sarması bekliyordu ama imleç 0 ve işaret (tek işlem, F5D K4) yazılamadığı için akış 0'dan
+    /// okunmadı (F4D S1, <see cref="CompleteInvoiceRewind"/>): tur boş sayfaya varsa da ilk tam yetişme sayılmaz
+    /// (<see cref="PullOnceCoreAsync"/>).</summary>
+    private bool _invoiceRewindMissedThisRound;
+    /// <summary>N-2 deseni, fatura geri sarmasının yazım hatası serisi (F4D K2): yığın izi serinin ilk uyarısında bir kez; işaret
+    /// yazılınca seri biter. Ortam hatası serisinden (<see cref="_environmentErrorLogged"/>) ve yerel bakımın serilerinden ayrı.</summary>
+    private bool _invoiceRewindErrorLogged;
+    /// <summary>Bu turda silmelerle metni boşaltılan etiket sayısı (§9, W2-02; ayar kapalıyken hep 0). Geç bağlanan kopyanınki
+    /// (<see cref="_lateCopiesScrubbedThisRound"/>) ve yerelde silinmiş asıl kayda taşınan kopyanınki (W7I inceleme S2) dahil.</summary>
     private int _labelTextsScrubbedThisRound;
+    /// <summary>Bu turda yönlendirmesi, silme kararı ondan ÖNCE inmiş (yerelde açılmamış) asıl kayda bağlanan ve bağlandığı işlemde
+    /// silme kuralıyla boşalan kopya sayısı (göç 055, bütün dal düzeltmesi madde 31, 72). Yerelde silinmiş asıl kayda bağlanan
+    /// (taşıma ertelendi, W8D madde 32) ya da ona taşınan silinmemiş kopya da (kişisel verisi düştü, W8D madde 34). O silme kararının
+    /// bu kopyaya uygulanışıdır, yeni bir karar değil: günlükte kendi satırında sayılır (<see cref="LogTally"/>). Karar sayısına
+    /// eklenseydi aynı son hâl öğe sırasına göre farklı sayılırdı (silme öğesi yönlendirmeden önce gelirse iki, sonra gelirse bir;
+    /// W7I inceleme K3).</summary>
+    private int _lateCopiesScrubbedThisRound;
+    /// <summary>Bu turda İNEN silme kararı sayısı: <c>RecordPurge</c>'ün yeni bir şey yaptığı uygulamalar, öğe meşgul dönse de
+    /// (bütün dal düzeltmesi W8D madde 33, w8 inceleme R4-3). Kararın tekrarı (takılan akışın ilerisinde erken uygulanan silmeye imleç
+    /// varınca, CursorReset) sayılmaz: silmenin sahaya indiğinin kanıtı tek karara tek sayı.</summary>
+    private int _purgeDecisionsThisRound;
+    /// <summary>Bu turda silinmiş asıl kayda taşınan kopya sayısı (<see cref="CustomerSyncRepository.ApplyPurgedCanonical(string, string, string, long, long, long, out int)"/>).
+    /// Karar değildir: kopyayı önceden uygulanmış karar boşalttı; kendi satırında (W8D madde 33).</summary>
+    private int _copiesMovedToPurgedThisRound;
     private bool _offlineLogged;
     private bool _environmentErrorLogged;
     private bool _reentrancyLogged;
@@ -142,7 +185,8 @@ public sealed class CustomerChangesPullService
 
     /// <summary>Bu süreçte akışın boş sayfaya kadar uygulandığı (takılmadan yetiştiği) tur sayısı. Satış akışı, bekleyen
     /// müşterinin yönlendirmesini ancak bu sayı ilerledikçe "gelmedi" sayar (spec 2026-10-13 §5.4; projeksiyonu olmayan
-    /// Id'ye müşteri akışı hiç yönlendirme getirmez).</summary>
+    /// Id'ye müşteri akışı hiç yönlendirme getirmez). Fatura geri sarmasını yapamayan tur da sayılır (F4D S1): ileri akış boş sayfaya
+    /// kadar uygulandı; geri sarma yalnız önceki sürümün geçtiği fatura blokları içindir.</summary>
     internal long CaughtUpRounds => Interlocked.Read(ref _caughtUpRounds);
 
     private BlockKey? _block;
@@ -239,10 +283,14 @@ public sealed class CustomerChangesPullService
         OnLicenseSeen(licenseKey);
         // Gönderimden ÖNCE: kalmış bir kilit satırında gönderimin taşımaları da (SyncApplyScope
         // ikinci kilit satırına çarpar) düşerdi.
-        RunLocalMaintenance();
+        RunLocalMaintenance(licenseKey);
         _pagesThisRound = 0;
         _feedAdvancedThisRound = false;
+        _invoiceRewindMissedThisRound = false;
         _labelTextsScrubbedThisRound = 0;
+        _lateCopiesScrubbedThisRound = 0;
+        _purgeDecisionsThisRound = 0;
+        _copiesMovedToPurgedThisRound = 0;
 
         // Gönderim her çekmeden ÖNCE (eski Açık soru 13). İki bilgisayar aynı yayında yorum
         // okurken yeni yorumcuların satırları sunucuya önce gider; asıl kayıt geldiğinde
@@ -289,7 +337,12 @@ public sealed class CustomerChangesPullService
         if (outcome == CustomerPullOutcome.CaughtUp)
         {
             Interlocked.Increment(ref _caughtUpRounds);
-            _tracker.MarkPullSucceeded(DateTimeOffset.UtcNow, licenseKey);
+            // F4D S1 (plan Görev 9 F4 kararı): fatura geri sarması bekliyordu ama tur akışı 0'dan okumadı (imleç yazılamadı). Boş
+            // sayfaya varsa da ilk tam yetişme sayılmaz, yalnız ilerleme: U14 beklemesi (MustWaitForFeed: fatura yetişmesi, form
+            // senkronu), durum satırı ve yayın başlatma sorusu geri sarılan akış okunana dek bekler; başka bilgisayarın kaldırdığı
+            // blok eski formla geri yazılmaz (Review Focus 4). Tur sayısı ve miras ödeme işi sayımı sürer (CaughtUpRounds).
+            if (_invoiceRewindMissedThisRound) _tracker.MarkCatchUpProgress(DateTimeOffset.UtcNow);
+            else _tracker.MarkPullSucceeded(DateTimeOffset.UtcNow, licenseKey);
             LogLegacyPaymentJobs();
         }
 
@@ -312,6 +365,8 @@ public sealed class CustomerChangesPullService
         try
         {
             var failing = _sync.GetFeedFailureIds();
+            // Fatura bloğu için bir kerelik geri sarma bekliyorsa ilk sayfa KAYITLI imleçle istenir (CompleteInvoiceRewind).
+            var invoiceRewindPending = InvoiceRewindPending(licenseKey);
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
@@ -329,6 +384,21 @@ public sealed class CustomerChangesPullService
                     await _push.RewindAsync(licenseKey, ct).ConfigureAwait(false);
                     after = 0;
                     _cursors.Upsert(CursorName, licenseKey, seq: 0);
+                }
+
+                if (invoiceRewindPending)
+                {
+                    invoiceRewindPending = false;
+                    var rewound = CompleteInvoiceRewind(licenseKey, after);
+                    // F4D S1: imleç ve işaret yazılamadı (tek işlem, F5D K4), geçiş kayıtlı imleçten sürer — tur ilk tam yetişme
+                    // sayılmaz. Sıfırlanan sayfa ve zaten 0 olan imleç akışı baştan okur. Atama (birikim değil): U5'in ikinci geçişi
+                    // bayrağı yeniden hesaplar (F5D K3).
+                    _invoiceRewindMissedThisRound = after > 0 && !rewound;
+                    if (rewound)
+                    {
+                        after = 0;
+                        continue;                             // akış baştan: bu sayfa uygulanmaz (o turda bir fazla istek)
+                    }
                 }
 
                 if (page.Items.Count == 0) break;
@@ -443,9 +513,18 @@ public sealed class CustomerChangesPullService
     {
         var id = item.Id.ToString("N");
 
-        // 1) Kopya satırı YALNIZ yönlendirmedir (S12): PurgedAt'e de alanlara da bakılmaz.
+        // 1) Kopya satırı YALNIZ yönlendirmedir (S12): PurgedAt'e de alanlara da bakılmaz. Kopyayı silme kararı önceden inmiş
+        //    asıl kayda bağlarsa kopya aynı işlemde boşalır (madde 31); yerelde silinmiş asıl kayda bağlar ya da taşırsa kopyanın
+        //    kişisel verisi ve etiket metni boşalır (W7I inceleme S2; W8D madde 32, 34). Sayılar turun günlüğüne (madde 72; geç
+        //    bağlanan kopya kendi satırında, K3).
         if (item.MergedIntoId is { } target)
-            return _sync.ApplyFeedRedirect(id, target.ToString("N"), pushWatermark, now);
+        {
+            var redirect = _sync.ApplyFeedRedirect(id, target.ToString("N"), pushWatermark, now,
+                out var copiesScrubbed, out var labelTextsScrubbed);
+            _lateCopiesScrubbedThisRound += copiesScrubbed;
+            _labelTextsScrubbedThisRound += labelTextsScrubbed;
+            return redirect;
+        }
 
         // 2) Geçici satır (kural 7, U9) — silinmiş olsun olmasın: yerelde ASLA açılmaz, hiçbir
         //    satır ona taşınmaz; yalnız aynı Id'li miras satırı dönüştürülür. Silme kimliğe
@@ -455,31 +534,49 @@ public sealed class CustomerChangesPullService
             return _sync.ApplyProvisional(id, item.PurgedAt is null ? ToServerCustomer(item).Fields : null, now);
 
         // 3) Silinmiş asıl kayıt: kimlik geneli karar, mezar taşı. Yerelde satır yoksa AÇILMAZ
-        //    (eski ingest'in davranışı); karar mezar taşında kalır.
+        //    (eski ingest'in davranışı); karar mezar taşında kalır. Tek istisna (göç 055): yerelde
+        //    onu bekleyen farklı anahtarlı kopya varsa silinmiş satır olarak açılır, kopya ona taşınır.
         if (item.PurgedAt is { } purgedAt)
-            return ApplyPurge(item, purgedAt);
+            return ApplyPurge(item, purgedAt, pushWatermark, now);
 
         // 4) Asıl kayıt.
         return _sync.ApplyServerCustomer(ToServerCustomer(item), pushWatermark, now);
     }
 
-    /// <summary>Yalnız yeni bir şey yapan silme <see cref="FeedApplyResult.Purged"/> sayılır (M-4):
-    /// CursorReset tekrarında zaten uygulanmış silme "KVKK silme" günlüğünü yinelemez.
+    /// <summary>Yalnız yeni bir şey yapan silme karar sayılır (M-4): CursorReset tekrarında zaten uygulanmış silme "KVKK silme"
+    /// günlüğünü yinelemez. Sayım kararın İNDİĞİ uygulamadadır (<see cref="_purgeDecisionsThisRound"/>; bütün dal düzeltmesi W8D
+    /// madde 33, w8 inceleme R4-3): öğe meşgul dönse de (akış öğede kalır, tekrar yeni bir şey yapmaz) ve takılan akışın ilerisinde
+    /// erken uygulansa da (imleç varınca yapılan tekrar sayılmaz). Silinmiş asıl kayda taşınan kopya karar sayılmaz, kendi satırında
+    /// (<see cref="_copiesMovedToPurgedThisRound"/>). Dönüş: yeni bir şey yaptıysa <see cref="FeedApplyResult.Purged"/>.
     /// <c>SalesSyncState.ScrubOrderText</c> açıksa aynı işlemde kişinin etiket metni de boşalır (§9, W2-02 —
-    /// kip ne olursa olsun); sayısı turun günlüğüne gider.</summary>
-    private FeedApplyResult ApplyPurge(WpfCustomerChangeItem item, DateTimeOffset purgedAt)
+    /// kip ne olursa olsun); sayısı turun günlüğüne gider.
+    /// <para>Göç 055 (yazım düzeltmesi spec 2026-12-22 §9 son paragraf): karar asıl kaydın Id'siyle de verilir, yerelde
+    /// onu bekleyen kopyaları (farklı anahtarlı, ad eşlemesinin bulmadığı) aynı kuralla boşaltır. Sonra kopyalar silinmiş
+    /// asıl kayda taşınır (<see cref="CustomerSyncRepository.ApplyPurgedCanonical(string, string, string, long, long, long, out int)"/>)
+    /// — yalnız öğenin kendi sırasında (<paramref name="pushWatermark"/> dolu); takılan akışın ilerisindeki erken silmede yalnız
+    /// karar. Bir kopya ödeme akışındaysa (U13) <see cref="FeedApplyResult.Busy"/>: akış öğede kalır, sonraki turda yeniden —
+    /// silinmiş kopya gönderilmediği için taşımayı başka yol yapmazdı; kararın tekrarı zararsız (T19W inceleme K3).</para></summary>
+    private FeedApplyResult ApplyPurge(WpfCustomerChangeItem item, DateTimeOffset purgedAt, long? pushWatermark, long now)
     {
-        _customers.RecordPurge(item.Platform, item.Username, purgedAt.ToUnixTimeSeconds(), out var changed,
-            out var labelTexts);
+        var id = item.Id.ToString("N");
+        var at = purgedAt.ToUnixTimeSeconds();
+        _customers.RecordPurge(item.Platform, item.Username, at, out var changed, out var labelTexts, customerId: id);
         _labelTextsScrubbedThisRound += labelTexts;
+        if (changed) _purgeDecisionsThisRound++;
+        if (pushWatermark is { } watermark)
+        {
+            var canonical = _sync.ApplyPurgedCanonical(id, item.Platform, item.Username, at, watermark, now, out var moved);
+            _copiesMovedToPurgedThisRound += moved;
+            if (canonical == FeedApplyResult.Busy) return FeedApplyResult.Busy;
+        }
         return changed ? FeedApplyResult.Purged : FeedApplyResult.Unchanged;
     }
 
     /// <summary>
     /// I-1: takılan öğenin ilerisindeki KVKK silmeleri (yalnız geçici olmayan asıl kayıt silmeleri —
     /// kopya satırı ve geçici satır sıradaki işlemlerini bekler) imleç İLERLEMEDEN uygulanır. İmleç
-    /// oraya varınca yeniden uygulanır (zararsız, günlük yinelenmez). Başarısızlık turu değiştirmez:
-    /// öğe sırası gelince normal yolundan (U10 dahil) uygulanır.
+    /// oraya varınca yeniden uygulanır (zararsız, günlük yinelenmez: karar yalnız ilk uygulamada sayılır, o an taşınan kopya kendi
+    /// satırında — W8D madde 33). Başarısızlık turu değiştirmez: öğe sırası gelince normal yolundan (U10 dahil) uygulanır.
     /// </summary>
     private void ApplyPurgesAhead(IReadOnlyList<WpfCustomerChangeItem> items, int from,
         Dictionary<FeedApplyResult, int> tally, CancellationToken ct)
@@ -491,7 +588,7 @@ public sealed class CustomerChangesPullService
             if (item.MergedIntoId is not null || item.CreatedByShopper || item.PurgedAt is not { } purgedAt) continue;
             try
             {
-                var result = ApplyPurge(item, purgedAt);
+                var result = ApplyPurge(item, purgedAt, pushWatermark: null, now: 0);
                 tally[result] = tally.GetValueOrDefault(result) + 1;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -562,8 +659,70 @@ public sealed class CustomerChangesPullService
         }
     }
 
-    /// <summary>U6 (süreç başına bir kez) ve U15 (her tur). Hataları turu düşürmez.</summary>
-    private void RunLocalMaintenance()
+    /// <summary>Bu lisansın fatura bloğu için akış geri sarması bekliyor mu (<see cref="CompleteInvoiceRewind"/>).</summary>
+    private bool InvoiceRewindPending(string licenseKey)
+        => (_cursors.Get(InvoiceRewindMarkerName, licenseKey)?.Seq ?? 0) < InvoiceRewindDone;
+
+    /// <summary>
+    /// Fatura bloğu için akışın bir kerelik geri sarması (spec 2026-12-23 §8 tek seferlik yetişme; plan Görev 9). Bu
+    /// özellikten önceki sürüm akıştaki fatura bloğunu bilmeden geçti ve imleci ötesine taşıdı: bu lisansın işareti
+    /// (<see cref="InvoiceRewindMarkerName"/>) yazılı değilse akış bir kez baştan okunur, önceki sürümün geçtiği bloklar iner.
+    /// Yeniden uygulama damga kurallarıyla zararsızdır.
+    /// <para>Akış geçişinin içinde, turun ilk sayfasından sonra (F3 incelemesi T9 K1): sayfa KAYITLI imleçle istendi, sunucu
+    /// yedekten döndüyse sıfırlamasını (<c>CursorReset</c>) bu turda da gördü; o zaman var olan yol koştu (akış ve gönderim
+    /// baştan, <paramref name="after"/> 0) ve burada yalnız işaret yazılır. Sıfırlama gelmediyse imleç 0 ve işaret TEK İŞLEMDE
+    /// yazılır (F5D K4, <see cref="SyncCursorRepository.UpsertSeqPair"/>) ve akış 0'dan istenir (bedeli o turda bir fazla istek).
+    /// İmleç zaten 0'sa ya da yoksa (taze kurulum; 055 aynı sürümde geri sardı) yazım ve bilgi satırı yok, yalnız işaret
+    /// (T9 S4/K4).</para>
+    /// <para><see cref="RequestFullResyncAsync"/>'ten farkı: gönderim imleci (<see cref="WpfCustomerProjectionSyncService.CursorName"/>),
+    /// akış hata kayıtları, form imleci ve oynatma işareti (U14) değişmez; sunucu sıfırlamadıkça yerel satırlar yeniden
+    /// gönderilmez. Günlükte kişi verisi yok.</para>
+    /// <para>Yerel yazımın hatası turu düşürmez (T9 S2): günlüğe yazılır, işaret yazılmadığı için yeniden denenir (durma sonrası
+    /// ikinci geçişte ya da sonraki turda). Yığın izi hata serisinin ilk uyarısında bir kez, her uyarı hata türünü yazar; seri
+    /// işaret yazılınca kapanır (F4D K2, sınıfın N-2 deseni; ortam hatası ve yerel bakım serilerinden ayrı; iki uyarı da aynı
+    /// seride). İmleçle işaretin işlemi düştüyse ikisi de yazılmamıştır: bu geçiş bu sayfayla (kayıtlı imleçten) sürer; geri sarma
+    /// o turda yapılmazsa tur ilk tam yetişme sayılmaz (F4D S1, <see cref="PullOnceCoreAsync"/>; U5'in ikinci geçişi bayrağı
+    /// yeniden hesaplar, F5D K3); "imleç 0, işaret yok" yarım durumu oluşmaz. Yalnız işaretin yazımı düştüyse (imleç zaten 0
+    /// ya da sunucu sıfırladı) akış bu tur zaten baştan okunur; uyarı bunu ayrı iletiyle söyler (F5D K2).</para>
+    /// </summary>
+    /// <param name="after">Turun ilk sayfasının istendiği imleç; sunucu sıfırladıysa 0 (sıfırlama yolu imleci zaten yazdı).</param>
+    /// <returns>true: imleç 0 ve işaret bu çağrıda tek işlemde yazıldı (commit'ten sonra), akış baştan istenmeli (bu sayfa
+    /// uygulanmaz). false: geri sarılacak imleç yoktu ya da yazım düştü (hiçbiri yazılmadı).</returns>
+    private bool CompleteInvoiceRewind(string licenseKey, long after)
+    {
+        var rewind = after > 0;
+        try
+        {
+            if (rewind)
+                _cursors.UpsertSeqPair(licenseKey, (CursorName, 0), (InvoiceRewindMarkerName, InvoiceRewindDone));
+            else
+                _cursors.Upsert(InvoiceRewindMarkerName, licenseKey, seq: InvoiceRewindDone);
+            _invoiceRewindErrorLogged = false;                 // N-2: işaret yazıldı, hata serisi bitti
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            var trace = _invoiceRewindErrorLogged ? null : ex; // F4D K2: yığın izi serinin ilk uyarısında
+            _invoiceRewindErrorLogged = true;
+            if (rewind)
+                _log.LogWarning(trace,
+                    "Fatura bloğu için akış geri sarması yazılamadı ({Error}); bu geçiş kayıtlı imleçten sürer, geri sarma yapılmadıkça ilk tam yetişme sayılmaz; yeniden denenir (durma sonrası ikinci geçişte ya da sonraki turda)",
+                    ErrorKind(ex));
+            else
+                _log.LogWarning(trace,
+                    "Fatura bloğu geri sarmasının işareti yazılamadı ({Error}); akış bu tur zaten baştan okunuyor, işaret yeniden yazılır (durma sonrası ikinci geçişte ya da sonraki turda)",
+                    ErrorKind(ex));
+            return false;                                      // F5D K4: tek işlem, hiçbiri yazılmadı
+        }
+        if (rewind)
+            _log.LogInformation(
+                "Müşteri akışı fatura bloğu için bir kez baştan alınıyor (imleç {After} → 0); gönderim imleci değişmez", after);
+        return rewind;                                         // commit'ten sonra: imleç 0 ve işaret yazıldı
+    }
+
+    /// <summary>U6 (süreç başına bir kez), U15 (her tur) ve takılı bekleyen yönlendirmeler (süreç başına bir kez, U15'ten sonra:
+    /// kalmış kilit satırı kapsamı düşürmesin; ödeme akışı yüzünden tutulan hedef kalırsa sonraki turlarda yalnız o hedefler, W9D madde
+    /// 19). Hataları turu düşürmez.</summary>
+    private void RunLocalMaintenance(string licenseKey)
     {
         if (!_identityKeysHealed)
         {
@@ -593,7 +752,61 @@ public sealed class CustomerChangesPullService
         {
             _log.LogWarning(ex, "Kalmış kilit satırı temizliği başarısız; sonraki turda yeniden");
         }
+
+        // W9D madde 24 (W8D inceleme K7): erken dönüş yok — bunun altına eklenecek bir bakım adımı ikinci turdan sonra da koşar.
+        if (!_strandedPendingApplied)
+        {
+            try
+            {
+                // Göç 055, W8D madde 31 (w8 inceleme R4-1; T19W kaygı 2 (iii)): hedefi yerelde açık ama uygulanmamış bekleyen
+                // yönlendirme (ör. önceki sürüme dönüşte o sürüm hedefi açtı; yerelde silinmiş hedefe ödeme akışındayken boşalan kopya
+                // kira bitince) kendiliğinden tetiklenmez. Gönderilmiş kaynak taşınır (silinmiş hedefe taşıma kişisel veriyi düşürür),
+                // gönderilmemiş olan yeniden gönderime konur ve az sonraki gönderimin yanıtı taşır. W9D madde 19: ödeme akışı yüzünden
+                // tutulan hedef kaldıysa bayrak kurulmaz, sonraki turlarda yalnız o hedefler yeniden denenir.
+                var result = _sync.ApplyStrandedPending(_push.Watermark(licenseKey), _clock.UnixNow(), _strandedHeldTargets);
+                _strandedHeldTargets = result.HeldBusy.Count > 0 ? result.HeldBusy : null;
+                _strandedPendingApplied = _strandedHeldTargets is null;
+                _strandedErrorLogged = false;                 // N-2: adım bütünüyle koştu, adım hatası serisi bitti
+                if (result.Moved + result.CopiesScrubbed + result.LabelTextsScrubbed > 0)
+                    _log.LogInformation(
+                        "Yerel bakım: hedefi yerelde olan {Moved} bekleyen kopya asıl kayda taşındı (KVKK: {Copies} kopya silinmiş asıl kayda bağlı olduğu için silme kuralıyla boşaldı, {LabelTexts} etiketin metni boşaltıldı)",
+                        result.Moved, result.CopiesScrubbed, result.LabelTextsScrubbed);
+                if (result.Skipped > 0)
+                {
+                    // W9D madde 21 (W8D inceleme K3): hedef başına yalıtım. W10D madde 8 (W9D inceleme K2): sayı ve her zaman hata türü;
+                    // yığın izi atlama serisinin ilk uyarısında (N-2 deseni, adım hatası serisinden ayrı bayrak). Id yazılmaz.
+                    _log.LogWarning(_strandedSkipLogged ? null : result.FirstError,
+                        "Yerel bakım: {Skipped} hedefin bekleyen kopyaları uygulanamadı (ilk hata: {Error}); geri alındı ve atlandı, öbürleri uygulandı (atlananı bir sonraki süreç açılışındaki bakım yeniden dener)",
+                        result.Skipped, ErrorKind(result.FirstError));
+                    _strandedSkipLogged = true;
+                }
+                else
+                    _strandedSkipLogged = false;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // N-2 deseni (W9D madde 21): adım hatası serisinde yığın izi bir kez; bütünüyle koşan bir bakım seriyi bitirir (atlama
+                // serisi ayrı, W10D madde 8).
+                if (!_strandedErrorLogged)
+                {
+                    _strandedErrorLogged = true;
+                    _log.LogWarning(ex, "Takılı bekleyen yönlendirmelerin yerel bakımı başarısız; sonraki turda yeniden");
+                }
+                else
+                    _log.LogWarning("Takılı bekleyen yönlendirmelerin yerel bakımı yine başarısız ({Error}); sonraki turda yeniden",
+                        ErrorKind(ex));
+            }
+        }
     }
+
+    /// <summary>Yerel bakımın ve fatura geri sarmasının (F4D K2) uyarılarındaki hata türü (W10D madde 8): türün adı, SQLite hatasında
+    /// <c>SqliteErrorCode</c> da. İleti yazılmaz (kişi verisi taşıyabilir).</summary>
+    private static string ErrorKind(Exception? ex) => ex switch
+    {
+        null => "bilinmiyor",
+        SqliteException s => $"{nameof(SqliteException)}, SQLite {s.SqliteErrorCode}",
+        _ => ex.GetType().Name,
+    };
 
     // ── takılan öğe (I-1) ────────────────────────────────────────────────
 
@@ -728,13 +941,23 @@ public sealed class CustomerChangesPullService
             // Yerelde unix SANİYE (Customer tablosuyla aynı) — damgalar gibi ms değil.
             BlacklistedAt = i.BlacklistedAt?.ToUnixTimeSeconds(), BlacklistChangedAt = Ms(i.BlacklistChangedAt),
             Notes = i.Notes, NotesChangedAt = Ms(i.NotesChangedAt),
+            // Fatura bloğu (göç 056), vergi no düz. Sunucu çözemediği bloğu hiç göndermez (dokuz alan null, damga
+            // dahil): damgasız boş blok birim kuralında hiçbir şey yazmaz.
+            InvoiceTitle = i.InvoiceTitle, InvoiceTaxNumber = i.InvoiceTaxNumber, InvoiceTaxOffice = i.InvoiceTaxOffice,
+            InvoiceEInvoiceDeclared = i.InvoiceEInvoiceDeclared, InvoiceAddressSameAsShipping = i.InvoiceAddressSameAsShipping,
+            InvoiceCity = i.InvoiceCity, InvoiceDistrict = i.InvoiceDistrict, InvoiceAddress = i.InvoiceAddress,
+            InvoiceChangedAt = Ms(i.InvoiceChangedAt),
         });
 
     private static long? Ms(DateTimeOffset? d) => d?.ToUnixTimeMilliseconds();
 
     /// <summary>Tek satır, yalnız sayılar — kişisel veri yok. Silme satırı ayrı: silmenin
     /// sahaya indiğinin tek kanıtı bu günlük (eski ingest'le aynı). Takılma (durma/meşgul) burada
-    /// değil: eşiğe kadar Debug, eşikte bir uyarı (I-1).</summary>
+    /// değil: eşiğe kadar Debug, eşikte bir uyarı (I-1). Geç bağlanan kopyanın boşaltılması (madde 72) kendi satırında: önceden
+    /// inmiş bir silme kararının o kopyaya uygulanışıdır, karar sayısına eklenmez (sayı öğe sırasına bağlı olurdu, W7I inceleme
+    /// K3); yerelde silinmiş asıl kayda taşınan silinmemiş kopya da bu satırdadır (W8D madde 34). Karar sayısı sözlükten değil
+    /// <see cref="_purgeDecisionsThisRound"/>'dan: meşgul dönen öğe sözlüğe girmez, kararı yine indiği turda sayılır; silinmiş asıl
+    /// kayda taşınan kopya da kendi satırında (W8D madde 33). Her olay tek satırda sayılır.</summary>
     private void LogTally(Dictionary<FeedApplyResult, int> t)
     {
         int N(FeedApplyResult r) => t.GetValueOrDefault(r);
@@ -746,8 +969,16 @@ public sealed class CustomerChangesPullService
                 N(FeedApplyResult.Inserted), N(FeedApplyResult.Updated), N(FeedApplyResult.Rekeyed),
                 N(FeedApplyResult.Converted), N(FeedApplyResult.SkippedProvisional), N(FeedApplyResult.Deferred),
                 N(FeedApplyResult.Skipped));
-        if (N(FeedApplyResult.Purged) > 0)
-            _log.LogInformation("KVKK silme: {Count} silme kararı uygulandı", N(FeedApplyResult.Purged));
+        if (_purgeDecisionsThisRound > 0)
+            _log.LogInformation("KVKK silme: {Count} silme kararı uygulandı", _purgeDecisionsThisRound);
+        if (_copiesMovedToPurgedThisRound > 0)
+            _log.LogInformation(
+                "KVKK silme: {Count} silinmiş asıl kayda taşınan kopya (kararı önceden uygulandı, yeni karar değil)",
+                _copiesMovedToPurgedThisRound);
+        if (_lateCopiesScrubbedThisRound > 0)
+            _log.LogInformation(
+                "KVKK silme: {Count} geç bağlanan kopya, silme kararı önceden inmiş asıl kayda bağlanınca silme kuralıyla boşaltıldı",
+                _lateCopiesScrubbedThisRound);
         if (_labelTextsScrubbedThisRound > 0)
             _log.LogInformation("KVKK metin boşaltma: {Count} etiketin takma adı ve yorumu boşaltıldı (ScrubOrderTextOnPurge)",
                 _labelTextsScrubbedThisRound);

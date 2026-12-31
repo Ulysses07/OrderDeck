@@ -1364,7 +1364,8 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         _paymentFollowUp = paymentFollowUp;
         _printedNavigator = printedNavigator;
         PrintedLabels = new PrintedLabelsViewModel(labelRepo,
-            paymentFollowUp is null ? null : paymentFollowUp.Badges);
+            paymentFollowUp is null ? null : paymentFollowUp.Badges,
+            customerRepo.GetPersonSearchTerms);
         if (_printedNavigator is not null) _printedNavigator.Requested += OnPrintedLabelsRequested;
         _dialogs = dialogs;
         _drawers = drawers;
@@ -1709,7 +1710,8 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
                 : "—";
             ServerOfflineBanner =
                 $"Lisans sunucusu erişilemiyor ({fails}× başarısız, son başarılı kontrol {lastSuccess}). " +
-                "Çevrimdışı çalışma modunda yayına devam edebilirsin; uzun süre devam ederse trial moduna düşersin.";
+                "Çevrimdışı çalışma modunda yayına devam edebilirsin; sunucuya " +
+                $"{_licenseService.OfflineGraceDays} gün ulaşılamazsa yayın, etiket ve çekiliş işlemleri kapanır.";
         }
         else
         {

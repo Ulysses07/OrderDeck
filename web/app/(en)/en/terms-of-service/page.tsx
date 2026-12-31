@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   description: `${BRAND} terms of service, license and liability terms.`,
 };
 
-const EFFECTIVE_DATE = '2026-12-25';
+const EFFECTIVE_DATE = '2027-01-01';
 
 export default function TermsEn() {
   return (

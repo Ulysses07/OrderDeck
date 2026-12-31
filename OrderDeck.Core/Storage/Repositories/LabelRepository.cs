@@ -876,28 +876,54 @@ public sealed class LabelRepository
             .ToHashSet(StringComparer.Ordinal);
     }
 
-    /// <summary>Returns the labels a customer added in a specific session, ordered
-    /// oldest-first so the auctioneer sees them in the order they happened during
-    /// the live. Cancelled rows are returned too — UI flags them visually.</summary>
-    public IReadOnlyList<CustomerLabelRow> GetByCustomerAndSession(string customerId, string sessionId)
+    /// <summary>
+    /// Kişinin bütün üyelerinin (<see cref="PersonSet.History"/>) etiket geçmişi, bütün yayınlar, en yenisi başta
+    /// (spec 2026-12-21 §8). Satırlar hangi üyeye ait olduklarını <see cref="CustomerLabelRow.CustomerId"/> ile taşır.
+    /// İptal edilmiş satırlar da döner (ekran işaretler).
+    /// </summary>
+    public IReadOnlyList<CustomerLabelRow> GetByPerson(PaymentPerson person)
+        => QueryPersonLabels(person.IdsOf(PersonSet.History), sessionId: null, "l.AddedAt DESC");
+
+    /// <summary>
+    /// Kişinin bütün üyelerinin (<see cref="PersonSet.History"/>) verilen yayındaki etiketleri, yazılış sırasıyla
+    /// (spec 2026-12-21 §8). İptal edilmiş satırlar da döner.
+    /// </summary>
+    public IReadOnlyList<CustomerLabelRow> GetByPersonAndSession(PaymentPerson person, string sessionId)
+        => QueryPersonLabels(person.IdsOf(PersonSet.History), sessionId, "l.AddedAt");
+
+    private IReadOnlyList<CustomerLabelRow> QueryPersonLabels(
+        IReadOnlyList<string> memberIds, string? sessionId, string orderBy)
     {
+        if (memberIds.Count == 0) return [];
         using var conn = _factory.Open();
-        var rows = conn.Query<(string Id, string SessionId, string MessageText, string? Code,
-                                decimal Price, long AddedAt, long? PrintedAt,
-                                long? CancelledAt, string? CancelReason)>(
-            @"SELECT Id, SessionId, MessageText, Code, Price, AddedAt, PrintedAt,
-                     CancelledAt, CancelReason
-              FROM Label
-              WHERE CustomerId=@customerId AND SessionId=@sessionId
-              ORDER BY AddedAt",
-            new { customerId, sessionId });
+        // Hesap alanları müşteri satırından (LEFT JOIN: müşteri yerelde yoksa etiket düşmez, alanlar boş). Silinmiş (KVKK)
+        // üyenin ad alanları hiç okunmaz; satır yalnız işaretlenir ("(silinmiş hesap)", spec 2026-12-21 §6).
+        var rows = conn.Query<PersonLabelRow>(
+            $@"SELECT l.Id, l.SessionId, l.CustomerId, l.MessageText, l.Code, l.Price, l.AddedAt, l.PrintedAt,
+                      l.CancelledAt, l.CancelReason,
+                      c.Platform,
+                      CASE WHEN c.PurgedAt IS NULL THEN c.Username END    AS Username,
+                      CASE WHEN c.PurgedAt IS NULL THEN c.DisplayName END AS DisplayName,
+                      CASE WHEN c.PurgedAt IS NULL THEN c.FullName END    AS FullName,
+                      CASE WHEN c.PurgedAt IS NULL THEN 0 ELSE 1 END      AS Purged
+               FROM Label l
+               LEFT JOIN Customer c ON c.Id = l.CustomerId
+               WHERE l.CustomerId IN @memberIds AND (@sessionId IS NULL OR l.SessionId = @sessionId)
+               ORDER BY {orderBy}",
+            new { memberIds, sessionId });
 
         return rows
             .Select(r => new CustomerLabelRow(
                 r.Id, r.SessionId, r.MessageText, r.Code, r.Price, r.AddedAt,
                 IsPrinted: r.PrintedAt is not null,
                 CancelledAt: r.CancelledAt,
-                CancelReason: r.CancelReason))
+                CancelReason: r.CancelReason,
+                CustomerId: r.CustomerId,
+                Platform: r.Platform,
+                Username: r.Username,
+                DisplayName: r.DisplayName,
+                FullName: r.FullName,
+                Purged: r.Purged != 0))
             .ToList();
     }
 
@@ -916,16 +942,47 @@ public sealed class LabelRepository
     ///
     /// Kişi bazına indirgeme burada YAPILMAZ; <see cref="PeriodReportBuilder"/>
     /// yapar (GroupId ile mükerrer kişi birleştirme).
+    ///
+    /// <para>Bekleyen yönlendirmeli kopyanın emekli yerel adı (göç 055, <c>"&lt;ad&gt;#&lt;Id&gt;"</c>) satıra özgün
+    /// adıyla girer (<see cref="CustomerIdentity.UnretiredUsernameOf"/>, bütün dal düzeltmesi madde 71): rapor
+    /// <c>Username</c>'i yalnız gösterir (hesap sütunu, adsız kişinin etiketi); YouTube'da kanal kimliği tanıtıcıya
+    /// ancak özgün hâliyle çevrilir. Kişi anahtarı GroupId/CustomerId'dir, addan etkilenmez.</para>
     /// </summary>
     public IReadOnlyList<PeriodAccountRow> GetPeriodAccountRows(long fromUnix, long toUnix)
     {
         using var conn = _factory.Open();
+        return ReadPeriodAccountRows(conn, null, fromUnix, toUnix);
+    }
+
+    /// <summary>
+    /// Dönem raporunun iki okuması, dönem satırları (<see cref="GetPeriodAccountRows"/>) ve şirket adına fatura adayları
+    /// (<see cref="GetPeriodInvoiceCandidates"/>), AYNI SQLite görüntüsünden: tek ertelenmiş okuma işlemi (yazma kilidi
+    /// almaz; WAL'da yazarı bekletmez). Ayrı bağlantılarla okunsalardı araya giren bir yazım (senkronla gelen grup
+    /// değişikliği, başka bilgisayarın iptal ettiği etiket) satırlardaki kişiyi adaylarda bulunmaz kılar; kişi bloksuz
+    /// sayılır, şirket müşterisine varsayılan TCKN'li bireysel e-Fatura satırı yazılırdı. Ekran bunu okur.
+    /// </summary>
+    public (IReadOnlyList<PeriodAccountRow> Rows, IReadOnlyList<InvoiceBlockCandidate> Candidates)
+        GetPeriodReportSource(long fromUnix, long toUnix)
+    {
+        using var conn = _factory.Open();
+        using var tx = conn is Microsoft.Data.Sqlite.SqliteConnection sqlite
+            ? sqlite.BeginTransaction(deferred: true)
+            : conn.BeginTransaction();
+        var rows = ReadPeriodAccountRows(conn, tx, fromUnix, toUnix);
+        var candidates = ReadPeriodInvoiceCandidates(conn, tx, fromUnix, toUnix);
+        tx.Commit();
+        return (rows, candidates);
+    }
+
+    private static IReadOnlyList<PeriodAccountRow> ReadPeriodAccountRows(
+        IDbConnection conn, IDbTransaction? tx, long fromUnix, long toUnix)
+    {
         // Pozitif-parametreli record yerine DTO: SQLite aggregate kolonlarının
         // (COUNT/SUM) bildirilen tipi yok, Dapper ctor eşleştirmesinde byte[]'e
         // düşüyor. Property set'i tip dönüşümünü yapar — repo'nun diğer
         // rapor sorguları da bu kalıbı kullanıyor.
         var rows = conn.Query<PeriodAccountDto>(
-            @"SELECT c.Id            AS CustomerId,
+            $@"SELECT c.Id            AS CustomerId,
                      c.GroupId       AS GroupId,
                      l.Platform      AS Platform,
                      c.Username      AS Username,
@@ -944,17 +1001,87 @@ public sealed class LabelRepository
                      SUM(l.Price)    AS TotalAmount
               FROM Label l
               JOIN Customer c ON c.Id = l.CustomerId
-              WHERE l.PrintedAt >= @fromUnix AND l.PrintedAt < @toUnix
-                AND l.CancelledAt IS NULL
-                AND l.IsTentativeBackup = 0
+              WHERE {PeriodLabelFilter}
               GROUP BY l.CustomerId, l.Platform, date(l.PrintedAt, 'unixepoch', 'localtime')
               ORDER BY SUM(l.Price) DESC",
-            new { fromUnix, toUnix }).ToList();
+            new { fromUnix, toUnix }, tx).ToList();
 
         return rows.Select(r => new PeriodAccountRow(
-            r.CustomerId, r.GroupId, r.Platform, r.Username, r.DisplayName,
+            r.CustomerId, r.GroupId, r.Platform, CustomerIdentity.UnretiredUsernameOf(r.Username, r.CustomerId), r.DisplayName,
             r.FullName, r.Tckn, r.Phone, r.Address, r.City, r.District, r.Email,
             r.LastSeenAt, r.Day, r.LastPrintedAt, r.OrderCount, r.TotalAmount)).ToList();
+    }
+
+    /// <summary>
+    /// Dönem raporunun etiket süzgeci; <see cref="GetPeriodAccountRows"/> ile <see cref="GetPeriodInvoiceCandidates"/>
+    /// aynı alışverişleri görsün diye tek metin: [<c>@fromUnix</c>, <c>@toUnix</c>) aralığında basılmış, iptal edilmemiş,
+    /// geçici yedek olmayan etiket (takma ad <c>l</c>).
+    /// </summary>
+    private const string PeriodLabelFilter =
+        @"l.PrintedAt >= @fromUnix AND l.PrintedAt < @toUnix
+                AND l.CancelledAt IS NULL
+                AND l.IsTentativeBackup = 0";
+
+    /// <summary>
+    /// Dönem raporunun şirket adına fatura adayları (spec 2026-12-23 §8; <see cref="InvoiceBlockRule"/>): dönemde
+    /// alışverişi olan satırların (<see cref="GetPeriodAccountRows"/>'un süzgeci, <see cref="PeriodLabelFilter"/>)
+    /// kişilerinin silinmemiş BÜTÜN satırları, dönemde etiketi olmayanlar dahil. Formu Instagram'la doldurup telefonla
+    /// aynı gruba düşmüş TikTok hesabından alışveriş yapan müşterinin bloğu Instagram satırındadır. Her aday bloğu (vergi
+    /// nosu boşsa null), damgası, Ad Soyad'ı (şahıs şirketinin faturadaki adı), kargo adresinin üç parçası ve e-postasıyla
+    /// (dönem satırlarında yokken kişinin adresi ve e-postası; formu hiç görmemiş TikTok satırında üçü de yoktur). Kişiye
+    /// indirgeme ve blok seçimi <see cref="PeriodReportBuilder.InvoicesByPerson"/>'ın işi. Tek sorgu; ekran satırlarla
+    /// aynı görüntüden okur (<see cref="GetPeriodReportSource"/>).
+    /// <list type="bullet">
+    /// <item>Kişi: dönem satırının kendisi ve dönem satırlarının boş olmayan <c>GroupId</c>'leriyle HAM eşitlikteki
+    ///   satırlar (<see cref="CustomerGroup"/>; SQL'de <c>TRIM</c> eşlemesi yok, gerekçe <see cref="PaymentPersonSql"/>'de).
+    ///   Raporun kişisini <see cref="PeriodReportBuilder.PersonKeyOf"/> belirler: yalnız boşluklu bir GroupId'nin
+    ///   getirdiği öbür satırlar kendi Id'leriyle anahtarlanır, sonucu değiştirmez.</item>
+    /// <item>Silinmiş (KVKK, <c>PurgedAt</c>) satır aday verilmez (<see cref="InvoiceBlockRule"/>'un çağıran sözleşmesi):
+    ///   boşaltılmış satırın kalan damgası kaldırma okunur, canlı satırlardaki bloğu gizlerdi. Silinmiş satırın
+    ///   alışverişi dönem satırlarında kalır, kişisinin canlı satırları okunur.</item>
+    /// </list>
+    /// </summary>
+    public IReadOnlyList<InvoiceBlockCandidate> GetPeriodInvoiceCandidates(long fromUnix, long toUnix)
+    {
+        using var conn = _factory.Open();
+        return ReadPeriodInvoiceCandidates(conn, null, fromUnix, toUnix);
+    }
+
+    private static IReadOnlyList<InvoiceBlockCandidate> ReadPeriodInvoiceCandidates(
+        IDbConnection conn, IDbTransaction? tx, long fromUnix, long toUnix)
+    {
+        var rows = conn.Query<PeriodInvoiceCandidateDto>(
+            $@"WITH PeriodCustomer AS (
+                  SELECT DISTINCT c.Id, c.GroupId
+                  FROM Label l
+                  JOIN Customer c ON c.Id = l.CustomerId
+                  WHERE {PeriodLabelFilter})
+              SELECT c.Id AS CustomerId, c.GroupId, c.FullName,
+                     c.Address, c.City, c.District, c.Email,
+                     c.InvoiceTitle, c.InvoiceTaxNumber, c.InvoiceTaxOffice, c.InvoiceEInvoiceDeclared,
+                     c.InvoiceAddressSameAsShipping, c.InvoiceCity, c.InvoiceDistrict, c.InvoiceAddress,
+                     c.InvoiceChangedAt
+              FROM Customer c
+              WHERE c.PurgedAt IS NULL
+                AND (c.Id IN (SELECT Id FROM PeriodCustomer)
+                     OR c.GroupId IN (SELECT GroupId FROM PeriodCustomer WHERE GroupId <> ''))",
+            new { fromUnix, toUnix }, tx);
+
+        return rows.Select(r => new InvoiceBlockCandidate(
+                r.CustomerId,
+                r.GroupId,
+                InvoiceBlock.FromColumns(
+                    r.InvoiceTitle, r.InvoiceTaxNumber, r.InvoiceTaxOffice,
+                    CustomerRepository.Flag(r.InvoiceEInvoiceDeclared),
+                    CustomerRepository.Flag(r.InvoiceAddressSameAsShipping),
+                    r.InvoiceCity, r.InvoiceDistrict, r.InvoiceAddress),
+                r.InvoiceChangedAt,
+                FullName: r.FullName,
+                Address: r.Address,
+                City: r.City,
+                District: r.District,
+                Email: r.Email))
+            .ToList();
     }
 
     /// <summary>
@@ -964,7 +1091,7 @@ public sealed class LabelRepository
     /// durumuna bakmaz — operatör basmadan önce de toplam doğru olmalı çünkü
     /// dekont matcher yayın anında bunu kullanır.
     /// </summary>
-    public decimal GetCustomerSessionLabelTotal(string customerId, string sessionId)
+    public decimal GetCustomerSessionLabelTotalForRow(string customerId, string sessionId)
     {
         using var conn = _factory.Open();
         var total = conn.ExecuteScalar<decimal?>(
@@ -976,6 +1103,29 @@ public sealed class LabelRepository
                 AND IsShippingFee = 0",
             new { customerId, sessionId });
         return total ?? 0m;
+    }
+
+    /// <summary>
+    /// Satış hesabı kuralının girdisi (spec 2026-12-21 §7.2, <see cref="SaleAccountRule"/>): kişinin eylem üyelerinin
+    /// (<see cref="PersonSet.Action"/>) her biri için son etiketin <c>AddedAt</c>'i. İptal edilmiş, geçici yedek ve kargo
+    /// ücreti satırları sayılmaz; basılma durumuna bakılmaz. Sunucu aynası (sipariş <c>AddedAt</c>) aynı süzgeci uygular.
+    /// Etiketi olmayan üye sözlükte yoktur.
+    /// </summary>
+    public IReadOnlyDictionary<string, long> GetLastAddedAtByCustomer(PaymentPerson person)
+    {
+        var memberIds = person.IdsOf(PersonSet.Action);
+        if (memberIds.Count == 0) return new Dictionary<string, long>(StringComparer.Ordinal);
+        using var conn = _factory.Open();
+        return conn.Query<(string CustomerId, long AddedAt)>(
+                @"SELECT CustomerId, MAX(AddedAt)
+                  FROM Label
+                  WHERE CustomerId IN @memberIds
+                    AND CancelledAt IS NULL
+                    AND IsTentativeBackup = 0
+                    AND IsShippingFee = 0
+                  GROUP BY CustomerId",
+                new { memberIds })
+            .ToDictionary(r => r.CustomerId, r => r.AddedAt, StringComparer.Ordinal);
     }
 
     /// <summary>
@@ -1016,53 +1166,65 @@ public sealed class LabelRepository
     }
 
     /// <summary>
-    /// Kümülatif kargo PR-C/2 (2026-05-12): Bir müşterinin henüz herhangi bir
-    /// Shipment dosyasına bağlanmamış aktif Label'ları. ShipmentService payment
-    /// onayı sonrası bunları açık Shipment'a attach eder.
-    ///
-    /// Filter:
-    /// - ShipmentId IS NULL (henüz Shipment'a bağlanmadı)
-    /// - CancelledAt IS NULL (iptal edilmemiş)
-    /// - IsTentativeBackup = 0 (onaylanmamış backup'lar dahil edilmesin)
-    /// Cross-session: tüm yayınlardaki açık Label'lar.
+    /// Kişinin bağsız etiketleri (spec 2026-12-21 §7.1, §8; kümülatif kargo PR-C/2): henüz bir kargo dosyasına
+    /// bağlanmamış (<c>ShipmentId IS NULL</c>), iptal edilmemiş, geçici yedek olmayan etiketler; bütün yayınlar,
+    /// <c>AddedAt</c> sırası; verilen üye kümesinde. Üye Id'leri güncel kayıtlardır (kişi okuması yönlendirmeyi çözer, U12).
+    /// <see cref="PersonSet.Action"/> kargo bağlama ve havuzun kümesidir (gruplu kişide silinmiş üyenin etiketleri
+    /// dahil, A3); <see cref="PersonSet.Server"/> mod On'da sunucuya giden aday kümesi. Etiket hangi üyenin olduğunu
+    /// <see cref="Label.CustomerId"/> ile taşır; çağıran üye başına böler.
     /// </summary>
-    public IReadOnlyList<Label> GetUnattachedByCustomer(string customerId, DbWrite? write = null)
+    /// <param name="write">Doluysa çağıranın paketinde: üyelik okuması (<see cref="CustomerRepository.GetPerson"/>) ile
+    /// aynı işlem.</param>
+    public IReadOnlyList<Label> GetUnattachedByPerson(PaymentPerson person, PersonSet set, DbWrite? write = null)
     {
-        // U12: ödeme onayı akışı müşteri Id'sini ekranda açık kalmış bir karttan alabilir.
+        var memberIds = person.IdsOf(set);
+        if (memberIds.Count == 0) return [];
         var rows = _factory.Query<Row>(write,
             @"SELECT Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code,
                      Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsBackupPromoted, ParentLabelId, IsTentativeBackup, IsShippingFee, ShipmentId, SyncedAt, ProductId, ProductVariantId, Revision
               FROM Label
-              WHERE CustomerId = " + CustomerIdSql.Resolve("@customerId") + @"
+              WHERE CustomerId IN @memberIds
                 AND ShipmentId IS NULL
                 AND CancelledAt IS NULL
                 AND IsTentativeBackup = 0
               ORDER BY AddedAt",
-            new { customerId });
+            new { memberIds });
         return rows.Select(Map).ToList();
     }
 
-    /// <summary>Full lifetime label history (every session). Used by the customer
-    /// detail dialog when there's no active session to scope to.</summary>
-    public IReadOnlyList<CustomerLabelRow> GetByCustomer(string customerId)
+    /// <summary>
+    /// Verilen kargo dosyalarındaki etkin etiketlerin dosya ve müşteri başına sayısı (spec 2026-12-21 §9.2 hesap dökümü):
+    /// iptal edilmiş ve kargo ücreti satırları sayılmaz; etkin etiketi olmayan dosya satır vermez. Müşteri satırıyla
+    /// <c>LEFT JOIN</c>: müşteri yerelde henüz yoksa (mod On'da akış müşteri çekişinden önde olabilir) etiket düşmez, hesap
+    /// alanları boş gelir. Silinmiş (KVKK) müşteride <see cref="ShipmentAccountCount.Purged"/> işaretlidir ve ad ve adres
+    /// alanları hiç okunmaz (boş gelir); hesap metnini çağıran kurar.
+    /// </summary>
+    public IReadOnlyList<ShipmentAccountCount> CountActiveByShipmentAndCustomer(IReadOnlyCollection<string> shipmentIds)
     {
+        if (shipmentIds.Count == 0) return [];
         using var conn = _factory.Open();
-        var rows = conn.Query<(string Id, string SessionId, string MessageText, string? Code,
-                                decimal Price, long AddedAt, long? PrintedAt,
-                                long? CancelledAt, string? CancelReason)>(
-            @"SELECT Id, SessionId, MessageText, Code, Price, AddedAt, PrintedAt,
-                     CancelledAt, CancelReason
-              FROM Label
-              WHERE CustomerId=@customerId
-              ORDER BY AddedAt DESC",
-            new { customerId });
-
-        return rows
-            .Select(r => new CustomerLabelRow(
-                r.Id, r.SessionId, r.MessageText, r.Code, r.Price, r.AddedAt,
-                IsPrinted: r.PrintedAt is not null,
-                CancelledAt: r.CancelledAt,
-                CancelReason: r.CancelReason))
+        return conn.Query<ShipmentAccountCountRow>(
+                @"SELECT l.ShipmentId,
+                         l.CustomerId,
+                         c.Platform,
+                         CASE WHEN c.PurgedAt IS NULL THEN c.Username END    AS Username,
+                         CASE WHEN c.PurgedAt IS NULL THEN c.DisplayName END AS DisplayName,
+                         CASE WHEN c.PurgedAt IS NULL THEN c.FullName END    AS FullName,
+                         CASE WHEN c.PurgedAt IS NULL THEN 0 ELSE 1 END      AS Purged,
+                         COUNT(*)                                            AS LabelCount,
+                         CASE WHEN c.PurgedAt IS NULL THEN c.Address END     AS Address,
+                         CASE WHEN c.PurgedAt IS NULL THEN c.District END    AS District,
+                         CASE WHEN c.PurgedAt IS NULL THEN c.City END        AS City
+                  FROM Label l
+                  LEFT JOIN Customer c ON c.Id = l.CustomerId
+                  WHERE l.ShipmentId IN @shipmentIds
+                    AND l.CancelledAt IS NULL
+                    AND l.IsShippingFee = 0
+                  GROUP BY l.ShipmentId, l.CustomerId
+                  ORDER BY l.ShipmentId, l.CustomerId",
+                new { shipmentIds })
+            .Select(r => new ShipmentAccountCount(r.ShipmentId, r.CustomerId, r.Platform, r.Username, r.DisplayName,
+                r.FullName, r.Purged != 0, (int)r.LabelCount, r.Address, r.District, r.City))
             .ToList();
     }
 
@@ -1298,6 +1460,26 @@ public sealed class LabelRepository
         public decimal TotalAmount { get; init; }
     }
 
+    private sealed class PeriodInvoiceCandidateDto
+    {
+        public string CustomerId { get; init; } = "";
+        public string? GroupId { get; init; }
+        public string? FullName { get; init; }
+        public string? Address { get; init; }
+        public string? City { get; init; }
+        public string? District { get; init; }
+        public string? Email { get; init; }
+        public string? InvoiceTitle { get; init; }
+        public string? InvoiceTaxNumber { get; init; }
+        public string? InvoiceTaxOffice { get; init; }
+        public long? InvoiceEInvoiceDeclared { get; init; }
+        public long? InvoiceAddressSameAsShipping { get; init; }
+        public string? InvoiceCity { get; init; }
+        public string? InvoiceDistrict { get; init; }
+        public string? InvoiceAddress { get; init; }
+        public long? InvoiceChangedAt { get; init; }
+    }
+
     private sealed class PlatformBreakdownRow
     {
         public string Platform { get; init; } = "";
@@ -1305,9 +1487,60 @@ public sealed class LabelRepository
         public decimal TotalAmount { get; init; }
         public int UniqueCustomers { get; init; }
     }
+
+    private sealed class PersonLabelRow
+    {
+        public string Id { get; init; } = "";
+        public string SessionId { get; init; } = "";
+        public string CustomerId { get; init; } = "";
+        public string MessageText { get; init; } = "";
+        public string? Code { get; init; }
+        public decimal Price { get; init; }
+        public long AddedAt { get; init; }
+        public long? PrintedAt { get; init; }
+        public long? CancelledAt { get; init; }
+        public string? CancelReason { get; init; }
+        public string? Platform { get; init; }
+        public string? Username { get; init; }
+        public string? DisplayName { get; init; }
+        public string? FullName { get; init; }
+        public long Purged { get; init; }
+    }
+
+    private sealed class ShipmentAccountCountRow
+    {
+        public string ShipmentId { get; init; } = "";
+        public string CustomerId { get; init; } = "";
+        public string? Platform { get; init; }
+        public string? Username { get; init; }
+        public string? DisplayName { get; init; }
+        public string? FullName { get; init; }
+        public long Purged { get; init; }
+        public long LabelCount { get; init; }
+        public string? Address { get; init; }
+        public string? District { get; init; }
+        public string? City { get; init; }
+    }
 }
 
 public sealed record SessionTotals(int PrintedCount, decimal TotalAmount, int UniqueCustomers);
+
+/// <summary>Bir kargo dosyasında bir müşterinin etkin etiket sayısı (<see cref="LabelRepository.CountActiveByShipmentAndCustomer"/>,
+/// spec 2026-12-21 §9.2). Hesap alanları ham taşınır, metni App kurar. Müşteri satırı yerelde yoksa hesap alanları boş;
+/// <paramref name="Purged"/> ise (KVKK) ad ve adres alanları hiç okunmaz. Adres alanları kırmızı adres satırı içindir
+/// (§9.2, A5).</summary>
+public sealed record ShipmentAccountCount(
+    string ShipmentId,
+    string CustomerId,
+    string? Platform,
+    string? Username,
+    string? DisplayName,
+    string? FullName,
+    bool Purged,
+    int LabelCount,
+    string? Address = null,
+    string? District = null,
+    string? City = null);
 
 /// <summary>Kişinin basılmış toplamı (<see cref="LabelRepository.GetPrintedTotal"/>): katkısı olan etiketlerin fiyat
 /// toplamı ve Id'leri (Id sırasıyla).</summary>
@@ -1412,10 +1645,15 @@ public sealed record TopCustomer(
     string Username, string Platform, int LabelCount, decimal TotalAmount, string? DisplayName = null,
     string? CustomerId = null, decimal? PersonTotalAmount = null, string? FullName = null)
 {
-    public string Display => CustomerIdentity.NameOf(Platform, Username, DisplayName, FullName);
+    /// <summary>Bekleyen yönlendirmeli kopyanın emekli yerel adı (göç 055) özgün adıyla basılır
+    /// (<see cref="CustomerIdentity.UnretiredUsernameOf"/>); <c>Username</c> kimlik olarak emekli adı taşır (karta gidiş).</summary>
+    public string Display => CustomerIdentity.NameOf(Platform, CustomerIdentity.UnretiredUsernameOf(Username, CustomerId), DisplayName, FullName);
 }
 
-/// <summary>UI projection of a Label for the customer detail dialog.</summary>
+/// <summary>UI projection of a Label for the customer detail dialog. Kişi okumasında (spec 2026-12-21 §6) satır hangi
+/// üyenin olduğunu <paramref name="CustomerId"/> ve hesap alanlarıyla taşır; hesap metnini App kurar
+/// (<c>CustomerIdentityText.AccountText</c>). <paramref name="Purged"/> ise (KVKK) ad alanları boştur; müşteri satırı
+/// yerelde yoksa hesap alanlarının hepsi boştur.</summary>
 public sealed record CustomerLabelRow(
     string Id,
     string SessionId,
@@ -1425,7 +1663,13 @@ public sealed record CustomerLabelRow(
     long AddedAt,
     bool IsPrinted,
     long? CancelledAt = null,
-    string? CancelReason = null)
+    string? CancelReason = null,
+    string CustomerId = "",
+    string? Platform = null,
+    string? Username = null,
+    string? DisplayName = null,
+    string? FullName = null,
+    bool Purged = false)
 {
     public bool IsCancelled => CancelledAt.HasValue;
 }

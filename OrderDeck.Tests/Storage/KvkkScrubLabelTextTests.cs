@@ -14,7 +14,7 @@ namespace OrderDeck.Tests.Storage;
 
 /// <summary>
 /// KVKK metin boşaltması, yerel taraf (spec 2026-10-13 §9 "Ayar açıkken yerelde", §11 KVKK kararı; W2-02). Müşteri
-/// akışından inen silme (<see cref="CustomerRepository.RecordPurge(string, string, long, out bool, out int)"/>),
+/// akışından inen silme (<see cref="CustomerRepository.RecordPurge(string, string, long, out bool, out int, string)"/>),
 /// <c>SalesSyncState.ScrubOrderText = 1</c> iken o kimliğin BÜTÜN yerel etiketlerinde takma adı ve yorumu boşaltır:
 /// kendi oturumunda da, başka bilgisayardan inmiş <c>Authority = 'server'</c> oturumda da. Satır, CustomerId, kullanıcı
 /// adı, kod ve fiyat kalır; <c>SyncedAt</c>, <c>StockSyncedAt</c>, <c>Revision</c> ve <c>ServerVersion</c> değişmez

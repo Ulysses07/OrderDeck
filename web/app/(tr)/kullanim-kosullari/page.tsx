@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   description: `${BRAND} hizmet koşulları, lisans ve sorumluluk şartları.`,
 };
 
-const EFFECTIVE_DATE = '2026-12-25';
+const EFFECTIVE_DATE = '2027-01-01';
 
 export default function TermsTr() {
   return (

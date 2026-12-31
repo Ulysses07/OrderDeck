@@ -44,6 +44,9 @@ public sealed class PaymentOwnerRuleTests
     {
         "valid" => TestPhone.NewE164(),
         "invalid" => TestPhone.Digits(7),
+        // Sabit hat: E.164 biçimli ama abone 5 ile başlamaz. Sunucunun aynası (PersonRepresentativeRule) aynı sembolü
+        // aynı biçimde eşler; kayıt formunun normalizer'ı bunu geçerli sayardı (spec 2026-12-21 §5).
+        "landline" => "+90212" + TestPhone.Digits(7),
         "none" => null,
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "bilinmeyen telefon türü"),
     };

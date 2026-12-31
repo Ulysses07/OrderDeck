@@ -23,6 +23,12 @@ public static class AuditEvents
     // Shopper (müşteri app) silme talebi — elle işlenen KVKK akışı.
     public const string ShopperPurged = "shopper.purged";
 
+    // Panelden yanlış yazılmış adı düzelt (spec 2026-12-22 §13): yazım hatalı satırın gerçek hesaba birleştirilmesi ve
+    // takma adın "Kaldır"ı. Hedef AuditTargets.Customer + kiracı Id'si; işlemi yapan eleman ayrıntıdadır (sahipte boş).
+    // Ayrıntıya yalnız Id ve sayı girer: kullanıcı adı, telefon GİRMEZ.
+    public const string CustomerUsernameFix = "customer.username-fix";
+    public const string CustomerUsernameAliasRemoved = "customer.username-alias-removed";
+
     // Multi-operator (PR-5 Faz 1+2) — owner Customer'ın staff hesap CRUD'u.
     public const string OperatorInvited = "operator.invited";
     public const string OperatorDeleted = "operator.deleted";

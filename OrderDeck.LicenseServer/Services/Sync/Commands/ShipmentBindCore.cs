@@ -19,12 +19,14 @@ internal static class ShipmentBindCore
     /// damgası basılır: sürüm bir artar. Aynı kapsamda ardından <see cref="ShipmentDecisionCore.ApplyAsync"/> kargoya
     /// verirse dosya orada yeniden türetilir ve sürümü bir daha artar.
     /// </summary>
-    /// <param name="customer">Asıl müşteri (çözülmüş).</param>
+    /// <param name="customer">Asıl müşteri (çözülmüş); kişi kapsamında siparişlerin sahibi üye (dosya satırda kalır,
+    /// birleşik müşteri spec'i 2026-12-21 §7.1).</param>
     /// <param name="open">Müşterinin izlenen açık dosyaları, en yenisi başta. Açılan dosya başına eklenir: çağıranın
     /// havuz hesabı bu listeyi okur.</param>
     /// <param name="orders">Bağlanacak, kapsamın izlediği bağsız (<c>ShipmentId</c> boş) siparişler: çekirdek yalnız
-    /// hedefi türetir, bağı başka dosyadan alınan siparişin eski dosyasını türetmez (o, servisin K7 adımıdır). Boş olamaz
-    /// (boş kümede dosya açılmaz kararı çağıranın).</param>
+    /// hedefi türetir, bağı başka dosyadan alınan siparişin eski dosyasını türetmez (o, servisin K7 adımıdır). Boş olamaz:
+    /// boş dosya kuralı (§7.1) — sunucu bağlanacak siparişi olmayan üyeye dosya açmaz; boş kümede çağıran çekirdeği hiç
+    /// çağırmaz.</param>
     /// <param name="originReplicaId">Açılan dosyanın kaynak kopyası.</param>
     /// <returns>Siparişlerin bağlandığı dosya.</returns>
     public static async Task<Shipment> BindAsync(
@@ -36,6 +38,9 @@ internal static class ShipmentBindCore
         Guid originReplicaId,
         CancellationToken ct)
     {
+        if (orders.Count == 0)
+            throw new InvalidOperationException("Bağlanacak sipariş yokken dosya açılmaz (boş dosya kuralı).");
+
         var target = open.FirstOrDefault(s => s.AmountDerivedAt is not null);
         if (target is null)
         {

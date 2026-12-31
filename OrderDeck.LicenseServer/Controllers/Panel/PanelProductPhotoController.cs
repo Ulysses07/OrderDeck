@@ -6,6 +6,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.BroadcastPosts;
+using OrderDeck.LicenseServer.Services.Catalog;
 
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
@@ -25,11 +26,6 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 [Authorize(AuthenticationSchemes = "Bearer-Customer")]
 public sealed class PanelProductPhotoController : ControllerBase
 {
-    private const long MaxSizeBytes = 5 * 1024 * 1024;
-
-    private static readonly string[] AllowedContentTypes =
-        ["image/jpeg", "image/png", "image/webp"];
-
     private readonly LicenseDbContext _db;
     private readonly IBroadcastMediaStorage _storage;
 
@@ -73,10 +69,10 @@ public sealed class PanelProductPhotoController : ControllerBase
         var product = await FindAsync(productId, licenseId.Value, ct);
         if (product is null) return NotFound();
 
-        if (!IsAllowed(req.ContentType)) return UnsupportedType();
-        if (req.SizeBytes <= 0 || req.SizeBytes > MaxSizeBytes)
-            return Problem(title: "file-too-large",
-                detail: "Fotoğraf en çok 5 MB olabilir.", statusCode: 400);
+        if (!ProductPhotoRules.IsAllowedType(req.ContentType)) return UnsupportedType();
+        if (!ProductPhotoRules.IsAllowedSize(req.SizeBytes))
+            return Problem(title: ProductPhotoRules.TooLargeTitle,
+                detail: ProductPhotoRules.TooLargeDetail, statusCode: 400);
 
         var count = await _db.ProductPhotos.CountAsync(p => p.ProductId == productId, ct);
         if (count >= CatalogLimits.MaxProductPhotos)
@@ -111,10 +107,10 @@ public sealed class PanelProductPhotoController : ControllerBase
             return Problem(title: "object-not-found",
                 detail: "Yüklenen dosya depoda bulunamadı.", statusCode: 400);
 
-        if (!IsAllowed(info.ContentType)) return UnsupportedType();
-        if (info.SizeBytes <= 0 || info.SizeBytes > MaxSizeBytes)
-            return Problem(title: "file-too-large",
-                detail: "Fotoğraf en çok 5 MB olabilir.", statusCode: 400);
+        if (!ProductPhotoRules.IsAllowedType(info.ContentType)) return UnsupportedType();
+        if (!ProductPhotoRules.IsAllowedSize(info.SizeBytes))
+            return Problem(title: ProductPhotoRules.TooLargeTitle,
+                detail: ProductPhotoRules.TooLargeDetail, statusCode: 400);
 
         var existing = await _db.ProductPhotos
             .Where(p => p.ProductId == productId)
@@ -264,13 +260,10 @@ public sealed class PanelProductPhotoController : ControllerBase
     private static string Prefix(Guid licenseId, Guid productId)
         => BroadcastMediaKeys.ProductPhotoPrefix(licenseId, productId);
 
-    private static bool IsAllowed(string? contentType)
-        => contentType is not null
-           && AllowedContentTypes.Contains(contentType.Trim().ToLowerInvariant());
-
+    // Tür ve boyut kuralı ile metinleri kart doğmadan yükleme adresiyle ortak (ProductPhotoRules).
     private IActionResult UnsupportedType()
-        => Problem(title: "unsupported-media-type",
-            detail: "Yalnız JPEG, PNG ve WebP kabul ediliyor.", statusCode: 400);
+        => Problem(title: ProductPhotoRules.UnsupportedTypeTitle,
+            detail: ProductPhotoRules.UnsupportedTypeDetail, statusCode: 400);
 
     private Task<Product?> FindAsync(Guid id, Guid licenseId, CancellationToken ct)
         => _db.Products.FirstOrDefaultAsync(p => p.Id == id && p.LicenseId == licenseId, ct);

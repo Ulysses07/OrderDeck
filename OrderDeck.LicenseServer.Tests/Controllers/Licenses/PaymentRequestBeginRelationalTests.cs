@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Net;
 using FluentAssertions;
 using Microsoft.Data.SqlClient;
@@ -56,6 +58,7 @@ public sealed class PaymentRequestBeginRelationalTests : IAsyncLifetime
     {
         _factory.Hook.Disarm();
         _factory.Queries.Disarm();
+        _factory.Locked.Disarm();
         _kit.Sales.Client.Dispose();
         _factory.Dispose();
         return Task.CompletedTask;
@@ -328,6 +331,41 @@ public sealed class PaymentRequestBeginRelationalTests : IAsyncLifetime
         var expected = new[] { owner, sibling, purged }.Order(StringComparer.Ordinal).ToList();
         (await Kit.ReadAsync(resp)).Members.Should().Equal(expected);
         (await _kit.RecordAsync(recordId))!.Members.Select(m => m.WpfCustomerId).Should().BeEquivalentTo(expected);
+    }
+
+    /// <summary>
+    /// Kişi kilit altında yeniden kurulurken (müşteri satırı kilidi, yazım düzeltmesi spec 2026-12-22 §10) iki denemede de
+    /// kilitlenmemiş bir asıl kayda varılır: ilk denemenin kilidinden sonra T, R'ye; ikincisinin kilidinden sonra R (ve düzleşen
+    /// T) S'ye birleştirilir (kanca her denemenin kilit altındaki ilk projeksiyon okumasından hemen önce, ayrı bağlamdan). Yeniden
+    /// deneme tükenir: 409 <c>members-stale</c>, kira yok. Uzantı (b) adımındakiyle aynı anlamdadır, sunucunun grubu
+    /// (spec 2026-10-13 §6.4-b; DTO <c>PaymentRequestProblem.Members</c>): S'nin grubundaki asıl kayıtlar, istemcinin asıl kayda
+    /// çözülmüş üyeleri değil.
+    /// </summary>
+    [Fact]
+    public async Task Yeniden_deneme_tukenince_members_stale_sunucu_grubunu_tasir()
+    {
+        var group = $"grp-{Guid.NewGuid():N}";
+        var wrong = await _kit.SeedProjectionAsync(null);
+        var real = await _kit.SeedProjectionAsync(null);
+        var final = await _kit.SeedProjectionAsync(group);
+        var sibling = await _kit.SeedProjectionAsync(group);
+        _factory.Locked.Enqueue(
+            () => _kit.MergeAsync(wrong, real),
+            async () =>
+            {
+                await _kit.MergeAsync(real, final);
+                await _kit.MergeAsync(wrong, final);
+            });
+
+        var resp = await _kit.BeginAsync(Kit.Body(Guid.NewGuid(), _pcA, wrong, [wrong]));
+
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict, await resp.Content.ReadAsStringAsync());
+        _factory.Locked.Fired.Should().Be(2, "iki deneme de kilit altında kilitlenmemiş bir asıl kayda vardı");
+        var problem = await SalesKit.ProblemAsync(resp);
+        problem.GetProperty("title").GetString().Should().Be("members-stale");
+        problem.GetProperty("members").EnumerateArray().Select(m => m.GetString())
+            .Should().BeEquivalentTo([final, sibling], "sunucunun grubu: istemcinin çözülmüş üyesi (yalnız S) değil");
+        (await _kit.RecordsAsync()).Should().BeEmpty();
     }
 
     /// <summary>
@@ -780,12 +818,64 @@ public sealed class PaymentRequestBeginRelationalTests : IAsyncLifetime
         /// <summary>Sıralı okuma kancası (<see cref="ReadQueryHook"/>): kurulmadıkça etkisiz.</summary>
         public ReadQueryHook Queries { get; } = new();
 
+        /// <summary>Denemenin kilit altındaki ilk projeksiyon okumasının kancası (<see cref="LockedReadHook"/>): kurulmadıkça
+        /// etkisiz.</summary>
+        public LockedReadHook Locked { get; } = new();
+
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
         };
 
         protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) =>
-            opt.AddInterceptors(Hook, Queries);
+            opt.AddInterceptors(Hook, Queries, Locked);
+    }
+
+    /// <summary>
+    /// <c>begin</c>'in her denemesi kendi işlemini açar, müşteri satırı kilitlerini ham komutla alır (EF kancası görmez) ve
+    /// kişiyi kilit altında yeniden kurar; o kurulumun ilk okuması işlemin ilk projeksiyon okumasıdır. Kanca her yeni işlemin ilk
+    /// projeksiyon okumasından hemen önce sıradaki eylemi bir kez koşturur (eylem başka bağlamdan yazar ve commit eder). İşlemsiz
+    /// (kilitsiz) okumalar ve eylemin kendi komutları tetiklemez.
+    /// </summary>
+    private sealed class LockedReadHook : DbCommandInterceptor
+    {
+        private readonly ConcurrentQueue<Func<Task>> _actions = new();
+        private DbTransaction? _last;
+        private bool _running;
+        private int _fired;
+
+        /// <summary>Koşan eylem sayısı.</summary>
+        public int Fired => Volatile.Read(ref _fired);
+
+        /// <summary>Eylemler sırayla, her yeni işlemde biri.</summary>
+        public void Enqueue(params Func<Task>[] actions)
+        {
+            foreach (var action in actions) _actions.Enqueue(action);
+        }
+
+        public void Disarm() => _actions.Clear();
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (!_running && command.Transaction is { } transaction && !ReferenceEquals(transaction, _last)
+                && command.CommandText.Contains("[WpfCustomerProjections]", StringComparison.Ordinal)
+                && _actions.TryDequeue(out var action))
+            {
+                _last = transaction;
+                _running = true;
+                try
+                {
+                    await action();
+                    Interlocked.Increment(ref _fired);
+                }
+                finally
+                {
+                    _running = false;
+                }
+            }
+            return result;
+        }
     }
 }

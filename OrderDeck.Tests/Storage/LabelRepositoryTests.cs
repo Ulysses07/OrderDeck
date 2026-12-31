@@ -412,14 +412,14 @@ public class LabelRepositoryTests
         repo.Insert(new Label("l2", "s1", "c-A", "instagram", "@ali",  "ceket", "C02", 250m, AddedAt: 200, PrintedAt: null));
         repo.Insert(new Label("l3", "s1", "c-B", "instagram", "@veli", "etek",  null,  150m, AddedAt: 150, PrintedAt: 160));
 
-        var rows = repo.GetByCustomer("c-A");
+        var rows = repo.GetByPerson(customerRepo.GetPerson("c-A"));
         rows.Should().HaveCount(2);
         rows[0].Id.Should().Be("l2");
         rows[0].IsPrinted.Should().BeFalse();
         rows[1].Id.Should().Be("l1");
         rows[1].IsPrinted.Should().BeTrue();
 
-        repo.GetByCustomer("c-X").Should().BeEmpty();
+        repo.GetByPerson(customerRepo.GetPerson("c-X")).Should().BeEmpty();
     }
 
     [Fact]

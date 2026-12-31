@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   description: `How ${BRAND} handles personal data — scope, retention, sharing, user rights.`,
 };
 
-const EFFECTIVE_DATE = '2026-12-25';
+const EFFECTIVE_DATE = '2027-01-01';
 
 /**
  * Effective date of the Turkish policy (web/app/(tr)/gizlilik-politikasi/page.tsx). The note below says the Turkish text
@@ -15,7 +15,7 @@ const EFFECTIVE_DATE = '2026-12-25';
  * translation of the Turkish text: change both together. If this translation ever lags behind again, the note must name
  * the sections that are not yet reflected here.
  */
-const TURKISH_EFFECTIVE_DATE = '2026-12-25';
+const TURKISH_EFFECTIVE_DATE = '2027-01-01';
 
 export default function PrivacyEn() {
   return (
@@ -129,6 +129,12 @@ export default function PrivacyEn() {
         </li>
         <li>Full name, email, phone (WhatsApp) number, and shipping address</li>
         <li>Optional Turkish national ID (T.C. Kimlik No) for invoicing (only if the buyer chooses to provide it)</li>
+        <li>
+          If &quot;Kurumsal&quot; (&quot;Corporate&quot;) is chosen as the invoice type, invoice details: company name
+          (trade name), tax ID number or, for a sole proprietorship, Turkish national ID number, tax office, the
+          buyer&apos;s statement that they are an e-invoice taxpayer if they tick it, and the billing address if it
+          differs from the shipping address
+        </li>
         <li>Explicit consent to receive informational messages via WhatsApp and/or SMS (checkboxes)</li>
         <li>
           The IP address and browser information at the time the form is submitted (for security and audit; the copy in
@@ -151,8 +157,11 @@ export default function PrivacyEn() {
         </li>
       </ul>
       <p>
-        The data is never shared with or sold to third parties for marketing. Messages are only sent through channels the
-        buyer has explicitly consented to, and the buyer may withdraw consent at any time.
+        The data is never shared with or sold to third parties for marketing. Invoice details are processed to issue the
+        invoice and deliver it to the buyer, to comply with the legal obligation arising from the invoice provisions of
+        the Tax Procedure Law. They are transferred to the broadcaster&apos;s e-invoice integrator and to the Turkish
+        Revenue Administration (Gelir İdaresi Başkanlığı). Messages are only sent through channels the buyer has
+        explicitly consented to, and the buyer may withdraw consent at any time.
       </p>
 
       <h3>1.4. Broadcasters&apos; bank account transactions (bank transfer/EFT matching)</h3>

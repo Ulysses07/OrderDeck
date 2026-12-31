@@ -74,7 +74,7 @@ public sealed class PanelShippingStepsController(
 
         var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
         if (license is not { } licenseId) return Ok(new ShippingStepListDto([]));
-        return Ok(await steps.ListAsync(licenseId, DateTimeOffset.UtcNow, ct));
+        return Ok(await steps.ListAsync(licenseId, DateTimeOffset.UtcNow, ct, Request.Headers.UserAgent.ToString()));
     }
 
     /// <summary>Sipariş seçme kartının adayları (sınıf özeti).</summary>
@@ -122,10 +122,10 @@ public sealed class PanelShippingStepsController(
         var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
         if (license is not { } licenseId) return NotFound();
 
+        var userAgent = Request.Headers.UserAgent.ToString();
         var input = new ShippingDecideInput(decision, stepVersion, request.ShipmentVersion, requestId,
-            tokens?.Select(t => new ShippingOrderToken(t.Id!.Value, t.Version!.Value)).ToList());
-        var reply = await decisions.DecideAsync(licenseId, stepId, input,
-            BankActor.From(User, Request.Headers.UserAgent.ToString()), ct);
+            tokens?.Select(t => new ShippingOrderToken(t.Id!.Value, t.Version!.Value)).ToList(), userAgent);
+        var reply = await decisions.DecideAsync(licenseId, stepId, input, BankActor.From(User, userAgent), ct);
         return reply.Kind switch
         {
             ShippingDecideKind.Ok => Ok(reply.Result),

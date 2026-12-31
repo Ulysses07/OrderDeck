@@ -2,6 +2,8 @@ using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
 namespace OrderDeck.LicenseServer.Tests.Domain;
@@ -110,6 +112,94 @@ public class WpfCustomerProjectionTests
         p.PurgedAt.Should().BeNull();
         p.Username.Should().Be("ayse");
     }
+
+    /// <summary>
+    /// KVKK silmesi fatura bloğunun sekiz değerini boşaltır (şahıs şirketinin vergi nosu TC kimlik nosudur, bölüm kişisel
+    /// veri gibi işlenir; spec 2026-12-23 §9-§10). Damgaya dokunmaz: öbür birimlerdeki bugünkü desen.
+    /// </summary>
+    [Fact]
+    public void ScrubPersonal_fatura_blogunu_bosaltir_damgayi_birakir()
+    {
+        var at = DateTimeOffset.UtcNow.AddDays(-1);
+        var p = new WpfCustomerProjection
+        {
+            Platform = "instagram", Username = "ornek_hesap",
+            InvoiceTitle = "Örnek Tekstil Ltd. Şti.", InvoiceTaxNumberProtected = $"CfDJ8{Guid.NewGuid():N}",
+            InvoiceTaxOffice = "Kadıköy", InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
+            InvoiceCity = "İzmir", InvoiceDistrict = "Bornova", InvoiceAddress = "Fatura Cd. 1", InvoiceChangedAt = at,
+        };
+
+        p.ScrubPersonal();
+
+        p.InvoiceTitle.Should().BeNull();
+        p.InvoiceTaxNumberProtected.Should().BeNull();
+        p.InvoiceTaxOffice.Should().BeNull();
+        p.InvoiceEInvoiceDeclared.Should().BeNull();
+        p.InvoiceAddressSameAsShipping.Should().BeNull();
+        p.InvoiceCity.Should().BeNull();
+        p.InvoiceDistrict.Should().BeNull();
+        p.InvoiceAddress.Should().BeNull();
+        p.InvoiceChangedAt.Should().Be(at, "ScrubPersonal damgaya dokunmaz");
+    }
+
+    /// <summary>
+    /// KVKK silmesinin liste çifti (spec 2026-12-23 §9): <see cref="WpfCustomerProjection.ScrubPersonal"/>'ın boşalttığı
+    /// değerler ile <see cref="CustomerSyncFields.WithoutScrubbedUnits"/>'in boşalttıkları aynı küme. Biri güncellenip öbürü
+    /// unutulursa silinmiş kaynaktaki "damgalı boş" o birimde bilinçli silme sayılır ve hedefin verisini siler (ya da
+    /// silinmesi gereken değer taşınır). Damgalar karşılaştırılmaz: ScrubPersonal onlara dokunmaz, WithoutScrubbedUnits
+    /// değerle birlikte boşaltır.
+    /// </summary>
+    [Fact]
+    public void ScrubPersonal_ve_WithoutScrubbedUnits_ayni_degerleri_bosaltir()
+    {
+        var at = DateTimeOffset.UtcNow.AddDays(-1);
+        var phone = TestPhone.NewE164();
+        var groupId = $"g-{Guid.NewGuid():N}";
+        var tckn = $"CfDJ8{Guid.NewGuid():N}";
+        var taxNumber = $"CfDJ8{Guid.NewGuid():N}";
+        WpfCustomerProjection Full() => new()
+        {
+            Platform = "instagram", Username = "ornek_hesap",
+            FullName = "Örnek Müşteri", FullNameChangedAt = at, DisplayName = "ornek_takma", DisplayNameChangedAt = at,
+            GroupId = groupId, GroupIdChangedAt = at,
+            Address = "Örnek Mah. 1", City = "İzmir", District = "Bornova", AddressChangedAt = at,
+            RecipientPaysActive = true, RecipientPaysChangedAt = at,
+            Phone = phone, PhoneChangedAt = at, Email = "ornek@example.test", EmailChangedAt = at,
+            TcknProtected = tckn, TcknChangedAt = at,
+            WhatsAppConsent = true, WhatsAppConsentChangedAt = at, SmsConsent = true, SmsConsentChangedAt = at,
+            IsBlacklisted = true, BlacklistReason = "sebep", BlacklistedAt = at, BlacklistChangedAt = at,
+            Notes = "not", NotesChangedAt = at,
+            InvoiceTitle = "Örnek Tekstil Ltd. Şti.", InvoiceTaxNumberProtected = taxNumber, InvoiceTaxOffice = "Kadıköy",
+            InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = true,
+            InvoiceCity = "Ankara", InvoiceDistrict = "Çankaya", InvoiceAddress = "Fatura Cd. 1", InvoiceChangedAt = at,
+        };
+        var synced = typeof(CustomerSyncFields).GetProperties().Select(p => p.Name).ToList();
+        var values = synced.Where(n => !n.EndsWith("ChangedAt", StringComparison.Ordinal)).ToList();
+        // Ön koşul: senkronlanan her alan dolu (yeni alan eklenip burada unutulursa test düşer, boş küme eşit görünmesin).
+        foreach (var name in synced)
+            IsEmpty(ProjectionValue(Full(), name)).Should().BeFalse($"ön koşul: {name} dolu");
+
+        var scrubbed = Full();
+        scrubbed.ScrubPersonal();
+        var byScrub = values.Where(n => IsEmpty(ProjectionValue(scrubbed, n))).ToList();
+        var without = CustomerSyncFields.From(Full()).WithoutScrubbedUnits();
+        var byWithout = values.Where(n => IsEmpty(typeof(CustomerSyncFields).GetProperty(n)!.GetValue(without))).ToList();
+
+        byScrub.Should().BeEquivalentTo(byWithout, "iki liste birlikte güncellenir");
+        byScrub.Should().Contain(new[]
+        {
+            nameof(WpfCustomerProjection.InvoiceTitle), nameof(WpfCustomerProjection.InvoiceTaxNumberProtected),
+            nameof(WpfCustomerProjection.InvoiceTaxOffice), nameof(WpfCustomerProjection.InvoiceEInvoiceDeclared),
+            nameof(WpfCustomerProjection.InvoiceAddressSameAsShipping), nameof(WpfCustomerProjection.InvoiceCity),
+            nameof(WpfCustomerProjection.InvoiceDistrict), nameof(WpfCustomerProjection.InvoiceAddress),
+        });
+    }
+
+    private static object? ProjectionValue(WpfCustomerProjection p, string name)
+        => typeof(WpfCustomerProjection).GetProperty(name)!.GetValue(p);
+
+    /// <summary>Boş değer: null ya da false (bayrağın boşu).</summary>
+    private static bool IsEmpty(object? value) => value is null or false;
 
     [Fact]
     public void MarkPurged_damgayi_vurur_ikinci_cagri_ilk_PurgedAt_tarihini_korur()

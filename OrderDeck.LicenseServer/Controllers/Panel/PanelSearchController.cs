@@ -2,6 +2,8 @@ using System.Security.Claims;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Returns;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -31,6 +33,14 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <para><b>Bölüm sınırı (Y13):</b> uç <c>customers</c> ister; müşteri satırları her zaman döner. Sipariş grubu
 /// <c>orders</c>, dekont grubu <c>payments</c> da açıksa aranır; kapalıysa sorgu çalışmaz, dizi boş döner. Sahip
 /// üç grubu alır. Kapsam bölümden bağımsızdır: hesabın bütün lisansları.</para>
+///
+/// <para><b>Kimlik kuralı (spec 2026-12-22 §7; plan Görev 14).</b> Müşteri isabetinin kimliği isabetin en yeni siparişinden
+/// okunur; o sipariş müşterinin asıl kaydına hedeflenen bir takma adın yazımını taşıyorsa (düzeltmenin R'ye taşıdığı T
+/// siparişi) kimlik asıl kaydınkidir (<see cref="UsernameIdentityRule"/>; istek başına tek takma ad sorgusu). Tanıtıcı o zaman
+/// liste ve kartın kuralıyla hesaplanır (<see cref="CustomerIdentity.HandleOf"/>, girdileri asıl kaydın görünen adı ve ad
+/// soyadı; <see cref="UsernameIdentityMap.ResolveWithNames"/>, kimlikle aynı eşleşmeden): YouTube kanal kimlikli R üç ekranda
+/// aynı <c>@handle</c>'la görünür. Eski yazımla arama taşınan siparişten R'yi bulur ve R'yi gösterir (spec §4, yan etki).
+/// Sipariş isabeti tarihî adını korur.</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/search")]
@@ -38,10 +48,12 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 public sealed class PanelSearchController : ControllerBase
 {
     private readonly LicenseDbContext _db;
+    private readonly UsernameIdentityRule _identityRule;
 
-    public PanelSearchController(LicenseDbContext db)
+    public PanelSearchController(LicenseDbContext db, UsernameIdentityRule identityRule)
     {
         _db = db;
+        _identityRule = identityRule;
     }
 
     public sealed record SearchResultDto(
@@ -106,20 +118,39 @@ public sealed class PanelSearchController : ControllerBase
         // In-memory provider tests için string.Contains kullanılır (server-
         // tarafı translation in-memory'de aynı semantik).
         // Müşteri koşulu iade aramasıyla ortak (ReturnQueries.MatchCustomer); lisans süzgeci burada.
-        // Tanıtıcı sorguda hesaplanmaz (GroupBy içinden çıkan satırlar): okunur, kural bellekte uygulanır.
-        var customers = (await _db.Orders
-                .Where(o => licenseIds.Contains(o.LicenseId))
-                .Where(ReturnQueries.MatchCustomer(term))
-                .GroupBy(o => new { o.CustomerId, o.Platform })
-                .Select(g => new CustomerHitDto(
-                    g.Key.CustomerId,
-                    g.OrderByDescending(o => o.UpdatedAt).First().Username,
-                    g.OrderByDescending(o => o.UpdatedAt).First().DisplayName,
-                    g.Key.Platform,
-                    null))
-                .Take(10)
-                .ToListAsync(ct))
-            .Select(c => c with { Handle = CustomerHandle.For(c.Platform, c.Username, c.DisplayName) })
+        // Tanıtıcı sorguda hesaplanmaz (GroupBy içinden çıkan satırlar): okunur, kural bellekte uygulanır. Kimlik
+        // kuralı (sınıf özeti) da bellekte, isabetin müşteri kimliğiyle; tanıtıcı kuralın sonucundan: kural uygulandıysa
+        // liste ve kartın kuralıyla, asıl kaydın görünen adı ve ad soyadından.
+        var customerHits = await _db.Orders
+            .Where(o => licenseIds.Contains(o.LicenseId))
+            .Where(ReturnQueries.MatchCustomer(term))
+            .GroupBy(o => new { o.CustomerId, o.Platform })
+            .Select(g => new CustomerHitDto(
+                g.Key.CustomerId,
+                g.OrderByDescending(o => o.UpdatedAt).First().Username,
+                g.OrderByDescending(o => o.UpdatedAt).First().DisplayName,
+                g.Key.Platform,
+                null))
+            .Take(10)
+            .ToListAsync(ct);
+        var identityRule = await _identityRule.LoadAsync(
+            licenseIds, customerHits.Select(c => c.CustomerId).ToList(), ct);
+        var customers = customerHits
+            .Select(c =>
+            {
+                var (platform, username, displayName, canonical) =
+                    identityRule.ResolveWithNames(c.CustomerId, c.Platform, c.Username, c.DisplayName);
+                var handle = canonical is { } names
+                    ? CustomerIdentity.HandleOf(platform, username, displayName, names.DisplayName, names.FullName)
+                    : CustomerHandle.For(platform, username, displayName);
+                return c with
+                {
+                    Username = username,
+                    DisplayName = displayName,
+                    Platform = platform,
+                    Handle = handle,
+                };
+            })
             .ToList();
 
         // ─── Orders by code or message ────────────────────────────────

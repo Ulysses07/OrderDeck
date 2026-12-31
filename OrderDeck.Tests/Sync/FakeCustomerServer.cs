@@ -38,7 +38,8 @@ namespace OrderDeck.Tests.Sync;
 /// sırası <see cref="Order"/> ile seçilir (EF Core önce değişenleri, sonra eklenenleri yazar; istemci
 /// sıraya bağlı olmamalı — U4). Ufuk = sıradaki rowversion (MIN_ACTIVE_ROWVERSION); imleç eksi ya da
 /// ufkun üstündeyse sayfa baştan + <c>CursorReset</c> (S11); boş sayfada <c>nextAfterSeq = afterSeq</c>;
-/// kopya satırı yalnız yönlendirme (S12); TCKN çözülemezse null (S13, <see cref="TcknUnreadable"/>).</para>
+/// kopya satırı yalnız yönlendirme (S12); TCKN çözülemezse null (S13, <see cref="TcknUnreadable"/>); fatura
+/// vergi nosu çözülemezse o satırın bloğu hiç gitmez, dokuz alan null (<see cref="InvoiceTaxNumberUnreadable"/>).</para>
 /// </summary>
 internal sealed class FakeCustomerServer : HttpMessageHandler
 {
@@ -53,8 +54,8 @@ internal sealed class FakeCustomerServer : HttpMessageHandler
         Reversed,
     }
 
-    /// <summary>Sunucudaki <c>WpfCustomerProjection</c>'ın senkronla ilgili kısmı. TCKN düz tutulur
-    /// (üretimde şifreli <c>TcknProtected</c>).</summary>
+    /// <summary>Sunucudaki <c>WpfCustomerProjection</c>'ın senkronla ilgili kısmı. TCKN ve fatura vergi nosu düz
+    /// tutulur (üretimde şifreli <c>TcknProtected</c>, <c>InvoiceTaxNumberProtected</c>).</summary>
     internal sealed class Row
     {
         public Guid Id;
@@ -79,17 +80,26 @@ internal sealed class FakeCustomerServer : HttpMessageHandler
         public bool IsBlacklisted; public string? BlacklistReason; public DateTimeOffset? BlacklistedAt;
         public DateTimeOffset? BlacklistChangedAt;
         public string? Notes; public DateTimeOffset? NotesChangedAt;
+        /// <summary>Fatura bloğu: sekiz parça tek birim, tek damga.</summary>
+        public string? InvoiceTitle; public string? InvoiceTaxNumber; public string? InvoiceTaxOffice;
+        public bool? InvoiceEInvoiceDeclared; public bool? InvoiceAddressSameAsShipping;
+        public string? InvoiceCity; public string? InvoiceDistrict; public string? InvoiceAddress;
+        public DateTimeOffset? InvoiceChangedAt;
 
         /// <summary>Sunucudaki <c>WpfCustomerProjection.IdentityKeyOf</c>: kırp, küçült, İ→i (ı'ya dokunmaz).</summary>
         public string IdentityKey => Username.Trim().ToLowerInvariant().Replace('İ', 'i');
 
-        /// <summary>Sunucu <c>ScrubPersonal</c>: kişisel birimlerin DEĞERLERİ boşalır, damgalar kalır.</summary>
+        /// <summary>Sunucu <c>ScrubPersonal</c>: kişisel birimlerin (fatura bloğu dahil) DEĞERLERİ boşalır, damgalar
+        /// kalır.</summary>
         public void ScrubPersonal()
         {
             FullName = null; DisplayName = null;
             Phone = null; Email = null; Tckn = null;
             Address = null; City = null; District = null;
             WhatsAppConsent = false; SmsConsent = false;
+            InvoiceTitle = null; InvoiceTaxNumber = null; InvoiceTaxOffice = null;
+            InvoiceEInvoiceDeclared = null; InvoiceAddressSameAsShipping = null;
+            InvoiceCity = null; InvoiceDistrict = null; InvoiceAddress = null;
         }
 
         public Row Clone() => (Row)MemberwiseClone();
@@ -118,6 +128,12 @@ internal sealed class FakeCustomerServer : HttpMessageHandler
 
     /// <summary>S13: TCKN anahtarı kayıp — akış TCKN'yi null verir, damga değişmez.</summary>
     public bool TcknUnreadable { get; set; }
+
+    /// <summary>Fatura vergi nosunun anahtarı kayıp (plan 2026-12-23 Görev 4, Review Focus 5): vergi nolu bloğu olan
+    /// satırın bloğu akışta HİÇ gelmez — dokuz alan null, damga dahil. TCKN'den farkı bilinçli: vergi nosuz damgalı
+    /// blok kaldırmadır, damgası eski ya da bloğu olmayan bilgisayar onu silme diye uygulardı. Bloğu olmayan
+    /// (kaldırılmış ya da hiç yazılmamış) satır olduğu gibi gider.</summary>
+    public bool InvoiceTaxNumberUnreadable { get; set; }
 
     /// <summary>Asıl kayda hiçbir şey yazılmayan geçici kökenli kopya gönderimi sayısı (S7).</summary>
     public int UntrustedAliasPushes { get; private set; }
@@ -289,7 +305,8 @@ internal sealed class FakeCustomerServer : HttpMessageHandler
 
     // ── tel biçimi: üretimdeki kayıtların kopyası (istemcinin DTO'ları değil) ─────────────
 
-    /// <summary><c>LicensesWpfCustomersSyncController.SyncItem</c> — <see cref="Format"/> varsayılanı 1 (M-3).</summary>
+    /// <summary><c>LicensesWpfCustomersSyncController.SyncItem</c> — <see cref="Format"/> varsayılanı 1 (M-3). Fatura
+    /// bloğunun dokuz alanı sonda ve varsayılanlı (vergi no düz).</summary>
     internal sealed record SyncItem(
         Guid Id, string? Platform, string? Username, string? FullName, string? Phone, string? Address,
         DateTimeOffset UpdatedAt,
@@ -306,13 +323,18 @@ internal sealed class FakeCustomerServer : HttpMessageHandler
         bool SmsConsent = false, DateTimeOffset? SmsConsentChangedAt = null,
         bool IsBlacklisted = false, string? BlacklistReason = null, DateTimeOffset? BlacklistedAt = null,
         DateTimeOffset? BlacklistChangedAt = null,
-        string? Notes = null, DateTimeOffset? NotesChangedAt = null);
+        string? Notes = null, DateTimeOffset? NotesChangedAt = null,
+        string? InvoiceTitle = null, string? InvoiceTaxNumber = null, string? InvoiceTaxOffice = null,
+        bool? InvoiceEInvoiceDeclared = null, bool? InvoiceAddressSameAsShipping = null,
+        string? InvoiceCity = null, string? InvoiceDistrict = null, string? InvoiceAddress = null,
+        DateTimeOffset? InvoiceChangedAt = null);
 
     internal sealed record SyncRequest(List<SyncItem>? Customers);
     internal sealed record SyncRedirect(Guid Id, Guid CanonicalId);
     internal sealed record SyncResponse(int Synced, int RetroactiveMatches, List<SyncRedirect> Redirects);
 
-    /// <summary><c>LicensesWpfCustomersPullController.WpfCustomerChangeItem</c>.</summary>
+    /// <summary><c>LicensesWpfCustomersPullController.WpfCustomerChangeItem</c> — fatura bloğunun dokuz alanı
+    /// <c>ChangeSeq</c>'ten önce ve varsayılansız (üretimdeki gibi; tel adla eşlenir).</summary>
     internal sealed record ChangeItem(
         Guid Id, string Platform, string Username, Guid? MergedIntoId, DateTimeOffset? PurgedAt,
         string? FullName, DateTimeOffset? FullNameChangedAt,
@@ -327,6 +349,9 @@ internal sealed class FakeCustomerServer : HttpMessageHandler
         bool SmsConsent, DateTimeOffset? SmsConsentChangedAt,
         bool IsBlacklisted, string? BlacklistReason, DateTimeOffset? BlacklistedAt, DateTimeOffset? BlacklistChangedAt,
         string? Notes, DateTimeOffset? NotesChangedAt,
+        string? InvoiceTitle, string? InvoiceTaxNumber, string? InvoiceTaxOffice,
+        bool? InvoiceEInvoiceDeclared, bool? InvoiceAddressSameAsShipping,
+        string? InvoiceCity, string? InvoiceDistrict, string? InvoiceAddress, DateTimeOffset? InvoiceChangedAt,
         long ChangeSeq,
         bool CreatedByShopper = false)
     {
@@ -338,6 +363,7 @@ internal sealed class FakeCustomerServer : HttpMessageHandler
             null, null, null, null, null, null,
             false, null, false, null,
             false, null, null, null, null, null,
+            null, null, null, null, null, null, null, null, null,
             changeSeq, CreatedByShopper: false);
     }
 
@@ -565,10 +591,14 @@ internal sealed class FakeCustomerServer : HttpMessageHandler
         && !string.IsNullOrWhiteSpace(c.Username) && c.Username.Length <= 128;
 
     /// <summary>Gelen öğenin birimleri (sunucu <c>FieldsOf</c>): TCKN kırpılır; 11 karakteri aşan TCKN
-    /// birimi HİÇ gelmemiş sayılır (değer de damga da düşer — S9).</summary>
+    /// birimi HİÇ gelmemiş sayılır (değer de damga da düşer — S9). Fatura vergi nosu da kırpılır; yalnız ASCII
+    /// rakam ve 10/11 hane değilse blok HİÇ gelmemiş sayılır (sekiz değer de damga da düşer; boş vergi no bozuk
+    /// değildir — damgalıysa kaldırmadır). "Kargo adresiyle aynı" false değilse fatura il, ilçe ve adresi boşalır.</summary>
     private static ServerSyncFields FieldsOf(SyncItem i)
     {
         var plain = string.IsNullOrWhiteSpace(i.Tckn) ? null : i.Tckn.Trim();
+        var taxNumber = string.IsNullOrWhiteSpace(i.InvoiceTaxNumber) ? null : i.InvoiceTaxNumber.Trim();
+        var invoiceMalformed = taxNumber is not null && !(taxNumber.Length is 10 or 11 && taxNumber.All(char.IsAsciiDigit));
         var fields = new ServerSyncFields
         {
             FullName = i.FullName, FullNameChangedAt = i.FullNameChangedAt,
@@ -584,8 +614,22 @@ internal sealed class FakeCustomerServer : HttpMessageHandler
             IsBlacklisted = i.IsBlacklisted, BlacklistReason = i.BlacklistReason,
             BlacklistedAt = i.BlacklistedAt, BlacklistChangedAt = i.BlacklistChangedAt,
             Notes = i.Notes, NotesChangedAt = i.NotesChangedAt,
+            InvoiceTitle = i.InvoiceTitle, InvoiceTaxNumber = taxNumber, InvoiceTaxOffice = i.InvoiceTaxOffice,
+            InvoiceEInvoiceDeclared = i.InvoiceEInvoiceDeclared, InvoiceAddressSameAsShipping = i.InvoiceAddressSameAsShipping,
+            InvoiceCity = i.InvoiceCity, InvoiceDistrict = i.InvoiceDistrict, InvoiceAddress = i.InvoiceAddress,
+            InvoiceChangedAt = i.InvoiceChangedAt,
         };
-        return plain is { Length: > 11 } ? fields with { Tckn = null, TcknChangedAt = null } : fields;
+        if (plain is { Length: > 11 }) fields = fields with { Tckn = null, TcknChangedAt = null };
+        if (invoiceMalformed)
+            return fields with
+            {
+                InvoiceTitle = null, InvoiceTaxNumber = null, InvoiceTaxOffice = null,
+                InvoiceEInvoiceDeclared = null, InvoiceAddressSameAsShipping = null,
+                InvoiceCity = null, InvoiceDistrict = null, InvoiceAddress = null, InvoiceChangedAt = null,
+            };
+        return fields.InvoiceAddressSameAsShipping == false
+            ? fields
+            : fields with { InvoiceCity = null, InvoiceDistrict = null, InvoiceAddress = null };
     }
 
     // ── akış (LicensesWpfCustomersPullController.Changes) ───────────────────────────────
@@ -605,10 +649,13 @@ internal sealed class FakeCustomerServer : HttpMessageHandler
         return new ChangesPage(items, items.Count == 0 ? afterSeq : items[^1].ChangeSeq, cursorReset);
     }
 
-    /// <summary>S12: kopya satırı yalnız yönlendirme; asıl kayıt tam alanlarıyla (TCKN çözülemezse null — S13).</summary>
-    private ChangeItem ToChange(Row p) => p.MergedIntoId is { } target
-        ? ChangeItem.Redirect(p.Id, p.Platform, p.Username, target, p.ChangeSeq)
-        : new ChangeItem(
+    /// <summary>S12: kopya satırı yalnız yönlendirme; asıl kayıt tam alanlarıyla (TCKN çözülemezse null — S13;
+    /// fatura vergi nosu çözülemezse bloğun dokuz alanı null, damga dahil — <see cref="InvoiceTaxNumberUnreadable"/>).</summary>
+    private ChangeItem ToChange(Row p)
+    {
+        if (p.MergedIntoId is { } target) return ChangeItem.Redirect(p.Id, p.Platform, p.Username, target, p.ChangeSeq);
+        var hideInvoice = InvoiceTaxNumberUnreadable && !string.IsNullOrWhiteSpace(p.InvoiceTaxNumber);
+        return new ChangeItem(
             p.Id, p.Platform, p.Username, p.MergedIntoId, p.PurgedAt,
             p.FullName, p.FullNameChangedAt,
             p.DisplayName, p.DisplayNameChangedAt,
@@ -622,8 +669,14 @@ internal sealed class FakeCustomerServer : HttpMessageHandler
             p.SmsConsent, p.SmsConsentChangedAt,
             p.IsBlacklisted, p.BlacklistReason, p.BlacklistedAt, p.BlacklistChangedAt,
             p.Notes, p.NotesChangedAt,
+            hideInvoice ? null : p.InvoiceTitle, hideInvoice ? null : p.InvoiceTaxNumber,
+            hideInvoice ? null : p.InvoiceTaxOffice,
+            hideInvoice ? null : p.InvoiceEInvoiceDeclared, hideInvoice ? null : p.InvoiceAddressSameAsShipping,
+            hideInvoice ? null : p.InvoiceCity, hideInvoice ? null : p.InvoiceDistrict,
+            hideInvoice ? null : p.InvoiceAddress, hideInvoice ? null : p.InvoiceChangedAt,
             p.ChangeSeq,
             p.CreatedByShopper);
+    }
 
     // ── form gönderimleri (/api/v1/me/form-submissions) ─────────────────────────────────
 

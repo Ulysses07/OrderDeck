@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -18,21 +19,32 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 
 /// <summary>Müşteri kartının satış işlemleri okuması. Mod Off'ta <c>ModeOn=false</c> ve boş liste.</summary>
 /// <param name="ModeOn">Lisansın satış senkronu On: sunucu satırların yazıcısıdır.</param>
-/// <param name="OffBroadcastReady">"Ürün ekle" açık (<see cref="OffBroadcastGate"/>).</param>
+/// <param name="OffBroadcastReady">"Ürün ekle" açık (<see cref="OffBroadcastGate"/>). Nedeni okumayan eski panel için
+/// kalır.</param>
 /// <param name="Orders">İptal edilebilir satırlar, en yenisi önde; en çok <see cref="UnshippedCancellation.MaxOrders"/>.</param>
 /// <param name="LiveOrderCount">Canlı ya da devrediliyor yayındaki, aksi hâlde iptal edilebilir satır sayısı; bunlar
 /// listede değil, masaüstünden iptal edilir.</param>
 /// <param name="Truncated">Uygun satır <see cref="UnshippedCancellation.MaxOrders"/>'ı aşıyor; liste en yenileri.</param>
+/// <param name="OffBroadcastReason">"Ürün ekle" kapalıyken nedeni (<see cref="OffBroadcastGate.NotReadyReasonAsync"/>:
+/// <c>sales-sync-off</c>, <c>desktop-version-pending</c>, <c>not-enabled-for-license</c>); açıkken null. Eklemeli ve
+/// sonda: panel cümleyi bu koddan seçer, bilinmeyen kodu nötr cümleyle gösterir.</param>
+/// <param name="SaleCustomerId">Kişinin satış hesabı ("N" hex, <see cref="SaleAccountRule"/>; birleşik müşteri spec'i
+/// 2026-12-21 §7.2): panel "Ürün ekle"yi bu kimliğin yoluna gönderir. Yalnız mod On'da; mod Off'ta alan yok.</param>
 public sealed record SalesActionsDto(
     bool ModeOn,
     bool OffBroadcastReady,
     IReadOnlyList<CancellableOrderDto> Orders,
     int LiveOrderCount,
-    bool Truncated);
+    bool Truncated,
+    string? OffBroadcastReason,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SaleCustomerId = null);
 
 /// <summary>Kargoya çıkmamış, devredilmiş yayındaki satır. <c>Version</c> toplu iptalde aynen geri gönderilir.</summary>
 /// <param name="ShipmentStatus">Bağlı dosyanın durumu küçük harfle (<c>pending</c>, <c>held</c>,
 /// <c>recipientpays</c>); bağsızsa null.</param>
+/// <param name="Handle">Kişinin birden çok hesabı varsa satırın hesabının tanıtıcısı
+/// (<see cref="CustomerIdentity.HandleOf"/>; silinmiş üyede <see cref="CustomerIdentity.PurgedText"/>); tek hesapta alan
+/// yok.</param>
 public sealed record CancellableOrderDto(
     Guid Id,
     int Version,
@@ -43,14 +55,15 @@ public sealed record CancellableOrderDto(
     bool Printed,
     string? SessionTitle,
     bool OffBroadcast,
-    string? ShipmentStatus);
+    string? ShipmentStatus,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Handle = null);
 
 /// <summary>
 /// Satış için dar ürün (<c>sale-products</c>): "Ürün ekle"nin ihtiyacı kadar. Maliyet, raf, kategori ve barkod yok.
 /// </summary>
 /// <param name="Price">Katalog fiyatı (<see cref="Product.DefaultPrice"/>); öneridir, satırda değiştirilebilir.</param>
 /// <param name="CoverUrl">Katalog listesindekiyle aynı kapak adresi; fotoğrafsız üründe null.</param>
-/// <param name="Variants">Etkin varyantlar, eksen değerine göre sıralı; eksensiz üründe boş.</param>
+/// <param name="Variants">Etkin varyantlar, beden sırasıyla (<c>SizeOrder</c>); eksensiz üründe boş.</param>
 /// <param name="MatchedVariantId">Sorgu bu varyantın barkoduna tam eşit; değilse null.</param>
 public sealed record SaleProductDto(
     Guid Id,
@@ -133,17 +146,20 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
 
     private readonly LicenseDbContext _db;
     private readonly CustomerIdResolver _customerIds;
+    private readonly PersonScopeReader _people;
     private readonly OffBroadcastOptions _offBroadcast;
     private readonly IBroadcastMediaStorage _storage;
     private readonly SalesCommandService _commands;
     private readonly ILogger<PanelOffBroadcastSalesController> _log;
 
     public PanelOffBroadcastSalesController(
-        LicenseDbContext db, CustomerIdResolver customerIds, IOptions<OffBroadcastOptions> offBroadcast,
-        IBroadcastMediaStorage storage, SalesCommandService commands, ILogger<PanelOffBroadcastSalesController> log)
+        LicenseDbContext db, CustomerIdResolver customerIds, PersonScopeReader people,
+        IOptions<OffBroadcastOptions> offBroadcast, IBroadcastMediaStorage storage, SalesCommandService commands,
+        ILogger<PanelOffBroadcastSalesController> log)
     {
         _db = db;
         _customerIds = customerIds;
+        _people = people;
         _offBroadcast = offBroadcast.Value;
         _storage = storage;
         _commands = commands;
@@ -151,10 +167,16 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
     }
 
     /// <summary>
-    /// Kişinin (asıl ve kopya kayıtları) iptal edilebilir BÜTÜN satırları (<see cref="UnshippedCancellation.IsEligible"/>;
-    /// kartın son 20 siparişi yetmez), en yenisi önde, en çok <see cref="UnshippedCancellation.MaxOrders"/>; canlı ve
-    /// devrediliyor yayındakiler yalnız sayılır. "Ürün ekle" hazırlığı da buradan okunur. Sürümler iptalde geri
-    /// gönderildiği için yanıt önbelleğe alınmaz.
+    /// Kişinin iptal edilebilir BÜTÜN satırları (<see cref="UnshippedCancellation.IsEligible"/>; kartın son 20 siparişi
+    /// yetmez), en yenisi önde, en çok <see cref="UnshippedCancellation.MaxOrders"/>; canlı ve devrediliyor yayındakiler
+    /// yalnız sayılır. "Ürün ekle" hazırlığı ve kapalıysa nedeni de buradan okunur. Sürümler iptalde geri gönderildiği
+    /// için yanıt önbelleğe alınmaz.
+    ///
+    /// <para><b>Kişi</b> (birleşik müşteri spec'i 2026-12-21 §7.2, §8): <see cref="PersonScopeReader"/> ile; satırlar
+    /// kişinin eylem sipariş anahtarlarından (<see cref="PersonScope.ActionOrderKeys"/>: bütün üyeler, gruplu kişide
+    /// silinmişler dahil, A3, ve kopyaları). Birden çok hesaplı kişide her satır hesabının tanıtıcısını taşır. Yanıtın
+    /// <c>saleCustomerId</c>'si kişinin satış hesabıdır (<see cref="SaleAccountRule"/>). Anahtar kapalıyken
+    /// (<c>CustomerPersonScope:Enabled=false</c>) kişi bugünkü gibi asıl kayıt ve kopyalarıdır.</para>
     /// </summary>
     [HttpGet("{customerId}/sales-actions")]
     [PanelAccess(PanelSection.Orders)]
@@ -176,24 +198,36 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
             .Select(l => l.SalesSyncMode)
             .SingleAsync(ct);
         if (mode != SalesSyncMode.On)
-            return Ok(new SalesActionsDto(false, false, [], 0, false));
+            return Ok(new SalesActionsDto(false, false, [], 0, false, OffBroadcastGate.SalesSyncOff));
 
-        var ready = await OffBroadcastGate.IsReadyAsync(_db, licenseId, _offBroadcast, ct);
+        var notReady = await OffBroadcastGate.NotReadyReasonAsync(_db, licenseId, _offBroadcast, ct);
 
-        var copies = await _customerIds.CopiesOfAsync(licenseId, [canonicalId], ct);
-        var person = copies.Prepend(canonicalId).Select(id => id.ToString("N")).ToList();
-        var candidates = UnshippedCancellation.Candidates(_db, licenseId, person).AsNoTracking();
+        var person = await _people.ReadAsync(licenseId, canonicalId.ToString("N"), ct);
 
-        var liveOrderCount = await candidates.CountAsync(o => o.Session!.ReleasedAt == null, ct);
+        // Anahtarlar PersonScopeReader.LoadChunk'lık parçalarla (SQL Server'ın parametre sınırı); her parçadan en yeni
+        // MaxOrders + 1 satır, birleşimde yine en yeniler.
+        var liveOrderCount = 0;
+        var rows = new List<Order>();
+        foreach (var chunk in person.ActionOrderKeys.Chunk(PersonScopeReader.LoadChunk).Select(c => c.ToList()))
+        {
+            var candidates = UnshippedCancellation.Candidates(_db, licenseId, chunk).AsNoTracking();
+            liveOrderCount += await candidates.CountAsync(o => o.Session!.ReleasedAt == null, ct);
 
-        // Kırpılma sayımı Candidates ile IsEligible'ın devredilmiş satırlarda eşdeğer olmasına dayanır (bkz. Candidates).
-        var rows = await candidates
-            .Where(o => o.Session!.ReleasedAt != null)
-            .Include(o => o.Session)
+            // Kırpılma sayımı Candidates ile IsEligible'ın devredilmiş satırlarda eşdeğer olmasına dayanır (bkz. Candidates).
+            rows.AddRange(await candidates
+                .Where(o => o.Session!.ReleasedAt != null)
+                .Include(o => o.Session)
+                .OrderByDescending(o => o.AddedAt)
+                .ThenByDescending(o => o.Id)
+                .Take(UnshippedCancellation.MaxOrders + 1)
+                .ToListAsync(ct));
+        }
+        rows = rows
+            .DistinctBy(o => o.Id)
             .OrderByDescending(o => o.AddedAt)
             .ThenByDescending(o => o.Id)
             .Take(UnshippedCancellation.MaxOrders + 1)
-            .ToListAsync(ct);
+            .ToList();
 
         var shipmentIds = rows.Where(o => o.ShipmentId != null).Select(o => o.ShipmentId!.Value).Distinct().ToList();
         var shipments = shipmentIds.Count == 0
@@ -207,6 +241,11 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
             .Where(x => UnshippedCancellation.IsEligible(x.Order, x.Order.Session, x.Shipment))
             .ToList();
 
+        // Birden çok hesaplı kişide satırın hesabı; tek hesapta tel biçimi bugünkü gibi (alan yok).
+        var handles = person.ActionMembers.Count > 1 ? await HandlesAsync(licenseId, person, ct) : null;
+        var saleCustomerId = SaleAccountRule.Pick(
+            person, await SaleAccountRule.LastOrderAtByMemberAsync(_db, licenseId, person, ct), person.CanonicalKey);
+
         var orders = eligible
             .Take(UnshippedCancellation.MaxOrders)
             .Select(x => new CancellableOrderDto(
@@ -219,15 +258,42 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
                 x.Order.PrintedAt is not null,
                 x.Order.Session!.Title,
                 x.Order.Session.OffBroadcastDay is not null,
-                x.Shipment?.Status.ToString().ToLowerInvariant()))
+                x.Shipment?.Status.ToString().ToLowerInvariant(),
+                handles is not null && person.MemberOf(x.Order.CustomerId) is { } owner
+                    ? handles.GetValueOrDefault(owner)
+                    : null))
             .ToList();
 
         return Ok(new SalesActionsDto(
             ModeOn: true,
-            OffBroadcastReady: ready,
+            OffBroadcastReady: notReady is null,
             Orders: orders,
             LiveOrderCount: liveOrderCount,
-            Truncated: eligible.Count > UnshippedCancellation.MaxOrders));
+            Truncated: eligible.Count > UnshippedCancellation.MaxOrders,
+            OffBroadcastReason: notReady,
+            SaleCustomerId: saleCustomerId));
+    }
+
+    /// <summary>
+    /// Kişinin eylem üyelerinin tanıtıcıları, üyenin "N" hex'iyle (<see cref="PersonScope.MemberOf"/>'un değeri).
+    /// Silinmiş üyede <see cref="CustomerIdentity.PurgedText"/>: kimlik alanları okunsa da taşınmaz.
+    /// </summary>
+    private async Task<IReadOnlyDictionary<string, string?>> HandlesAsync(
+        Guid licenseId, PersonScope person, CancellationToken ct)
+    {
+        var ids = person.ActionMembers
+            .Select(k => Guid.TryParseExact(k, "N", out var id) ? id : (Guid?)null)
+            .OfType<Guid>()
+            .ToList();
+        var result = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var chunk in ids.Chunk(PersonScopeReader.LoadChunk).Select(c => c.ToList()))
+            foreach (var p in await _db.WpfCustomerProjections.AsNoTracking()
+                         .Where(p => p.LicenseId == licenseId && chunk.Contains(p.Id))
+                         .Select(p => new { p.Id, p.Platform, p.Username, p.DisplayName, p.FullName, p.PurgedAt })
+                         .ToListAsync(ct))
+                result[p.Id.ToString("N")] = CustomerIdentity.HandleOrPurged(
+                    p.PurgedAt is not null, p.Platform, p.Username, null, p.DisplayName, p.FullName);
+        return result;
     }
 
     /// <summary>
@@ -274,9 +340,7 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
             ? []
             : await _db.ProductVariants.AsNoTracking()
                 .Where(v => v.LicenseId == licenseId && withAxes.Contains(v.ProductId) && v.IsActive)
-                .Select(v => new SaleVariantRow(
-                    v.Id, v.ProductId, v.Axis1Value, v.Axis2Value, v.Axis1ValueNorm, v.Axis2ValueNorm,
-                    v.Barcode == term))
+                .Select(v => new SaleVariantRow(v.Id, v.ProductId, v.Axis1Value, v.Axis2Value, v.Barcode == term))
                 .ToListAsync(ct);
         var byProduct = variants.ToLookup(v => v.ProductId);
 
@@ -284,11 +348,9 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
 
         return Ok(products.Select(p =>
         {
-            // Ürün kartının sırası: normalleştirilmiş eksen değerleri, kültürden bağımsız ordinal.
-            var own = byProduct[p.Id]
-                .OrderBy(v => v.Axis1Norm, StringComparer.Ordinal)
-                .ThenBy(v => v.Axis2Norm, StringComparer.Ordinal)
-                .ToList();
+            // Ürün kartının sırası: SizeOrder'ın tek beden kuralı (küçükten büyüğe; önce 1. eksen, sonra 2. eksen,
+            // eşitlikte kimlik), bellekte ve kültürden bağımsız.
+            var own = SizeOrder.Sort(byProduct[p.Id], v => v.Axis1Value, v => v.Axis2Value, v => v.Id).ToList();
             return new SaleProductDto(
                 p.Id, p.Code, p.Name, p.DefaultPrice, covers.GetValueOrDefault(p.Id), p.Axis1Name, p.Axis2Name,
                 own.Select(v => new SaleVariantDto(v.Id, v.Axis1Value, v.Axis2Value)).ToList(),
@@ -436,6 +498,5 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
 
     /// <summary>Satış aramasının okuduğu varyant alanları; barkodun kendisi okunmaz, yalnız sorguya eşitliği.</summary>
     private sealed record SaleVariantRow(
-        Guid Id, Guid ProductId, string? Axis1Value, string? Axis2Value, string Axis1Norm, string Axis2Norm,
-        bool Scanned);
+        Guid Id, Guid ProductId, string? Axis1Value, string? Axis2Value, bool Scanned);
 }

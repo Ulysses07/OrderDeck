@@ -564,6 +564,18 @@ public class PanelProductVariantsControllerTests : IClassFixture<ApiFactory>
         (await TitleAsync(resp)).Should().Be("duplicate-in-batch");
     }
 
+    // i küçükten tarama: (0,3) çifti (1,2)'den önce bulunur
+    [Fact]
+    public async Task Bulk_duplicate_keeps_its_exact_title_and_text()
+    {
+        var (client, _) = await SeedAsync();
+        var product = await CreateProductAsync(client, "Örnek Elbise", axis1Name: "Renk", axis1Role: 1);
+        var items = new[] { "Siyah", "Mavi", "mavi", " siyah " }.Select(v => new { axis1Value = v, isActive = true });
+        var resp = await client.PostAsJsonAsync($"/api/panel/products/{product.Id}/variants/bulk", new { items });
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        ((await TitleAsync(resp)), (await DetailAsync(resp))).Should().Be(("duplicate-in-batch", "'siyah' listede birden fazla kez var."));
+    }
+
     [Fact]
     public async Task Bulk_rejects_a_row_that_already_exists()
     {

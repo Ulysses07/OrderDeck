@@ -25,6 +25,11 @@ public enum IntakeApplyMode
 /// <param name="Ambiguous">Yazılan ad birden çok müşteriyle eşleşti: hiçbiri seçilmedi, işlem yapılmamalı.</param>
 public readonly record struct TypedHandleMatch(Customer? Customer, bool Ambiguous);
 
+/// <summary>Bir kişinin "Basılanlar" arama terimleri (<see cref="CustomerRepository.GetPersonSearchTerms"/>).</summary>
+/// <param name="Texts">Canlı üyelerin kullanıcı adı, ad soyadı ve görünen adı (boşlar hariç).</param>
+/// <param name="Phones">Canlı üyelerin <see cref="PhoneNormalizer.NormalizeTr"/> telefonları (geçersizler hariç).</param>
+public sealed record PersonSearchTerms(IReadOnlyList<string> Texts, IReadOnlyList<string> Phones);
+
 public sealed class CustomerRepository
 {
     private readonly IDbConnectionFactory _factory;
@@ -37,6 +42,9 @@ public sealed class CustomerRepository
     /// açılan satırın öbüründen temizlenmemesi demek olurdu.
     ///
     /// Neyin KALDIĞI ve gerekçesi <see cref="ScrubPersonalData"/>'da yazılı.
+    ///
+    /// <para>Şirket adına fatura bloğu (göç 056; spec 2026-12-23 §9, §10: kişisel veri gibi işlenir) sekiz parçasıyla
+    /// boşalır; damgası (<c>InvoiceChangedAt</c>) öbür birimlerin damgaları gibi kalır.</para>
     /// </summary>
     private const string ScrubAssignments = @"
         DisplayName     = '[Silindi]',
@@ -49,7 +57,15 @@ public sealed class CustomerRepository
         Tckn            = NULL,
         AvatarUrl       = NULL,
         WhatsAppConsent = 0,
-        SmsConsent      = 0";
+        SmsConsent      = 0,
+        InvoiceTitle                 = NULL,
+        InvoiceTaxNumber             = NULL,
+        InvoiceTaxOffice             = NULL,
+        InvoiceEInvoiceDeclared      = NULL,
+        InvoiceAddressSameAsShipping = NULL,
+        InvoiceCity                  = NULL,
+        InvoiceDistrict              = NULL,
+        InvoiceAddress               = NULL";
 
     /// <summary>Boş ya da yalnız boşluk → null; değilse kırpılmış değer. Formdan gelen
     /// boş alan bir birim DEĞİLDİR, yazılmaz (bağlayıcı kural 3).</summary>
@@ -222,6 +238,52 @@ public sealed class CustomerRepository
         write.Commit();
         return true;
     }
+
+    /// <summary>
+    /// "Şirket faturasını kaldır" (spec 2026-12-23 §8): onaylanan kişinin bütün canlı (silinmemiş) satırlarında fatura
+    /// bloğunu damgalı boş yapar. Sekiz parça <see cref="InvoiceBlock.ColumnsOf"/>'un boş bloğuyla (sekizi NULL; yazar
+    /// sözleşmesi), damga açık: <c>MAX(nowMs, eski damga + 1)</c>. Açık damgayı göç 056'nın damga tetikleyicisi ezmez;
+    /// SyncSeq ilerler, satırlar gönderilir, kaldırma bütün bilgisayarlara yayılır. Damgalı boş blok bir değerdir
+    /// (kaldırılmış): kaldırmadan önce gönderilmiş, geç işlenen form bloğu geri getirmez; sonra gönderilen getirir.
+    /// <para>Yazma kilidi altında: üyelik <see cref="ReadPaymentPerson"/>'la, canlı üyelerin (Id, blok damgası) kümesi aynı
+    /// işlemde okunur (<see cref="PaymentPersonMember"/> değişmez: ödeme sahibi kuralına dokunulmaz). Kapsam düştüyse,
+    /// kişinin canlı üyesi yoksa ya da küme <paramref name="expected"/>'e (kartın gösterdiği) eşit değilse hiçbir şey
+    /// yazılmaz, false: araya giren üyelik ya da blok değişikliği yeni onay ister. Silinmiş üyeye dokunulmaz.</para>
+    /// </summary>
+    public bool TryClearInvoiceForPerson(string customerId, IReadOnlyCollection<(string Id, long? InvoiceChangedAt)> expected,
+        long nowMs, Func<DbWrite, bool>? isScopeCurrent = null)
+    {
+        using var write = DbWrite.Begin(_factory);
+        var person = ReadPaymentPerson(write.Connection, write.Transaction, customerId);
+        if (isScopeCurrent?.Invoke(write) == false) return false;
+
+        var live = write.Connection.Query<(string Id, long? InvoiceChangedAt)>(
+            "SELECT Id, InvoiceChangedAt FROM Customer WHERE Id IN @ids AND PurgedAt IS NULL",
+            new { ids = person.MemberIds }, write.Transaction).ToList();
+        if (live.Count == 0 || live.Count != expected.Count || !live.ToHashSet().SetEquals(expected))
+            return false;
+
+        var empty = InvoiceBlock.ColumnsOf(null);
+        foreach (var (id, _) in live)
+            write.Connection.Execute(ClearInvoiceSql, WithInvoice(new { id, nowMs }, empty), write.Transaction);
+        write.Commit();
+        return true;
+    }
+
+    /// <summary><see cref="TryClearInvoiceForPerson"/>'ın satır yazımı: sekiz parça <see cref="WithInvoice"/>'ın boş blok
+    /// değerleriyle, damga açık ve ileri (eşit ya da ileri saatli damgayı da geçer).</summary>
+    private const string ClearInvoiceSql = @"
+        UPDATE Customer SET
+            InvoiceTitle                 = @invoiceTitle,
+            InvoiceTaxNumber             = @invoiceTaxNumber,
+            InvoiceTaxOffice             = @invoiceTaxOffice,
+            InvoiceEInvoiceDeclared      = @invoiceEInvoiceDeclared,
+            InvoiceAddressSameAsShipping = @invoiceAddressSameAsShipping,
+            InvoiceCity                  = @invoiceCity,
+            InvoiceDistrict              = @invoiceDistrict,
+            InvoiceAddress               = @invoiceAddress,
+            InvoiceChangedAt             = MAX(@nowMs, COALESCE(InvoiceChangedAt, 0) + 1)
+        WHERE Id = @id AND PurgedAt IS NULL";
 
     /// <summary>
     /// Önce birebir (Platform, Username) — tekil indeks, sıcak yol. Yoksa sunucunun
@@ -679,6 +741,108 @@ public sealed class CustomerRepository
         return ids.Count;
     }
 
+    /// <summary>
+    /// Tek seferlik fatura yetişmesi (spec 2026-12-23 §8; plan Görev 9): bu özellikten önceki sürümün bloğu bilmeden
+    /// uyguladığı formun şirket adına fatura bloğunu formun VAR OLAN kimlik satırlarına yazar. Her kimlik
+    /// <see cref="CustomerIdentity.IntakeHandleOf"/> ile normalize edilir (boşsa atlanır) ve
+    /// <see cref="FindExistingForIntake"/> ile bulunur (<see cref="BackfillTargets"/>'ın normalizasyonu); grup genişletmesi
+    /// yok: kişinin formda olmayan satırlarını kişi düzeyi okuma (<see cref="InvoiceBlockRule"/>) kapsar. Satır açmaz,
+    /// gruplamaz, kara liste yaymaz: formun öbür birimlerini form senkronu zaten uyguladı. Blok kuralı form yazımınınki
+    /// (<see cref="UpsertPersonFromIntake"/>), sekiz parça <see cref="InvoiceBlock.ColumnsOf"/>'tan (yazar sözleşmesi),
+    /// BÜTÜN:
+    /// <list type="bullet">
+    /// <item>Damgalı kip: yerel blok damgası daha eskiyse ya da yoksa sekiz parça ve <c>InvoiceChangedAt</c> =
+    ///   <paramref name="submittedAtMs"/>; tek yazma işleminde. Eşit damga yankıdır; formdan yeni damgalı boş blok
+    ///   (kaldırılmış) eski formla geri gelmez.</item>
+    /// <item>Doldurma kipi (U14): yalnız boş (vergi nosu boş) ve damgasız blok, damga yazılmaz; kilitli işlemde
+    ///   (<see cref="SyncApplyScope"/>), doldurulan satır gönderime açıkça konur (<see cref="CustomerSyncSeq.Bump"/>).</item>
+    /// </list>
+    /// <para>R10-D02 (<see cref="BackfillFullNameForIdentities"/> ile aynı gerekçe): yetişme bütün form kayıtlarını baştan
+    /// okur, KVKK silmesini geri doldurmamalı. İki kipin UPDATE'i de <c>AND PurgedAt IS NULL</c> ile kapılı: silinmiş satıra
+    /// (mezar taşlı kimlikle sonradan açılan satır dahil) blok yazılmaz.</para>
+    /// </summary>
+    /// <returns>Bloğu yazılan (doldurulan) satır sayısı; vergi nosu boş blokta 0.</returns>
+    public int ApplyIntakeInvoiceBlock(
+        IReadOnlyList<(string Platform, string Username)> identities, InvoiceBlock block, long submittedAtMs,
+        IntakeApplyMode mode)
+    {
+        var columns = InvoiceBlock.ColumnsOf(block);
+        if (columns.TaxNumber is null) return 0;        // vergi nosu boş blok yoktur: dokunulmaz
+
+        if (mode == IntakeApplyMode.FillOnly)
+        {
+            using var scope = SyncApplyScope.Begin(_factory);
+            var filled = 0;
+            foreach (var id in IntakeRowIds(scope.Connection, scope.Transaction, identities))
+            {
+                if (scope.Connection.Execute(IntakeInvoiceFillSql, WithInvoice(new { id }, columns), scope.Transaction) == 0)
+                    continue;
+                CustomerSyncSeq.Bump(scope.Connection, scope.Transaction, id);   // kilit SyncSeq tetikleyicisini susturdu
+                filled++;
+            }
+            scope.Commit();
+            return filled;
+        }
+
+        using var write = DbWrite.Begin(_factory);
+        var written = 0;
+        foreach (var id in IntakeRowIds(write.Connection, write.Transaction, identities))
+            written += write.Connection.Execute(IntakeInvoiceUpdateSql,
+                WithInvoice(new { id, at = submittedAtMs }, columns), write.Transaction);
+        write.Commit();
+        return written;
+    }
+
+    /// <summary><see cref="ApplyIntakeInvoiceBlock"/>'un hedefleri, çağıranın işleminde: kimliklerin var olan satırları
+    /// (her biri bir kez), grup genişletmesi yok.</summary>
+    private static List<string> IntakeRowIds(
+        System.Data.IDbConnection conn, System.Data.IDbTransaction tx,
+        IReadOnlyList<(string Platform, string Username)> identities)
+    {
+        var ids = new List<string>();
+        foreach (var (p, u) in identities)
+        {
+            var handle = CustomerIdentity.IntakeHandleOf(u);
+            if (handle.Length == 0) continue;
+            if (FindExistingForIntake(conn, tx, p, handle) is { } row && !ids.Contains(row.Id, StringComparer.Ordinal))
+                ids.Add(row.Id);
+        }
+        return ids;
+    }
+
+    /// <summary><see cref="ApplyIntakeInvoiceBlock"/>'un damgalı kipi: <see cref="IntakeUpdateSql"/>'in blok kuralı. Damga
+    /// açıkça yazıldığı için damga tetikleyicisi çalışmaz; SyncSeq ilerler (satır gönderilir).</summary>
+    private const string IntakeInvoiceUpdateSql = @"
+        UPDATE Customer SET
+            InvoiceTitle                 = @invoiceTitle,
+            InvoiceTaxNumber             = @invoiceTaxNumber,
+            InvoiceTaxOffice             = @invoiceTaxOffice,
+            InvoiceEInvoiceDeclared      = @invoiceEInvoiceDeclared,
+            InvoiceAddressSameAsShipping = @invoiceAddressSameAsShipping,
+            InvoiceCity                  = @invoiceCity,
+            InvoiceDistrict              = @invoiceDistrict,
+            InvoiceAddress               = @invoiceAddress,
+            InvoiceChangedAt             = @at
+        WHERE Id = @id
+          AND PurgedAt IS NULL -- R10-D02: yetişme KVKK silmesini geri doldurmaz
+          AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at)";
+
+    /// <summary><see cref="ApplyIntakeInvoiceBlock"/>'un doldurma kipi: <see cref="IntakeFillSql"/>'in blok kuralı (yalnız
+    /// boş ve damgasız blok, damga yazılmaz; damgalı boş blok kaldırılmıştır).</summary>
+    private const string IntakeInvoiceFillSql = @"
+        UPDATE Customer SET
+            InvoiceTitle                 = @invoiceTitle,
+            InvoiceTaxNumber             = @invoiceTaxNumber,
+            InvoiceTaxOffice             = @invoiceTaxOffice,
+            InvoiceEInvoiceDeclared      = @invoiceEInvoiceDeclared,
+            InvoiceAddressSameAsShipping = @invoiceAddressSameAsShipping,
+            InvoiceCity                  = @invoiceCity,
+            InvoiceDistrict              = @invoiceDistrict,
+            InvoiceAddress               = @invoiceAddress
+        WHERE Id = @id
+          AND PurgedAt IS NULL -- R10-D02: yetişme KVKK silmesini geri doldurmaz
+          AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL";
+
     /// <summary>Bir grubun tüm üye satırlarını döner (platform bazında). Detay
     /// penceresinde kişinin bağlı tüm platform kimliklerini göstermek için.</summary>
     public IReadOnlyList<Customer> GetGroupMembers(string groupId)
@@ -747,6 +911,15 @@ public sealed class CustomerRepository
         return ReadPaymentPerson(conn, null, customerId);
     }
 
+    /// <summary>
+    /// Kişinin tek girişi (spec 2026-12-21 §8): <paramref name="id"/>'nin (güncel Id'ye çözülür) kişisi —
+    /// <see cref="GetPaymentPerson(string, DbWrite?)"/> ile aynı okuma (<see cref="PaymentPersonSql"/>), ödeme ve ekranlar
+    /// aynı kişiyi görür. Depoların kişi metotları ham Id listesi değil bunun döndürdüğü <see cref="PaymentPerson"/> ile
+    /// küme seçimini (<see cref="PersonSet"/>) alır. <c>new PaymentPerson(</c> üretimde yalnız bu dosyada kurulur (kural
+    /// testi tarar). Yazma yolunda <paramref name="write"/> verilir: üyelik okuması ve sonraki etiket okuması aynı işlemde.
+    /// </summary>
+    public PaymentPerson GetPerson(string id, DbWrite? write = null) => GetPaymentPerson(id, write);
+
     /// <summary>Kartın gösterdiği hesaplar ve kaldırma onayının üyeleri aynı okuma işleminden gelir.
     /// Araya giren senkron, kartta görünmeyen bir üyeyi onaya ekleyemez.</summary>
     public (PaymentPerson Person, IReadOnlyList<Customer> Members) GetPaymentPersonForCard(string customerId)
@@ -759,6 +932,92 @@ public sealed class CustomerRepository
             new { ids = person.MemberIds }, tx).Select(Map).ToList();
         tx.Commit();
         return (person, members);
+    }
+
+    /// <summary>
+    /// "Basılanlar" araması kişi kapsamında (spec 2026-12-21 §6, plan Görev 16): her müşteri Id'sinin (güncel Id'ye
+    /// çözülür) kişisindeki CANLI üyelerin kullanıcı adı, ad soyadı, görünen adı ve normalize telefonu. Kişi eşitliği
+    /// <see cref="CustomerGroup"/> kuralıyla (ham <c>GroupId</c>, ordinal). Silinmiş üyenin adı ve telefonu terim
+    /// değildir. Bilinmeyen Id sözlükte yer almaz.
+    ///
+    /// <para>Toplu: <see cref="ResolveChunkSize"/>'lık parça başına sabit sayıda sorgu, kişi başına sorgu yok. Etiket
+    /// okumaz (yalnız <c>Customer</c>); depoların kişi metodu kuralı etiket, kargo ve çekiliş depolarını kapsar.</para>
+    /// </summary>
+    /// <returns>Girdi Id'si (çözülmeden önceki hâliyle) → kişinin terimleri.</returns>
+    public IReadOnlyDictionary<string, PersonSearchTerms> GetPersonSearchTerms(IReadOnlyCollection<string> customerIds)
+    {
+        var result = new Dictionary<string, PersonSearchTerms>(StringComparer.Ordinal);
+        var inputs = customerIds.Distinct(StringComparer.Ordinal).ToList();
+        if (inputs.Count == 0) return result;
+
+        using var conn = _factory.Open();
+        var resolved = inputs.ToDictionary(id => id, id => id, StringComparer.Ordinal);
+        foreach (var chunk in inputs.Chunk(ResolveChunkSize))
+            foreach (var (from, to) in conn.Query<(string From, string To)>(
+                         CustomerIdSql.ResolveMany("@ids"), new { ids = chunk }))
+                resolved[from] = to;
+
+        var rows = new Dictionary<string, SearchTermRow>(StringComparer.Ordinal);
+        foreach (var chunk in resolved.Values.Distinct(StringComparer.Ordinal).ToList().Chunk(ResolveChunkSize))
+            foreach (var r in conn.Query<SearchTermRow>(SearchTermColumns + " WHERE Id IN @ids", new { ids = chunk }))
+                rows[r.Id] = r;
+
+        // Grup üyeleri: SQL daraltır, kesin eşitlik bellekte (ordinal anahtar).
+        var groups = rows.Values
+            .Where(r => CustomerGroup.IsGrouped(r.GroupId))
+            .Select(r => r.GroupId!)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        var byGroup = new Dictionary<string, List<SearchTermRow>>(StringComparer.Ordinal);
+        foreach (var chunk in groups.Chunk(ResolveChunkSize))
+            foreach (var r in conn.Query<SearchTermRow>(SearchTermColumns + " WHERE GroupId IN @groups",
+                         new { groups = chunk }))
+            {
+                if (!byGroup.TryGetValue(r.GroupId!, out var list)) byGroup[r.GroupId!] = list = new();
+                list.Add(r);
+            }
+
+        var byPerson = new Dictionary<string, PersonSearchTerms>(StringComparer.Ordinal);
+        foreach (var (input, id) in resolved)
+        {
+            if (!rows.TryGetValue(id, out var row)) continue;
+            var key = CustomerGroup.PersonKey(row.Id, row.GroupId);
+            if (!byPerson.TryGetValue(key, out var terms))
+            {
+                IReadOnlyList<SearchTermRow> members =
+                    CustomerGroup.IsGrouped(row.GroupId) && byGroup.TryGetValue(row.GroupId!, out var list)
+                        ? list
+                        : new[] { row };
+                var live = members.Where(m => m.PurgedAt is null).ToList();
+                byPerson[key] = terms = new PersonSearchTerms(
+                    live.SelectMany(m => new[] { m.Username, m.FullName, m.DisplayName })
+                        .Where(t => !string.IsNullOrWhiteSpace(t))
+                        .Select(t => t!)
+                        .Distinct(StringComparer.Ordinal)
+                        .ToList(),
+                    live.Select(m => PhoneNormalizer.NormalizeTr(m.Phone))
+                        .Where(p => p is not null)
+                        .Select(p => p!)
+                        .Distinct(StringComparer.Ordinal)
+                        .ToList());
+            }
+            result[input] = terms;
+        }
+        return result;
+    }
+
+    private const string SearchTermColumns =
+        "SELECT Id, GroupId, PurgedAt, Username, FullName, DisplayName, Phone FROM Customer";
+
+    private sealed class SearchTermRow
+    {
+        public string Id { get; init; } = "";
+        public string? GroupId { get; init; }
+        public long? PurgedAt { get; init; }
+        public string? Username { get; init; }
+        public string? FullName { get; init; }
+        public string? DisplayName { get; init; }
+        public string? Phone { get; init; }
     }
 
     private static PaymentPerson ReadPaymentPerson(IDbConnection conn, IDbTransaction? tx, string customerId)
@@ -953,7 +1212,17 @@ public sealed class CustomerRepository
         FullName: r.FullName,
         City: r.City,
         District: r.District,
-        SyncSeq: r.SyncSeq);
+        SyncSeq: r.SyncSeq,
+        Invoice: InvoiceBlock.FromColumns(
+            r.InvoiceTitle, r.InvoiceTaxNumber, r.InvoiceTaxOffice,
+            Flag(r.InvoiceEInvoiceDeclared), Flag(r.InvoiceAddressSameAsShipping),
+            r.InvoiceCity, r.InvoiceDistrict, r.InvoiceAddress),
+        InvoiceChangedAt: r.InvoiceChangedAt);
+
+    /// <summary>Fatura bloğu bayrağının okunuşu (göç 056'nın damga ölçütü buna göre: sıfırdan farklı her değer doğru;
+    /// NULL <see cref="InvoiceBlock.FromColumns"/>'un varsayılanına kalır). Bloğu okuyan her sorgu bunu kullanır
+    /// (<see cref="LabelRepository.GetPeriodInvoiceCandidates"/>).</summary>
+    internal static bool? Flag(long? value) => value is null ? null : value != 0;
 
     private sealed class Row
     {
@@ -982,6 +1251,15 @@ public sealed class CustomerRepository
         public string? City { get; init; }
         public string? District { get; init; }
         public long SyncSeq { get; init; }
+        public string? InvoiceTitle { get; init; }
+        public string? InvoiceTaxNumber { get; init; }
+        public string? InvoiceTaxOffice { get; init; }
+        public long? InvoiceEInvoiceDeclared { get; init; }
+        public long? InvoiceAddressSameAsShipping { get; init; }
+        public string? InvoiceCity { get; init; }
+        public string? InvoiceDistrict { get; init; }
+        public string? InvoiceAddress { get; init; }
+        public long? InvoiceChangedAt { get; init; }
     }
 
     /// <summary>
@@ -1159,12 +1437,18 @@ public sealed class CustomerRepository
     /// <param name="formId">Sunucudaki form gönderiminin kimliği (zorunlu, boş olamaz).</param>
     /// <param name="mode">U14: taze bilgisayarın ilk oynatmasında <see cref="IntakeApplyMode.FillOnly"/>
     /// (<see cref="FillPersonFromIntake"/>).</param>
+    /// <param name="invoice">Formun şirket adına fatura bloğu (spec 2026-12-23 §8). Vergi nosu doluysa formdaki her kimlik
+    /// satırına BÜTÜN yazılır (boş parça NULL; "boş form alanı yazılmaz" kuralı bloğun parçalarına uygulanmaz), damga =
+    /// <paramref name="submittedAtMs"/>, yerel blok damgası daha eskiyse ya da yoksa. Null ya da vergi nosu boşsa bloğa
+    /// dokunulmaz (Bireysel seçimi "değişiklik yok" demektir). Kolon değerleri <see cref="InvoiceBlock.ColumnsOf"/>'tan
+    /// (yazar sözleşmesi). Blok yalnız formdaki satırlara yazılır; telefonla gruplanan öbür üyeleri kişi düzeyi okuma
+    /// (<see cref="InvoiceBlockRule"/>) kapsar.</param>
     public string UpsertPersonFromIntake(
         IReadOnlyList<(string Platform, string Username, string? PreferredDisplayName)> identities,
         string fullName, string address, string? phone,
         string? email, string? tckn, bool whatsAppConsent, bool smsConsent,
         long nowUnix, Guid formId, long submittedAtMs, string? city = null, string? district = null,
-        IntakeApplyMode mode = IntakeApplyMode.Stamped)
+        IntakeApplyMode mode = IntakeApplyMode.Stamped, InvoiceBlock? invoice = null)
     {
         // Normalize + boşları ele. PreferredDisplayName: YouTube'da channelId
         // Username olduğunda operatöre @handle gösterilsin diye taşınır (UI asla
@@ -1190,6 +1474,8 @@ public sealed class CustomerRepository
         var emailValue = Clean(email);
         var tcknValue = Clean(tckn);
         var hasAddress = addressValue is not null || cityValue is not null || districtValue is not null;
+        // Fatura bloğu tek birim, her yolda BÜTÜN (göç 056): vergi nosu boşsa sekizi null, blok yok.
+        var invoiceColumns = InvoiceBlock.ColumnsOf(invoice);
         // Damga = formun gönderim anı, işleme anı DEĞİL: her bilgisayar formları kendi
         // imleciyle oynatır; geç açılan bilgisayar eski formu "şimdi" damgasıyla yazsaydı
         // sonradan yapılmış elle düzeltmeleri her yerde ezerdi.
@@ -1205,7 +1491,7 @@ public sealed class CustomerRepository
         if (mode == IntakeApplyMode.FillOnly)
             return FillPersonFromIntake(norm, formId, submittedAtMs,
                 fullNameValue, phoneValue, addressValue, cityValue, districtValue, emailValue, tcknValue,
-                whatsAppConsent, smsConsent);
+                whatsAppConsent, smsConsent, invoice);
 
         // Bütün form TEK yazma işleminde (BEGIN IMMEDIATE — okumadan önce yazma kilidi):
         // arama → grup çözümü → güncelleme/ekleme → telefonla gruplama → kara liste
@@ -1234,19 +1520,19 @@ public sealed class CustomerRepository
             var existing = FindExistingForIntake(conn, tx, p, u);
             if (existing is not null)
             {
-                conn.Execute(IntakeUpdateSql, new
+                conn.Execute(IntakeUpdateSql, WithInvoice(new
                 {
                     id = existing.Id, at, now = nowUnix, groupId,
                     hasAddress = hasAddress ? 1 : 0, address = addressValue, city = cityValue, district = districtValue,
                     phone = phoneValue, email = emailValue, tckn = tcknValue,
                     wa = whatsAppConsent ? 1 : 0, sms = smsConsent ? 1 : 0,
                     displayForRow, fullName = fullNameValue,
-                }, tx);
+                }, invoiceColumns), tx);
             }
             else
             {
                 var newId = Guid.NewGuid().ToString("N");
-                conn.Execute(IntakeInsertSql, new
+                conn.Execute(IntakeInsertSql, WithInvoice(new
                 {
                     id = newId, p, u, key = CustomerIdentity.KeyOrNull(u), displayForRow, now = nowUnix,
                     address = addressValue, city = cityValue, district = districtValue,
@@ -1261,7 +1547,7 @@ public sealed class CustomerRepository
                     tcknAt = tcknValue is null ? (long?)null : at,
                     consentAt = at,
                     fullNameAt = fullNameValue is null ? (long?)null : at,
-                }, tx);
+                }, invoiceColumns, invoiceAt: invoiceColumns.TaxNumber is null ? null : at), tx);
 
                 // R11-D01: yukarıdaki UPDATE dalı "AND PurgedAt IS NULL" ile
                 // kapılıydı ama yerelde satırı hiç olmayan silinmiş kimlik bu
@@ -1366,12 +1652,15 @@ public sealed class CustomerRepository
     /// </summary>
     /// <param name="submittedAtMs">Formun gönderim anı: açılan satırın ilk/son görülmesi (saniyeye
     /// çevrilir) ve kara liste yayılımının tarih yedeği.</param>
+    /// <param name="invoice">Formun fatura bloğu: yalnız boş (vergi nosu boş) ve damgasız bloğu bütün doldurur, damga
+    /// yazmaz; açılan satıra damgasız yazılır. Damgalı boş blok kaldırılmıştır, doldurulmaz.</param>
     private string FillPersonFromIntake(
         List<(string Platform, string Username, string? Display)> norm, Guid formId, long submittedAtMs,
         string? fullName, string? phone, string? address, string? city, string? district,
-        string? email, string? tckn, bool whatsAppConsent, bool smsConsent)
+        string? email, string? tckn, bool whatsAppConsent, bool smsConsent, InvoiceBlock? invoice)
     {
         var hasAddress = address is not null || city is not null || district is not null;
+        var invoiceColumns = InvoiceBlock.ColumnsOf(invoice);
         // Oynatmanın açtığı satırın görülme anı formun gönderim anı — "şimdi" değil.
         var seenAt = submittedAtMs / 1000;
 
@@ -1388,26 +1677,26 @@ public sealed class CustomerRepository
             var existing = FindExistingForIntake(conn, tx, p, u);
             if (existing is not null)
             {
-                if (conn.Execute(IntakeFillSql, new
+                if (conn.Execute(IntakeFillSql, WithInvoice(new
                     {
                         id = existing.Id, groupId,
                         hasAddress = hasAddress ? 1 : 0, address, city, district,
                         phone, email, tckn, wa = whatsAppConsent ? 1 : 0, sms = smsConsent ? 1 : 0,
                         displayForRow, fullName,
-                    }, tx) > 0)
+                    }, invoiceColumns), tx) > 0)
                     touched.Add(existing.Id);          // yalnız en az bir birim doldurulduysa (UPDATE koşulu)
             }
             else
             {
                 var newId = Guid.NewGuid().ToString("N");
-                conn.Execute(IntakeInsertSql, new
+                conn.Execute(IntakeInsertSql, WithInvoice(new
                 {
                     id = newId, p, u, key = CustomerIdentity.KeyOrNull(u), displayForRow, now = seenAt,
                     address, city, district, phone, groupId, email, tckn,
                     wa = whatsAppConsent ? 1 : 0, sms = smsConsent ? 1 : 0, fullName,
                     displayAt = (long?)null, groupAt = (long?)null, addressAt = (long?)null, phoneAt = (long?)null,
                     emailAt = (long?)null, tcknAt = (long?)null, consentAt = (long?)null, fullNameAt = (long?)null,
-                }, tx);
+                }, invoiceColumns, invoiceAt: null), tx);
                 conn.Execute(ScrubIfTombstonedSql, new { id = newId }, tx);   // R11-D01: kilit altında → damgasız
             }
         }
@@ -1435,7 +1724,8 @@ public sealed class CustomerRepository
 
     /// <summary>U14 doldurma: her birim yalnız yerel birim BOŞ ve damgasızsa; damga kolonlarına ve
     /// LastSeenAt'e dokunulmaz. Bayrak yalnız "evet" doldurur; adres bloğu yalnız üç parçası boşsa
-    /// bütün. Doldurulacak birim yoksa satır eşleşmez (0 döner).</summary>
+    /// bütün; fatura bloğu (göç 056) yalnız vergi nosu boş ve damgasızsa, sekiz parçasıyla bütün (damgalı
+    /// boş blok kaldırılmıştır). Doldurulacak birim yoksa satır eşleşmez (0 döner).</summary>
     private const string IntakeFillSql = @"
         UPDATE Customer SET
             GroupId  = CASE WHEN NULLIF(TRIM(GroupId), '') IS NULL AND GroupIdChangedAt IS NULL THEN @groupId ELSE GroupId END,
@@ -1456,7 +1746,15 @@ public sealed class CustomerRepository
             DisplayName = CASE WHEN @displayForRow IS NOT NULL AND DisplayNameChangedAt IS NULL
                                 AND NULLIF(TRIM(DisplayName), '') IS NULL THEN @displayForRow ELSE DisplayName END,
             FullName    = CASE WHEN @fullName IS NOT NULL AND FullNameChangedAt IS NULL
-                                AND NULLIF(TRIM(FullName), '') IS NULL THEN @fullName ELSE FullName END
+                                AND NULLIF(TRIM(FullName), '') IS NULL THEN @fullName ELSE FullName END,
+            InvoiceTitle                 = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceTitle                 ELSE InvoiceTitle                 END,
+            InvoiceTaxNumber             = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceTaxNumber             ELSE InvoiceTaxNumber             END,
+            InvoiceTaxOffice             = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceTaxOffice             ELSE InvoiceTaxOffice             END,
+            InvoiceEInvoiceDeclared      = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceEInvoiceDeclared      ELSE InvoiceEInvoiceDeclared      END,
+            InvoiceAddressSameAsShipping = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceAddressSameAsShipping ELSE InvoiceAddressSameAsShipping END,
+            InvoiceCity                  = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceCity                  ELSE InvoiceCity                  END,
+            InvoiceDistrict              = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceDistrict              ELSE InvoiceDistrict              END,
+            InvoiceAddress               = CASE WHEN @hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL THEN @invoiceAddress               ELSE InvoiceAddress               END
         WHERE Id = @id
           AND PurgedAt IS NULL
           -- LastSeenAt ilerlemediğinden UPDATE başka hiçbir şeyi değiştirmez: yalnız en az bir birim
@@ -1470,7 +1768,8 @@ public sealed class CustomerRepository
                OR (@wa = 1 AND WhatsAppConsentChangedAt IS NULL AND WhatsAppConsent = 0)
                OR (@sms = 1 AND SmsConsentChangedAt IS NULL AND SmsConsent = 0)
                OR (@displayForRow IS NOT NULL AND DisplayNameChangedAt IS NULL AND NULLIF(TRIM(DisplayName), '') IS NULL)
-               OR (@fullName IS NOT NULL AND FullNameChangedAt IS NULL AND NULLIF(TRIM(FullName), '') IS NULL))";
+               OR (@fullName IS NOT NULL AND FullNameChangedAt IS NULL AND NULLIF(TRIM(FullName), '') IS NULL)
+               OR (@hasInvoice = 1 AND InvoiceChangedAt IS NULL AND NULLIF(TRIM(InvoiceTaxNumber), '') IS NULL))";
 
     /// <summary>Form → mevcut satır. Her birim: form değeri doluysa VE yerel damga daha
     /// eski ya da yoksa yaz + damga = @at (kural 3). Eşit damga yankıdır. SET ifadeleri
@@ -1480,7 +1779,10 @@ public sealed class CustomerRepository
     /// <para>SyncSeq tetikleyicisi değere değil SET listesine bakar (<c>UPDATE OF</c>): bu
     /// ifade bütün birim kolonlarını SET'te taşıdığı için (silinmemiş) satırı HER koşuşta —
     /// hiçbir birim yazılmasa da, eşit damgalı yankıda bile — gönderime yeniden koyar.
-    /// Zararsız (sunucu aynı damgaları yok sayar), yalnız fazladan bir gönderim.</para></summary>
+    /// Zararsız (sunucu aynı damgaları yok sayar), yalnız fazladan bir gönderim.</para>
+    ///
+    /// <para>Fatura bloğu (göç 056) tek birim: formda vergi no varsa (<c>@hasInvoice</c>) sekiz parça
+    /// formun değeriyle BÜTÜN yazılır, boş parça NULL — eski fatura adresi ya da eski unvan kalmaz.</para></summary>
     private const string IntakeUpdateSql = @"
         UPDATE Customer SET
             GroupId          = CASE WHEN GroupIdChangedAt IS NULL OR GroupIdChangedAt < @at THEN @groupId ELSE GroupId END,
@@ -1507,6 +1809,15 @@ public sealed class CustomerRepository
                                         THEN @at ELSE DisplayNameChangedAt END,
             FullName          = CASE WHEN @fullName IS NOT NULL AND (FullNameChangedAt IS NULL OR FullNameChangedAt < @at) THEN @fullName ELSE FullName END,
             FullNameChangedAt = CASE WHEN @fullName IS NOT NULL AND (FullNameChangedAt IS NULL OR FullNameChangedAt < @at) THEN @at ELSE FullNameChangedAt END,
+            InvoiceTitle                 = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceTitle                 ELSE InvoiceTitle                 END,
+            InvoiceTaxNumber             = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceTaxNumber             ELSE InvoiceTaxNumber             END,
+            InvoiceTaxOffice             = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceTaxOffice             ELSE InvoiceTaxOffice             END,
+            InvoiceEInvoiceDeclared      = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceEInvoiceDeclared      ELSE InvoiceEInvoiceDeclared      END,
+            InvoiceAddressSameAsShipping = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceAddressSameAsShipping ELSE InvoiceAddressSameAsShipping END,
+            InvoiceCity                  = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceCity                  ELSE InvoiceCity                  END,
+            InvoiceDistrict              = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceDistrict              ELSE InvoiceDistrict              END,
+            InvoiceAddress               = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @invoiceAddress               ELSE InvoiceAddress               END,
+            InvoiceChangedAt             = CASE WHEN @hasInvoice = 1 AND (InvoiceChangedAt IS NULL OR InvoiceChangedAt < @at) THEN @at                            ELSE InvoiceChangedAt             END,
             LastSeenAt = MAX(LastSeenAt + 1, @now) -- N03-k: delta imleci için kesin artan
         WHERE Id = @id
           AND PurgedAt IS NULL -- R10-D02: KVKK tombstone'u geç gelen form cevabına yenilmez";
@@ -1514,7 +1825,8 @@ public sealed class CustomerRepository
     /// <summary>Form → yeni satır. Dolu birimler açık damga taşır; GroupId ve izinler
     /// (WhatsApp, SMS) HER ZAMAN damgalanır — grup formdan türer, izin formun cevabıdır
     /// ("hayır" da). Boş birimin damgası null: INSERT tetikleyicisi de damgalamaz, çünkü
-    /// birim boştur.</summary>
+    /// birim boştur. Fatura bloğu (göç 056) varsa bütün, damgası <c>@invoiceAt</c> (damgalı kipte
+    /// formun anı, doldurma kipinde null); yoksa sekiz parça ve damga null.</summary>
     private const string IntakeInsertSql = @"
         INSERT INTO Customer
           (Id, Platform, Username, IdentityKey, DisplayName, AvatarUrl, FirstSeenAt, LastSeenAt,
@@ -1522,14 +1834,40 @@ public sealed class CustomerRepository
            BlacklistedAt, Address, Phone, RecipientPaysActive,
            GroupId, Email, Tckn, WhatsAppConsent, SmsConsent, FullName, City, District,
            DisplayNameChangedAt, GroupIdChangedAt, AddressChangedAt, PhoneChangedAt, EmailChangedAt,
-           TcknChangedAt, WhatsAppConsentChangedAt, SmsConsentChangedAt, FullNameChangedAt)
+           TcknChangedAt, WhatsAppConsentChangedAt, SmsConsentChangedAt, FullNameChangedAt,
+           InvoiceTitle, InvoiceTaxNumber, InvoiceTaxOffice, InvoiceEInvoiceDeclared, InvoiceAddressSameAsShipping,
+           InvoiceCity, InvoiceDistrict, InvoiceAddress, InvoiceChangedAt)
         VALUES
           (@id, @p, @u, @key, @displayForRow, NULL, @now, @now,
            0, NULL, NULL, 0, 0,
            NULL, @address, @phone, 0,
            @groupId, @email, @tckn, @wa, @sms, @fullName, @city, @district,
            @displayAt, @groupAt, @addressAt, @phoneAt, @emailAt,
-           @tcknAt, @consentAt, @consentAt, @fullNameAt)";
+           @tcknAt, @consentAt, @consentAt, @fullNameAt,
+           @invoiceTitle, @invoiceTaxNumber, @invoiceTaxOffice, @invoiceEInvoiceDeclared, @invoiceAddressSameAsShipping,
+           @invoiceCity, @invoiceDistrict, @invoiceAddress, @invoiceAt)";
+
+    /// <summary>Bloğu yazan ifadelerin (form yazımı, <see cref="TryClearInvoiceForPerson"/>) parametrelerine fatura
+    /// bloğununkileri ekler: <c>@hasInvoice</c> (blok var: vergi nosu dolu), sekiz parça
+    /// (<see cref="InvoiceBlock.ColumnsOf"/>'un değerleri, yazar sözleşmesi; bayraklar 0/1) ve <c>@invoiceAt</c> (yalnız
+    /// form ekleme ifadesinin damgası).</summary>
+    private static DynamicParameters WithInvoice(object parameters, InvoiceColumns invoice, long? invoiceAt = null)
+    {
+        static int? Bit(bool? value) => value is { } v ? (v ? 1 : 0) : null;
+
+        var p = new DynamicParameters(parameters);
+        p.Add("hasInvoice", invoice.TaxNumber is null ? 0 : 1);
+        p.Add("invoiceTitle", invoice.Title);
+        p.Add("invoiceTaxNumber", invoice.TaxNumber);
+        p.Add("invoiceTaxOffice", invoice.TaxOffice);
+        p.Add("invoiceEInvoiceDeclared", Bit(invoice.EInvoiceDeclared));
+        p.Add("invoiceAddressSameAsShipping", Bit(invoice.AddressSameAsShipping));
+        p.Add("invoiceCity", invoice.City);
+        p.Add("invoiceDistrict", invoice.District);
+        p.Add("invoiceAddress", invoice.Address);
+        p.Add("invoiceAt", invoiceAt);
+        return p;
+    }
 
     /// <summary>Grupta kara listede en az bir üye varsa, o üyenin sebep/tarihiyle
     /// tüm grubu kara listeye alır (birleştirme kara liste kaçışını kapatsın diye).
@@ -1721,6 +2059,16 @@ public sealed class CustomerRepository
     /// yazının <c>WHERE</c>'inde okunur. Yerel varsayılan 0 (sunucudan ilk
     /// <c>sales/state</c> gelene kadar etiketlere dokunulmaz); sunucunun
     /// varsayılanı açık (sahip kararı 8, 2026-10-23).</para>
+    ///
+    /// <para><b>Bekleyen kopyalar (göç 055, yazım düzeltmesi spec 2026-12-22 §9 son
+    /// paragraf):</b> silinen asıl kaydın Id'si verilirse, yerelde ona bekleyen
+    /// yönlendirmesi olan satırlar (farklı anahtarlı kopya; ayrıca yerel adı emekliye
+    /// ayrılmış her bekleyen kopya, bütün dal düzeltmesi madde 30: ad/anahtar eşlemesi
+    /// onları bulmaz) aynı kuralla boşaltılır — kişisel alanlar ve ayar açıkken etiket
+    /// metni. Zincir <c>CustomerRedirect</c>'ten ve bekleyen tablodan okunur. Farklı
+    /// anahtarlı kopyanın yazımına mezar taşı YAZILMAZ: o yazım başka bir gerçek hesabın
+    /// adı olabilir (spec §11, S5); karar kimliğe değil o satıra uygulanır. YouTube
+    /// tanıtıcı köprüsü (R12-D01) aynı kimlikli emekli kopyayı özgün adıyla okur.</para>
     /// </summary>
     /// <returns>Boşaltılan yerel satır sayısı; satır yoksa 0 — karar yine de yazılmıştır.</returns>
     public int RecordPurge(string platform, string username, long purgedAtUnix)
@@ -1737,7 +2085,10 @@ public sealed class CustomerRepository
     /// <inheritdoc cref="RecordPurge(string, string, long, out bool)"/>
     /// <param name="labelTextsScrubbed">Metni bu çağrıyla boşaltılan etiket sayısı (ayar kapalıyken ve
     /// tekrarda 0). Sıfırdan büyükse <paramref name="changed"/> da true.</param>
-    public int RecordPurge(string platform, string username, long purgedAtUnix, out bool changed, out int labelTextsScrubbed)
+    /// <param name="customerId">Silinen asıl kaydın sunucu Id'si (akışın silme öğesi); verilirse bekleyen
+    /// kopyaları da boşaltılır (göç 055). Null: yalnız ad/anahtar eşlemesi.</param>
+    public int RecordPurge(string platform, string username, long purgedAtUnix, out bool changed, out int labelTextsScrubbed,
+        string? customerId = null)
     {
         // Akıştan inen KVKK kararı bir DÜZENLEME değildir (kural 2): kilit altında
         // yazılır — boşaltılan birimler "şimdi" damgalanmaz, SyncSeq ilerlemez (sunucu
@@ -1762,17 +2113,29 @@ public sealed class CustomerRepository
         // takılmaz — yani handle'ı ileride alan BAŞKA biri kaydolabilir.
         // '[Silindi]' ve alias == Username elenir: tekrarlanan silme, kararı
         // boşaltma etiketine ya da kendi kimliğine genişletmesin.
+        //
+        // Emekli kopya (göç 055, bütün dal düzeltmesi madde 30; W7D inceleme K1):
+        // bekleyen yönlendirmeli kopyanın yerel adı "<ad>#<Id>" olur
+        // (CustomerIdentity.RetiredUsernameOf). Aynı kimlikli kopya (ör. iki
+        // bilgisayarda açılmış aynı kanal; yönlendirmesi asıl kaydın silme
+        // öğesinden önce indi) silinen kimliğin kendisidir: köprüsü özgün adıyla
+        // okunur. Yalnız özgün adı silinen adla aynı olan emekli satır girer;
+        // farklı anahtarlı kopyanın (başka yazım) adı ve köprüsü kararın kapsamı
+        // değildir. YouTube adı (kanal kimliği 24, tanıtıcı en çok 30 karakter)
+        // emeklilikte kırpılmaz: özgün ad birebir geri bulunur.
         if (string.Equals(platform, "youtube", StringComparison.OrdinalIgnoreCase))
         {
             var aliases = conn.Query<string>(
                 @"SELECT DISTINCT LTRIM(TRIM(DisplayName), '@') AS Alias
                   FROM Customer
-                  WHERE Platform = @platform AND Username = @username COLLATE NOCASE
+                  WHERE Platform = @platform
+                    AND (Username = @username COLLATE NOCASE
+                         OR Username = (@username || @retiredSeparator || Id) COLLATE NOCASE)
                     AND DisplayName IS NOT NULL
                     AND TRIM(DisplayName) <> '[Silindi]'
                     AND LENGTH(LTRIM(TRIM(DisplayName), '@')) > 0
                     AND LTRIM(TRIM(DisplayName), '@') <> @username COLLATE NOCASE",
-                new { platform, username }, tx);
+                new { platform, username, retiredSeparator = CustomerIdentity.RetiredSeparator.ToString() }, tx);
 
             foreach (var alias in aliases)
                 newTombstones += UpsertTombstone(conn, tx, platform, alias, purgedAtUnix) ? 1 : 0;
@@ -1810,6 +2173,15 @@ public sealed class CustomerRepository
             conn.Execute(ScrubPurgedAttemptTextSql, match, tx);
         }
 
+        // Göç 055: bekleyen kopyalar Id kümesiyle. Yukarıda zaten boşalan satır (aynı anahtarlı kopya) yeniden sayılmaz.
+        if (customerId is not null)
+        {
+            var (copyScrubbed, copyLabels) = ScrubPendingCopiesOf(conn, tx, customerId, purgedAtUnix);
+            newlyScrubbed += copyScrubbed;
+            scrubbed += copyScrubbed;
+            labels += copyLabels;
+        }
+
         scope.Commit();
         labelTextsScrubbed = labels;
         changed = newTombstones > 0 || newlyScrubbed > 0 || labels > 0;
@@ -1825,7 +2197,7 @@ public sealed class CustomerRepository
     /// (BEGIN IMMEDIATE — okuma ile yazma arasına başka yazıcı giremez). 0 iken (yerel varsayılan) hiçbir satır
     /// eşleşmez: etiketlere dokunulmaz.</para>
     ///
-    /// <para><b>Kilit altında, gönderilmez:</b> <see cref="RecordPurge(string, string, long, out bool, out int)"/>'un
+    /// <para><b>Kilit altında, gönderilmez:</b> <see cref="RecordPurge(string, string, long, out bool, out int, string)"/>'un
     /// <see cref="SyncApplyScope"/>'unda koşar — devredilmiş (<c>Authority = 'server'</c>) oturumun etiketinde
     /// <c>TR_Label_ServerAuthority_U</c> ABORT etmez. <c>DisplayName</c> ve <c>MessageText</c> kuyruğa alma
     /// tetikleyicisinin listesinde değil; <c>SyncedAt</c>, <c>StockSyncedAt</c>, <c>Revision</c> ve
@@ -1851,6 +2223,94 @@ public sealed class CustomerRepository
          WHERE Key IN (SELECT 'push-attempt:' || Id FROM Label WHERE {PurgedLabelFilter})
            AND (json_extract(Value, '$.DisplayName') IS NOT NULL OR json_extract(Value, '$.MessageText') <> '')
         """;
+
+    /// <summary>Göç 055: <see cref="PurgedLabelFilter"/>'ın bekleyen kopya eşi — silinen asıl kaydın bekleyen kopyalarına
+    /// (<c>@copies</c>, Id kümesi) bağlı etiketler. Ayar ve boşaltılan değerler aynı.</summary>
+    private const string PurgedCopyLabelFilter = @"
+        EXISTS (SELECT 1 FROM SalesSyncState WHERE Id = 1 AND ScrubOrderText = 1)
+        AND CustomerId IN @copies";
+
+    private const string ScrubPurgedCopyLabelTextSql = @"
+        UPDATE Label SET DisplayName = NULL, MessageText = ''
+         WHERE " + PurgedCopyLabelFilter + @" AND (DisplayName IS NOT NULL OR MessageText <> '')";
+
+    private const string ScrubPurgedCopyAttemptTextSql = $"""
+        UPDATE Settings SET Value = json_set(Value, '$.DisplayName', NULL, '$.MessageText', '')
+         WHERE Key IN (SELECT 'push-attempt:' || Id FROM Label WHERE {PurgedCopyLabelFilter})
+           AND (json_extract(Value, '$.DisplayName') IS NOT NULL OR json_extract(Value, '$.MessageText') <> '')
+        """;
+
+    /// <summary>
+    /// Silinen kişinin Id ile bilinen satırlarının (<paramref name="copies"/>) etiket metni ve belirsiz gönderim metni, silme
+    /// kararının kuralıyla (<see cref="PurgedCopyLabelFilter"/>: yalnız <c>ScrubOrderText = 1</c> iken). Çağıranın kilitli
+    /// (<see cref="SyncApplyScope"/>) işleminde: <see cref="RecordPurge(string, string, long, out bool, out int, string)"/>'ün
+    /// bekleyen kopyaları ve senkron deposunun silinmiş asıl kayda taşıdığı kopya (T19W inceleme K1: kopya kararın inişinde ona
+    /// bağlı değildi — satış akışı var olan etiketin metnini yazmadığı için taşımada boşalmasa hiç boşalmazdı).
+    /// </summary>
+    /// <returns>Metni boşaltılan etiket sayısı.</returns>
+    internal static int ScrubPurgedCopyLabelText(IDbConnection conn, IDbTransaction tx, IReadOnlyCollection<string> copies)
+    {
+        var labels = conn.Execute(ScrubPurgedCopyLabelTextSql, new { copies }, tx);
+        conn.Execute(ScrubPurgedCopyAttemptTextSql, new { copies }, tx);
+        return labels;
+    }
+
+    /// <summary>
+    /// Göç 055: silinen asıl kaydın (<paramref name="canonicalId"/>) bekleyen kopyalarını (<see cref="PendingCopiesOf"/>) silme
+    /// kararının kuralıyla boşaltır: kişisel alanlar (<see cref="ScrubAssignments"/>, <c>PurgedAt</c> ilk tarih korunur) ve ayar
+    /// açıkken etiket metni (<see cref="ScrubPurgedCopyLabelText"/>). Kopyanın yazımına mezar taşı yazılmaz. Çağıranın kilitli
+    /// (<see cref="SyncApplyScope"/>) işleminde: <see cref="RecordPurge(string, string, long, out bool, out int, string)"/> ve
+    /// senkron deposunun, silme kararı daha önce inmiş (yerelde açılmamış) asıl kayda bağladığı kopya (bütün dal düzeltmesi
+    /// madde 31).
+    /// </summary>
+    /// <returns>Bu çağrıyla boşalan satır sayısı (zaten silinmiş kopya sayılmaz) ve metni boşalan etiket sayısı.</returns>
+    internal static (int Rows, int Labels) ScrubPendingCopiesOf(IDbConnection conn, IDbTransaction tx, string canonicalId,
+        long purgedAtUnix)
+    {
+        var copies = PendingCopiesOf(conn, tx, canonicalId);
+        if (copies.Count == 0) return (0, 0);
+        var rows = conn.Execute(
+            "UPDATE Customer SET " + ScrubAssignments + @",
+                  PurgedAt        = COALESCE(PurgedAt, @purgedAtUnix)
+              WHERE Id IN @copies AND PurgedAt IS NULL",
+            new { copies, purgedAtUnix }, tx);
+        return (rows, ScrubPurgedCopyLabelText(conn, tx, copies));
+    }
+
+    /// <summary>
+    /// Göç 055: bekleyen yönlendirmesi <paramref name="canonicalId"/>'ye varan yerel satırlar. Her adım önce
+    /// <c>CustomerRedirect</c>'ten (U12) çözülür; çözülen Id yerelde kendisi de bekleyen bir kaynaksa onun hedefinden sürer
+    /// (T → R beklerken R de S'yi bekliyorsa T, S'nin kopyasıdır).
+    /// <para><b>Tablo taranmaz (W7I inceleme K1):</b> asıl kayıttan geriye yürünür. Bir satır, hedefi ileri çözümle asıl kayda ya da
+    /// bulunmuş bir kopyaya çözülüyorsa kopyadır; yürüyüş yeni kopya kalmayınca biter (döngü ve sonu asıl kayda varmayan zincir
+    /// kendiliğinden dışarıda kalır). Her adımın adayları dizinle okunur (<see cref="CustomerIdSql.PendingResolvingTo"/>), kesin
+    /// eşleşmeyi ileri çözüm süzer: küme eski tam taramayla (her satırdan ileri yürüyüş) aynıdır, iş yalnız kopyalar ve adaylar
+    /// kadardır. Silme öğesi başına koşar; bekleyen tablo lisansa katılan bilgisayarın ilk tam gönderiminde binlerce satıra
+    /// büyüyebilir.</para>
+    /// </summary>
+    private static List<string> PendingCopiesOf(IDbConnection conn, IDbTransaction tx, string canonicalId)
+    {
+        string Resolve(string id)
+            => conn.ExecuteScalar<string>($"SELECT {CustomerIdSql.Resolve("@id")}", new { id }, tx) ?? id;
+        var canonical = Resolve(canonicalId);
+        var copies = new List<string>();
+        var found = new HashSet<string>(StringComparer.Ordinal);
+        var walked = new HashSet<string>(StringComparer.Ordinal) { canonical };
+        var frontier = new Queue<string>();
+        frontier.Enqueue(canonical);
+        while (frontier.TryDequeue(out var at))
+        {
+            foreach (var (fromId, toId) in conn.Query<(string FromId, string ToId)>(
+                         CustomerIdSql.PendingResolvingTo("@id"), new { id = at }, tx).ToList())
+            {
+                if (found.Contains(fromId) || !string.Equals(Resolve(toId), at, StringComparison.Ordinal)) continue;
+                found.Add(fromId);
+                copies.Add(fromId);
+                if (walked.Add(fromId)) frontier.Enqueue(fromId);
+            }
+        }
+        return copies;
+    }
 
     /// <summary>Mezar taşını yazar (ilk tarih korunur); kimlik için ilk karar mıydı.</summary>
     private static bool UpsertTombstone(System.Data.IDbConnection conn, System.Data.IDbTransaction tx,

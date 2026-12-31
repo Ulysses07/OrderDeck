@@ -1,3 +1,5 @@
+using OrderDeck.App.ViewModels;
+
 namespace OrderDeck.App.Services;
 
 /// <summary>Bildirimin tonu. WPF'te MessageBoxImage'a eşlenir.</summary>
@@ -55,4 +57,8 @@ public interface IDialogService
     /// <summary>Tek düğmeli bildirim, çekmecede. <see cref="Show"/>'un
     /// karşılığı; önem şeridin rengine dönüşür.</summary>
     Task ShowAsync(string message, string title, DialogSeverity severity = DialogSeverity.Info);
+
+    /// <summary>"Müşterileri birleştir" onayı, çekmecede (spec 2026-12-21 §9.1): hesaplar sütun sütun, farklı
+    /// telefon/adres uyarısı. [Birleştir] ise true, Vazgeç/ESC ise false.</summary>
+    Task<bool> ConfirmMergeAsync(MergeConfirmViewModel vm);
 }

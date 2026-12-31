@@ -5,20 +5,18 @@ namespace OrderDeck.LicenseServer.Services.BroadcastPosts;
 
 public sealed class StubBroadcastMediaStorage : IBroadcastMediaStorage
 {
-    /// <summary>Nesnenin içeriği + zaman damgası. Damga <c>ListAsync</c>'in
-    /// ödemsiz süre kıyası için gerekli; <c>MediaObjectInfo</c>'ya eklemek yerine
-    /// burada sarmalanıyor ki HeadAsync sözleşmesi değişmesin.</summary>
-    private sealed record StoredObject(MediaObjectInfo Info, DateTimeOffset LastModified);
-
-    private readonly ConcurrentDictionary<string, StoredObject> _objects = new();
+    /// <summary>Nesnenin bilgisi, zaman damgası içinde. <c>HeadAsync</c> damgayı R2 gibi
+    /// <see cref="MediaObjectInfo.LastModified"/>'da döner (fotoğraf yoklamasının yaş
+    /// kıyası); <c>ListAsync</c> ödemsiz süre kıyası için aynı damgayı okur.
+    /// <c>Seed</c> her nesneye damga basar.</summary>
+    private readonly ConcurrentDictionary<string, MediaObjectInfo> _objects = new();
     private readonly ILogger<StubBroadcastMediaStorage> _log;
 
     public StubBroadcastMediaStorage(ILogger<StubBroadcastMediaStorage> log) => _log = log;
 
     public void Seed(string objectKey, long sizeBytes, string contentType,
         DateTimeOffset? lastModified = null)
-        => _objects[objectKey] = new StoredObject(
-            new MediaObjectInfo(sizeBytes, contentType),
+        => _objects[objectKey] = new MediaObjectInfo(sizeBytes, contentType,
             lastModified ?? DateTimeOffset.UtcNow);
 
     public Task<string> CreateUploadUrlAsync(string objectKey, string contentType, long sizeBytes, CancellationToken ct = default)
@@ -31,14 +29,14 @@ public sealed class StubBroadcastMediaStorage : IBroadcastMediaStorage
         => Task.FromResult($"https://stub.local/{objectKey}?get=1");
 
     public Task<MediaObjectInfo?> HeadAsync(string objectKey, CancellationToken ct = default)
-        => Task.FromResult(_objects.TryGetValue(objectKey, out var stored) ? stored.Info : null);
+        => Task.FromResult(_objects.TryGetValue(objectKey, out var info) ? info : null);
 
     public Task<IReadOnlyList<MediaObjectListing>> ListAsync(
         string prefix, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<MediaObjectListing>>(
             _objects
                 .Where(kv => kv.Key.StartsWith(prefix, StringComparison.Ordinal))
-                .Select(kv => new MediaObjectListing(kv.Key, kv.Value.LastModified))
+                .Select(kv => new MediaObjectListing(kv.Key, kv.Value.LastModified!.Value))
                 .ToList());
 
     public Task DeleteAsync(string objectKey, CancellationToken ct = default)
