@@ -553,7 +553,7 @@ public sealed class IntakeFormKvkkTests : IClassFixture<ApiFactory>
         boxText.Should().Contain("1. Toplanan veriler")
             .And.Contain("1.3. Kayıt formu ile toplanan alıcı bilgileri")
             .And.Contain("10. İletişim");
-        boxText.Should().Contain("support@orderdeckapp.com", "at-işareti &#64; ile yazılı, tarayıcıda @ görünmeli");
+        boxText.Should().Contain("musa@emarglobal.com", "at-işareti &#64; ile yazılı, tarayıcıda @ görünmeli");
 
         // Eski davranış geri gelmesin.
         html.Should().NotContain(PolicyPagePath, "politika sayfasına giden bağlantı kalmadı");
@@ -728,10 +728,10 @@ public sealed class IntakeFormKvkkTests : IClassFixture<ApiFactory>
     [Fact]
     public async Task Metin_degisirse_surum_de_degismeli()
     {
-        const string ExpectedVersion = "kvkk-2026-12-31";
-        const string ExpectedFormSha256 = "08B1107426170072D7297DE1D3D5E62A9C087B2071D33D09F7E5190AE5048C28";
-        const string ExpectedPolicyBoxSha256 = "B5CFBBAE2DC12AD49967449C45C966915D5A73A174C5E2DEEF932ACAC8CE1AB0";
-        const string ExpectedPolicySourceSha256 = "8C77890E918F1997DFC5AFCE484DEB23486F9191F69233D545310AA47BC74A24";
+        const string ExpectedVersion = "kvkk-2027-01-01";
+        const string ExpectedFormSha256 = "A6EB75AC5B1ED63F42B30F43FECE751D7232E30345A40F4A16ABA8511A792AED";
+        const string ExpectedPolicyBoxSha256 = "51AFD62DB1C77C82073C032F77F3944FC266C6FECDA4C0433CDE23F8339A76F9";
+        const string ExpectedPolicySourceSha256 = "AB563217A11CB161B8591D22EE19526EA39EE7C5E9107AE3715DA070D1A51A2E";
 
         var (slug, _) = await SeedConfigAsync();
         var html = await (await NewClient().GetAsync($"/musteri-kayit/{slug}")).Content.ReadAsStringAsync();

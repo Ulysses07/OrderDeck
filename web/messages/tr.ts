@@ -73,17 +73,15 @@ export const tr = {
   pricing: {
     title: 'Sade fiyatlandırma',
     subtitle:
-      'Tek plan, tek seferlik ödeme. Ömür boyu kullan, istersen güncellemeleri yıllık paket ile takip et.',
+      'Lisans süreli bir kullanım hakkıdır; süresince çıkan güncellemeler dahildir.',
     yearly: 'yıllık',
     perYear: '/yıl',
     cta: 'Lisans Al',
     contactCta: 'Bize yaz',
     plan: {
-      badge: 'Ömür boyu',
+      badge: 'Süreli lisans',
       name: 'OrderDeck Lisansı',
-      tagline: 'Bir kez öde, tüm platformlarla sınırsız kullan.',
-      price: '100.000 ₺',
-      priceNote: 'tek seferlik',
+      tagline: 'Süre, cihaz sayısı ve fiyat satın alırken bildirilir.',
       priceSubnote: '14 gün ücretsiz deneme · Kart bilgisi istemez',
       features: [
         '4 platform birden (Instagram + TikTok + Facebook + YouTube)',
@@ -93,26 +91,11 @@ export const tr = {
         'Gelişmiş spam ve trol filtresi',
         'Etiket geçmişi ve raporlama',
         'Tek kişiye/işletmeye özel lisans',
-        'Lisans aldığınız sürümü ömür boyu kullanma hakkı',
+        'Lisans süresince tüm güncellemeler',
       ],
-    },
-    support: {
-      name: 'Yıllık güncelleme + destek paketi',
-      tagline:
-        'Yeni özellikler, platform değişiklikleri için API tamirleri ve öncelikli destek. Opsiyonel — almazsan mevcut sürümü çalıştırmaya devam edersin.',
-      price: '10.000 ₺',
-      priceNote: '/yıl',
-      features: [
-        'Tüm yeni özelliklere erişim',
-        'Instagram, TikTok, Facebook ve YouTube için API tamirleri',
-        'Öncelikli e-posta desteği (24 saat içinde yanıt)',
-        'Yeni Windows sürümleri için güncellemeler',
-      ],
-      note:
-        'İlk yıl ücretsiz dahildir. Sonraki yıllarda almak istersen panelden açabilirsin; ara verip sonra geri dönmek de mümkün.',
     },
     note:
-      'Fiyatlar KDV dahildir. Kurumsal/çoklu lisans veya iade soruları için bizimle iletişime geç.',
+      'Fiyat, kurumsal/çoklu lisans veya iade soruları için bizimle iletişime geç.',
   },
 
   faq: {
@@ -136,23 +119,19 @@ export const tr = {
       },
       {
         q: 'Deneme süresi nasıl çalışıyor?',
-        a: 'İlk kurulumda 14 gün ücretsiz tam deneme aktiftir. Süre dolduğunda lisans almazsan uygulama salt-okunur moda geçer; eski etiketlerin korunur ama yeni yayın açamazsın.',
+        a: 'Uygulamayı ilk açtığında 14 gün ücretsiz deneme başlar. Denemede bilgisayarında çalışan özellikleri deneyebilirsin. Canlı yayın sohbeti bu sürede hiçbir platformdan gelmez; yayıncı paneli ve kayıt formu gibi lisansa bağlı çevrimiçi hizmetler de kullanılamaz. Süre dolduğunda lisans almazsan yayın başlatma, etiket basma ve çekiliş gibi işlemler kapanır; kayıtlarını görmeye devam edersin.',
       },
       {
         q: 'Lisans birden fazla makinede çalışır mı?',
-        a: 'Tek lisans, tek makineye bağlıdır. Yedek bilgisayar için makineler arası transfer destek talebi açmadan da panelden yapılabilir (ayda 2 kez).',
+        a: 'Lisansın kaç cihazda etkinleştirilebileceği satın alırken bildirilir. Cihaz değiştirmek için bize yaz; eski cihazın etkinleştirmesini biz kaldırırız.',
       },
       {
         q: 'YouTube moderasyon (mesaj sil, kullanıcı banla) nasıl çalışıyor?',
         a: 'Lisansının dahili bir özelliği; YouTube\'a giriş yapıp izin verdikten sonra chat\'te bir mesaja sağ tıklayarak silebilir veya kullanıcıyı banlayabilirsin. İşlem doğrudan YouTube\'a gönderilir.',
       },
       {
-        q: 'Lisans bir kez ödenince güncellemeleri ne kadar süre alırım?',
-        a: 'Lisans aldığın anda mevcut olan sürümü ömür boyu kullanmaya devam edebilirsin; ilk yıl tüm güncellemeler ücretsiz dahil. Sonraki yıllarda yeni özellik ve API tamirlerini almak istersen 10.000 ₺/yıl güncelleme paketi ekleyebilirsin. Almazsan eski sürüm çalışmaya devam eder.',
-      },
-      {
-        q: 'Neden ömür boyu lisans yerine abonelik değil?',
-        a: 'OrderDeck dış platformlara (Instagram, TikTok, Facebook, YouTube) bağlı olduğundan platformlar değiştikçe sürekli bakım yapıyoruz. Sen bir kez ödeyip sahip olursun — biz de güncelleme paketi ile bakımı sürdürürüz. İkili kazanım bu modelde mantıklı geliyor.',
+        q: 'Güncellemeler lisansa dahil mi?',
+        a: 'Evet. Lisans süresince çıkan güncellemeler lisansa dahildir ve uygulamanın içinden gelir.',
       },
     ],
   },
@@ -171,7 +150,7 @@ export const tr = {
   cta: {
     title: 'Hemen başla',
     subtitle:
-      'Kart bilgisi istemiyoruz. Tüm özelliklerle 14 gün dene; beğenmezsen kapat.',
+      'Kart bilgisi istemiyoruz. 14 gün ücretsiz dene; beğenmezsen kapat.',
     button: 'Ücretsiz İndir',
   },
 

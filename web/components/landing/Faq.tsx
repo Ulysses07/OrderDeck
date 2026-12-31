@@ -21,7 +21,8 @@ export default function Faq({ locale }: { locale: LandingLocale }) {
               {q}
               <i />
             </button>
-            <div className="acc__a" style={{ maxHeight: isOpen ? '320px' : 0 }}>
+            {/* Üst sınır geçiş içindir; en uzun cevap çok dar ekranda da sığsın diye geniş tutulur. */}
+            <div className="acc__a" style={{ maxHeight: isOpen ? '640px' : 0 }}>
               <p>{a}</p>
             </div>
           </div>

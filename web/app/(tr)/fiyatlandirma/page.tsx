@@ -6,7 +6,7 @@ import { CtaBanner } from '@/components/CtaBanner';
 
 export const metadata: Metadata = {
   title: 'Fiyatlandırma',
-  description: 'OrderDeck — tek plan, ömür boyu lisans, opsiyonel yıllık güncelleme paketi. 14 gün ücretsiz deneme.',
+  description: 'OrderDeck — süreli lisans; lisans süresince güncellemeler dahil. 14 gün ücretsiz deneme.',
 };
 
 export default function PricingTr() {
